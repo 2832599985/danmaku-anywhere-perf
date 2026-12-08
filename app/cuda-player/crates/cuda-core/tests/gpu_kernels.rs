@@ -1,0 +1,1037 @@
+use cuda_core::{
+    align_up, AnimeSharpenConfig, ChannelOrder, CudaBuffer, CudaContext, CudaDevice, CudaDriver,
+    CudaTimer, FrameDiffThresholds, NvrtcCompiler, VideoCudaKernels, VIDEO_OPS_CU,
+};
+use cuda_types::{ColorMatrix, DecodedGpuFrame, PixelFormat, TensorDtype};
+
+#[inline]
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+}
+
+#[inline]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn rgb_to_bt709_limited_u8(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let rf = r as f64 / 255.0;
+    let gf = g as f64 / 255.0;
+    let bf = b as f64 / 255.0;
+    let y = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+    let cb = (bf - y) / 1.8556;
+    let cr = (rf - y) / 1.5748;
+    let y_u8 = (y * 219.0 + 16.0).round().clamp(0.0, 255.0) as u8;
+    let u_u8 = (cb * 224.0 + 128.0).round().clamp(0.0, 255.0) as u8;
+    let v_u8 = (cr * 224.0 + 128.0).round().clamp(0.0, 255.0) as u8;
+    (y_u8, u_u8, v_u8)
+}
+
+fn rgb_to_bt709_limited_p016(r: u8, g: u8, b: u8) -> (u16, u16, u16) {
+    let rf = r as f64 / 255.0;
+    let gf = g as f64 / 255.0;
+    let bf = b as f64 / 255.0;
+    let y = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+    let cb = (bf - y) / 1.8556;
+    let cr = (rf - y) / 1.5748;
+    // 10-bit MSB-aligned inside 16-bit P016 (`<< 6`), matching NVDEC P016 output.
+    let y10 = (y * 876.0 + 64.0).round().clamp(0.0, 1023.0) as u16;
+    let u10 = (cb * 896.0 + 512.0).round().clamp(0.0, 1023.0) as u16;
+    let v10 = (cr * 896.0 + 512.0).round().clamp(0.0, 1023.0) as u16;
+    (y10 << 6, u10 << 6, v10 << 6)
+}
+
+struct TestNv12Frame {
+    _buf: CudaBuffer,
+    frame: DecodedGpuFrame,
+}
+
+fn upload_nv12_quadrants(
+    ctx: &CudaContext,
+    w: u32,
+    h: u32,
+    pitch: usize,
+    tl: (u8, u8, u8),
+    tr: (u8, u8, u8),
+    bl: (u8, u8, u8),
+    br: (u8, u8, u8),
+) -> TestNv12Frame {
+    let y_bytes = pitch * h as usize;
+    let uv_bytes = pitch * (h as usize / 2);
+    let mut host = vec![0u8; y_bytes + uv_bytes];
+
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let (r, g, b) = match (x < w as usize / 2, y < h as usize / 2) {
+                (true, true) => tl,
+                (false, true) => tr,
+                (true, false) => bl,
+                (false, false) => br,
+            };
+            let (yv, _, _) = rgb_to_bt709_limited_u8(r, g, b);
+            host[y * pitch + x] = yv;
+        }
+    }
+    for cy in 0..(h as usize / 2) {
+        for cx in 0..(w as usize / 2) {
+            let (r, g, b) = match (cx < w as usize / 4, cy < h as usize / 4) {
+                (true, true) => tl,
+                (false, true) => tr,
+                (true, false) => bl,
+                (false, false) => br,
+            };
+            let (_, uv, vv) = rgb_to_bt709_limited_u8(r, g, b);
+            let off = y_bytes + cy * pitch + cx * 2;
+            host[off] = uv;
+            host[off + 1] = vv;
+        }
+    }
+
+    let buf = ctx.alloc(host.len()).expect("alloc nv12");
+    buf.upload_sync(&host).expect("upload nv12");
+    let luma_ptr = buf.raw_ptr();
+    let chroma_ptr = luma_ptr + y_bytes as u64;
+    TestNv12Frame {
+        _buf: buf,
+        frame: DecodedGpuFrame {
+            luma_ptr,
+            chroma_ptr,
+            pitch,
+            width: w,
+            height: h,
+            format: PixelFormat::Nv12,
+            pts_us: 0,
+            duration_us: 41667,
+            color: ColorMatrix::Bt709Limited,
+        },
+    }
+}
+
+fn upload_p016_quadrants(
+    ctx: &CudaContext,
+    w: u32,
+    h: u32,
+    pitch: usize,
+    tl: (u8, u8, u8),
+    tr: (u8, u8, u8),
+    bl: (u8, u8, u8),
+    br: (u8, u8, u8),
+) -> TestNv12Frame {
+    let y_bytes = pitch * h as usize;
+    let uv_bytes = pitch * (h as usize / 2);
+    let mut host = vec![0u8; y_bytes + uv_bytes];
+
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let (r, g, b) = match (x < w as usize / 2, y < h as usize / 2) {
+                (true, true) => tl,
+                (false, true) => tr,
+                (true, false) => bl,
+                (false, false) => br,
+            };
+            let (yv, _, _) = rgb_to_bt709_limited_p016(r, g, b);
+            let off = y * pitch + x * 2;
+            host[off..off + 2].copy_from_slice(&yv.to_le_bytes());
+        }
+    }
+    for cy in 0..(h as usize / 2) {
+        for cx in 0..(w as usize / 2) {
+            let (r, g, b) = match (cx < w as usize / 4, cy < h as usize / 4) {
+                (true, true) => tl,
+                (false, true) => tr,
+                (true, false) => bl,
+                (false, false) => br,
+            };
+            let (_, uv, vv) = rgb_to_bt709_limited_p016(r, g, b);
+            let off = y_bytes + cy * pitch + cx * 4;
+            host[off..off + 2].copy_from_slice(&uv.to_le_bytes());
+            host[off + 2..off + 4].copy_from_slice(&vv.to_le_bytes());
+        }
+    }
+
+    let buf = ctx.alloc(host.len()).expect("alloc p016");
+    buf.upload_sync(&host).expect("upload p016");
+    let luma_ptr = buf.raw_ptr();
+    let chroma_ptr = luma_ptr + y_bytes as u64;
+    TestNv12Frame {
+        _buf: buf,
+        frame: DecodedGpuFrame {
+            luma_ptr,
+            chroma_ptr,
+            pitch,
+            width: w,
+            height: h,
+            format: PixelFormat::P016,
+            pts_us: 0,
+            duration_us: 41667,
+            color: ColorMatrix::Bt709Limited,
+        },
+    }
+}
+
+fn assert_rgba_near(actual: &[u8], w: u32, x: u32, y: u32, expected: (u8, u8, u8), tol: i32) {
+    let idx = ((y * w + x) * 4) as usize;
+    let r = actual[idx] as i32;
+    let g = actual[idx + 1] as i32;
+    let b = actual[idx + 2] as i32;
+    let a = actual[idx + 3];
+    assert_eq!(a, 255, "alpha at ({x},{y})");
+    assert!(
+        (r - expected.0 as i32).abs() <= tol
+            && (g - expected.1 as i32).abs() <= tol
+            && (b - expected.2 as i32).abs() <= tol,
+        "pixel ({x},{y}) got ({r},{g},{b}), expected ({},{},{}) +/- {tol}",
+        expected.0,
+        expected.1,
+        expected.2
+    );
+}
+
+#[test]
+fn test_driver_device_context_stream_buffer_timer() {
+    let driver = CudaDriver::global().expect("nvcuda.dll should load");
+    assert!(driver.api.cu_graphics_d3d11_register_resource.is_some());
+    assert!(driver.api.cu_graphics_map_resources.is_some());
+    assert!(driver.api.cu_graphics_subresource_get_mapped_array.is_some());
+    assert!(driver.api.cu_graphics_unmap_resources.is_some());
+    assert!(driver.api.cu_graphics_unregister_resource.is_some());
+    assert!(driver.api.cu_graphics_resource_set_map_flags.is_some());
+    let count = driver.device_count().expect("device count");
+    assert!(count >= 1, "expected at least 1 CUDA GPU");
+
+    let dev = CudaDevice::get(0).expect("device 0");
+    let cc = dev.compute_capability();
+    println!(
+        "[GPU] {} | cc={}.{} ({}) | SMs={} | VRAM={} MiB",
+        dev.name(),
+        cc.0,
+        cc.1,
+        dev.sm_arch(),
+        dev.multiprocessor_count(),
+        dev.total_mem_bytes() / (1024 * 1024)
+    );
+    assert_eq!(cc, (8, 9), "expected RTX 4060 Ada Lovelace sm_89");
+
+    let ctx1 = CudaContext::retain_primary(0).expect("retain primary ctx 1");
+    let ctx2 = CudaContext::retain_primary(0).expect("retain primary ctx 2");
+    assert_eq!(
+        ctx1.handle(),
+        ctx2.handle(),
+        "primary contexts must share identical CUcontext handle"
+    );
+
+    let (free_b, total_b) = ctx1.mem_info().expect("mem_info");
+    assert!(total_b > 0 && free_b <= total_b);
+
+    let stream = ctx1.create_non_blocking_stream().expect("create stream");
+    let timer = CudaTimer::new(&ctx1).expect("create timer");
+
+    // Verify HtoD -> 2D DtoD -> DtoH pitched copy roundtrip
+    let w_bytes = 256usize;
+    let h = 64usize;
+    let src_pitch = 320usize;
+    let dst_pitch = 384usize;
+    let mut host_src = vec![0u8; src_pitch * h];
+    for row in 0..h {
+        for col in 0..w_bytes {
+            host_src[row * src_pitch + col] = ((row * 31 + col * 7) & 0xff) as u8;
+        }
+    }
+
+    let d_src = ctx1.alloc(host_src.len()).expect("alloc d_src");
+    let d_dst = ctx1
+        .alloc_zeroed(dst_pitch * h, stream.handle())
+        .expect("alloc d_dst");
+
+    let (_, ms) = timer
+        .measure(stream.handle(), || {
+            d_src.upload_async(&host_src, stream.handle())?;
+            ctx1.copy_2d_dtod_async(
+                d_dst.ptr(),
+                dst_pitch,
+                d_src.ptr(),
+                src_pitch,
+                w_bytes,
+                h,
+                stream.handle(),
+            )
+        })
+        .expect("2D copy timed");
+    println!("[Driver] 2D DtoD copy elapsed: {ms:.4} ms");
+
+    let host_dst = d_dst.download_to_vec().expect("download d_dst");
+    for row in 0..h {
+        assert_eq!(
+            &host_dst[row * dst_pitch..row * dst_pitch + w_bytes],
+            &host_src[row * src_pitch..row * src_pitch + w_bytes],
+            "2D pitched copy mismatch at row {row}"
+        );
+    }
+}
+
+#[test]
+fn test_nvrtc_compile_and_ptx_cache_sm89() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let compiler = NvrtcCompiler::load().expect("load nvrtc64_120_0.dll");
+    let ver = compiler.version().expect("nvrtcVersion");
+    println!(
+        "[NVRTC] loaded {} | version={}.{}",
+        compiler.dll_path().display(),
+        ver.0,
+        ver.1
+    );
+    assert_eq!(ver.0, 12, "expected NVRTC 12.x");
+
+    let ptx = compiler
+        .compile_ptx("video_ops.cu", VIDEO_OPS_CU, &ctx.device().compute_arch())
+        .expect("NVRTC compile video_ops.cu");
+    assert!(
+        ptx.contains(".target sm_89"),
+        "compiled PTX must target sm_89"
+    );
+
+    // Use an isolated cache unit name so parallel tests reading `video_ops.cu` never race.
+    let cache_path = cuda_core::nvrtc::ptx_cache_file_path(
+        "video_ops_cache_test.cu",
+        VIDEO_OPS_CU,
+        &ctx.device().compute_arch(),
+    );
+    if cache_path.exists() {
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    let cold = cuda_core::compile_or_load_ptx(
+        "video_ops_cache_test.cu",
+        VIDEO_OPS_CU,
+        &ctx.device().compute_arch(),
+    )
+    .expect("cold compile");
+    assert!(!cold.cache_hit, "first compile should be cache miss");
+    assert!(cold.cache_path.is_file(), "PTX cache file must exist");
+
+    let warm = cuda_core::compile_or_load_ptx(
+        "video_ops_cache_test.cu",
+        VIDEO_OPS_CU,
+        &ctx.device().compute_arch(),
+    )
+    .expect("warm cache compile");
+    assert!(warm.cache_hit, "second load should hit PTX disk cache");
+    let _ = std::fs::remove_file(&cache_path);
+    println!(
+        "[PTX Cache] hit={} path={} ptx_bytes={}",
+        warm.cache_hit,
+        warm.cache_path.display(),
+        warm.ptx.len()
+    );
+}
+
+#[test]
+fn test_nv12_nchw_f32_and_f16_roundtrip_accuracy() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+    let timer = CudaTimer::new(&ctx).expect("timer");
+
+    // 640x360 with non-packed pitch=768
+    let w = 640u32;
+    let h = 360u32;
+    let pitch = 768usize;
+    let tl = (235u8, 40u8, 40u8);
+    let tr = (40u8, 220u8, 40u8);
+    let bl = (40u8, 60u8, 235u8);
+    let br = (240u8, 240u8, 240u8);
+    let src = upload_nv12_quadrants(&ctx, w, h, pitch, tl, tr, bl, br);
+
+    // 1. Direct NV12 -> RGBA8
+    let rgba_buf = ctx.alloc((w * h * 4) as usize).expect("alloc rgba");
+    let (_, direct_ms) = timer
+        .measure(stream.handle(), || {
+            kernels.decoded_to_rgba8(&src.frame, rgba_buf.ptr(), w * 4, w, h, stream.handle())
+        })
+        .expect("nv12_to_rgba8");
+    let rgba_direct = rgba_buf.download_to_vec().expect("download direct");
+    assert_rgba_near(&rgba_direct, w, 40, 40, tl, 2);
+    assert_rgba_near(&rgba_direct, w, 600, 40, tr, 2);
+    assert_rgba_near(&rgba_direct, w, 40, 320, bl, 2);
+    assert_rgba_near(&rgba_direct, w, 600, 320, br, 2);
+
+    // 2. NV12 -> padded NCHW F32 (RGB, 640x368) -> RGBA8 (cropped to 640x360)
+    let pad_w = align_up(w, 16);
+    let pad_h = align_up(h, 16);
+    assert_eq!((pad_w, pad_h), (640, 368));
+    let nchw_f32 = ctx
+        .alloc(3 * pad_w as usize * pad_h as usize * 4)
+        .expect("alloc f32");
+    let (_, f32_ms) = timer
+        .measure(stream.handle(), || {
+            kernels.decoded_to_nchw(
+                &src.frame,
+                nchw_f32.ptr(),
+                TensorDtype::Fp32,
+                pad_w,
+                pad_h,
+                w,
+                h,
+                ChannelOrder::Rgb,
+                stream.handle(),
+            )
+        })
+        .expect("nv12_to_nchw_f32");
+
+    // Verify edge-replicated padding row 365 equals row 359
+    let f32_host = nchw_f32
+        .download_pod_sync::<f32>(3 * pad_w as usize * pad_h as usize)
+        .expect("download f32");
+    assert!(
+        (f32_host[365 * pad_w as usize + 40] - f32_host[359 * pad_w as usize + 40]).abs() < 1e-6,
+        "padding row must edge-replicate content row"
+    );
+
+    kernels
+        .nchw_to_rgba8(
+            nchw_f32.ptr(),
+            TensorDtype::Fp32,
+            pad_w,
+            pad_h,
+            rgba_buf.ptr(),
+            w * 4,
+            w,
+            h,
+            ChannelOrder::Rgb,
+            stream.handle(),
+        )
+        .expect("nchw_f32_to_rgba8");
+    stream.synchronize().expect("sync");
+    let rgba_f32 = rgba_buf.download_to_vec().expect("download f32 rgba");
+    assert_rgba_near(&rgba_f32, w, 40, 40, tl, 2);
+    assert_rgba_near(&rgba_f32, w, 600, 40, tr, 2);
+    assert_rgba_near(&rgba_f32, w, 40, 320, bl, 2);
+    assert_rgba_near(&rgba_f32, w, 600, 320, br, 2);
+
+    // 3. NV12 -> resized + padded NCHW F16 (BGR, 1280x720) -> RGBA8 (1280x720)
+    let up_w = 1280u32;
+    let up_h = 720u32;
+    let nchw_f16 = ctx
+        .alloc(3 * up_w as usize * up_h as usize * 2)
+        .expect("alloc f16");
+    let rgba_up = ctx.alloc((up_w * up_h * 4) as usize).expect("alloc up rgba");
+    let (_, f16_ms) = timer
+        .measure(stream.handle(), || {
+            kernels.decoded_to_nchw(
+                &src.frame,
+                nchw_f16.ptr(),
+                TensorDtype::Fp16,
+                up_w,
+                up_h,
+                up_w,
+                up_h,
+                ChannelOrder::Bgr,
+                stream.handle(),
+            )
+        })
+        .expect("nv12_to_nchw_f16");
+
+    // Verify BGR order in F16 NCHW at top-left (red-dominant quadrant: B < R)
+    let f16_bits = nchw_f16
+        .download_pod_sync::<u16>(3 * up_w as usize * up_h as usize)
+        .expect("download f16");
+    let plane = (up_w * up_h) as usize;
+    let idx = 80 * up_w as usize + 80;
+    let c0_b = f16_bits_to_f32(f16_bits[idx]);
+    let c2_r = f16_bits_to_f32(f16_bits[2 * plane + idx]);
+    assert!(
+        c2_r > 0.85 && c0_b < 0.25,
+        "expected BGR order (B={c0_b}, R={c2_r})"
+    );
+
+    kernels
+        .nchw_to_rgba8(
+            nchw_f16.ptr(),
+            TensorDtype::Fp16,
+            up_w,
+            up_h,
+            rgba_up.ptr(),
+            up_w * 4,
+            up_w,
+            up_h,
+            ChannelOrder::Bgr,
+            stream.handle(),
+        )
+        .expect("nchw_f16_to_rgba8");
+    stream.synchronize().expect("sync");
+    let rgba_f16 = rgba_up.download_to_vec().expect("download f16 rgba");
+    assert_rgba_near(&rgba_f16, up_w, 80, 80, tl, 3);
+    assert_rgba_near(&rgba_f16, up_w, 1200, 80, tr, 3);
+    assert_rgba_near(&rgba_f16, up_w, 80, 640, bl, 3);
+    assert_rgba_near(&rgba_f16, up_w, 1200, 640, br, 3);
+
+    println!(
+        "[NV12] direct_rgba={direct_ms:.4}ms | nchw_f32(640x368)={f32_ms:.4}ms | nchw_f16(1280x720)={f16_ms:.4}ms"
+    );
+
+    // 4. Verify Bt709Full & Bt601Limited color conversion branches
+    let full_w = 16u32;
+    let full_h = 16u32;
+    let mut full_nv12 = vec![128u8; (full_w * full_h * 3 / 2) as usize];
+    full_nv12[..(full_w * full_h) as usize].fill(255); // full-range white Y=255, U=128, V=128
+    let full_buf = ctx.alloc(full_nv12.len()).expect("alloc full");
+    full_buf.upload_sync(&full_nv12).expect("upload full");
+    let full_frame = DecodedGpuFrame {
+        luma_ptr: full_buf.raw_ptr(),
+        chroma_ptr: full_buf.raw_ptr() + (full_w * full_h) as u64,
+        pitch: full_w as usize,
+        width: full_w,
+        height: full_h,
+        format: PixelFormat::Nv12,
+        pts_us: 0,
+        duration_us: 0,
+        color: ColorMatrix::Bt709Full,
+    };
+    let full_rgba = ctx.alloc((full_w * full_h * 4) as usize).expect("alloc full rgba");
+    kernels
+        .decoded_to_rgba8(
+            &full_frame,
+            full_rgba.ptr(),
+            full_w * 4,
+            full_w,
+            full_h,
+            stream.handle(),
+        )
+        .expect("bt709 full");
+    stream.synchronize().expect("sync full");
+    let full_out = full_rgba.download_to_vec().expect("dl full");
+    assert_rgba_near(&full_out, full_w, 8, 8, (255, 255, 255), 0);
+
+    // BT.601 Limited pure green (R=0, G=255, B=0 -> Y=145, U=54, V=34)
+    let mut bt601_nv12 = vec![0u8; (full_w * full_h * 3 / 2) as usize];
+    bt601_nv12[..(full_w * full_h) as usize].fill(145);
+    for uv in bt601_nv12[(full_w * full_h) as usize..].chunks_exact_mut(2) {
+        uv[0] = 54;
+        uv[1] = 34;
+    }
+    full_buf.upload_sync(&bt601_nv12).expect("upload bt601");
+    let bt601_frame = DecodedGpuFrame {
+        color: ColorMatrix::Bt601Limited,
+        ..full_frame
+    };
+    kernels
+        .decoded_to_rgba8(
+            &bt601_frame,
+            full_rgba.ptr(),
+            full_w * 4,
+            full_w,
+            full_h,
+            stream.handle(),
+        )
+        .expect("bt601 limited");
+    stream.synchronize().expect("sync bt601");
+    let bt601_out = full_rgba.download_to_vec().expect("dl bt601");
+    assert_rgba_near(&bt601_out, full_w, 8, 8, (0, 255, 0), 3);
+}
+
+#[test]
+fn test_p016_conversion_f16_f32_and_rgba8() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+
+    let w = 320u32;
+    let h = 180u32;
+    let pitch = 768usize; // padded stride > w * 2
+    let tl = (230u8, 30u8, 40u8);
+    let tr = (30u8, 225u8, 45u8);
+    let bl = (35u8, 50u8, 230u8);
+    let br = (255u8, 255u8, 255u8);
+    let src = upload_p016_quadrants(&ctx, w, h, pitch, tl, tr, bl, br);
+
+    let rgba_buf = ctx.alloc((w * h * 4) as usize).expect("alloc rgba");
+    kernels
+        .decoded_to_rgba8(&src.frame, rgba_buf.ptr(), w * 4, w, h, stream.handle())
+        .expect("p016_to_rgba8");
+    stream.synchronize().expect("sync");
+    let rgba_direct = rgba_buf.download_to_vec().expect("download");
+    assert_rgba_near(&rgba_direct, w, 30, 30, tl, 2);
+    assert_rgba_near(&rgba_direct, w, 280, 30, tr, 2);
+    assert_rgba_near(&rgba_direct, w, 30, 150, bl, 2);
+    assert_rgba_near(&rgba_direct, w, 280, 150, br, 2);
+
+    // P016 -> NCHW F16 (padded 320x192) -> RGBA8 (320x180)
+    let pad_h = align_up(h, 16);
+    let nchw_f16 = ctx
+        .alloc(3 * w as usize * pad_h as usize * 2)
+        .expect("alloc f16");
+    kernels
+        .decoded_to_nchw(
+            &src.frame,
+            nchw_f16.ptr(),
+            TensorDtype::Fp16,
+            w,
+            pad_h,
+            w,
+            h,
+            ChannelOrder::Rgb,
+            stream.handle(),
+        )
+        .expect("p016_to_nchw_f16");
+    kernels
+        .nchw_to_rgba8(
+            nchw_f16.ptr(),
+            TensorDtype::Fp16,
+            w,
+            pad_h,
+            rgba_buf.ptr(),
+            w * 4,
+            w,
+            h,
+            ChannelOrder::Rgb,
+            stream.handle(),
+        )
+        .expect("nchw_f16_to_rgba8");
+    stream.synchronize().expect("sync");
+    let rgba_f16 = rgba_buf.download_to_vec().expect("download");
+    assert_rgba_near(&rgba_f16, w, 30, 30, tl, 2);
+    assert_rgba_near(&rgba_f16, w, 280, 30, tr, 2);
+    assert_rgba_near(&rgba_f16, w, 30, 150, bl, 2);
+    assert_rgba_near(&rgba_f16, w, 280, 150, br, 2);
+
+    // P016 -> NCHW F32 (BGR, padded 320x192) -> RGBA8 (320x180)
+    let nchw_f32 = ctx
+        .alloc(3 * w as usize * pad_h as usize * 4)
+        .expect("alloc f32");
+    kernels
+        .decoded_to_nchw(
+            &src.frame,
+            nchw_f32.ptr(),
+            TensorDtype::Fp32,
+            w,
+            pad_h,
+            w,
+            h,
+            ChannelOrder::Bgr,
+            stream.handle(),
+        )
+        .expect("p016_to_nchw_f32");
+    kernels
+        .nchw_to_rgba8(
+            nchw_f32.ptr(),
+            TensorDtype::Fp32,
+            w,
+            pad_h,
+            rgba_buf.ptr(),
+            w * 4,
+            w,
+            h,
+            ChannelOrder::Bgr,
+            stream.handle(),
+        )
+        .expect("nchw_f32_to_rgba8");
+    stream.synchronize().expect("sync f32");
+    let rgba_f32 = rgba_buf.download_to_vec().expect("download f32");
+    assert_rgba_near(&rgba_f32, w, 30, 30, tl, 2);
+    assert_rgba_near(&rgba_f32, w, 280, 30, tr, 2);
+    assert_rgba_near(&rgba_f32, w, 30, 150, bl, 2);
+    assert_rgba_near(&rgba_f32, w, 280, 150, br, 2);
+}
+
+#[test]
+fn test_compare_split_nchw_f16_and_f32_divider() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+
+    let src_w = 320u32;
+    let src_h = 180u32;
+    let orig_color = (40u8, 80u8, 210u8);
+    let orig = upload_nv12_quadrants(
+        &ctx,
+        src_w,
+        src_h,
+        src_w as usize,
+        orig_color,
+        orig_color,
+        orig_color,
+        orig_color,
+    );
+
+    let out_w = 640u32;
+    let out_h = 360u32;
+    let enh_color = (230u8, 120u8, 40u8);
+    let plane_elems = (out_w * out_h) as usize;
+    let mut f16_host = vec![0u16; 3 * plane_elems];
+    let r_h = f32_to_f16_bits(enh_color.0 as f32 / 255.0);
+    let g_h = f32_to_f16_bits(enh_color.1 as f32 / 255.0);
+    let b_h = f32_to_f16_bits(enh_color.2 as f32 / 255.0);
+    f16_host[0..plane_elems].fill(r_h);
+    f16_host[plane_elems..2 * plane_elems].fill(g_h);
+    f16_host[2 * plane_elems..3 * plane_elems].fill(b_h);
+
+    let enh_f16 = ctx.alloc(f16_host.len() * 2).expect("alloc enh f16");
+    enh_f16
+        .upload_pod_async(&f16_host, stream.handle())
+        .expect("upload enh f16");
+
+    let rgba_buf = ctx.alloc((out_w * out_h * 4) as usize).expect("alloc rgba");
+    kernels
+        .compare_split_by_ratio(
+            &orig.frame,
+            enh_f16.ptr(),
+            TensorDtype::Fp16,
+            out_w,
+            out_h,
+            ChannelOrder::Rgb,
+            rgba_buf.ptr(),
+            out_w * 4,
+            out_w,
+            out_h,
+            0.5,
+            stream.handle(),
+        )
+        .expect("compare_split_f16");
+    stream.synchronize().expect("sync");
+    let out = rgba_buf.download_to_vec().expect("download");
+
+    // Left = original decoded NV12, divider [319, 320] = white, right = enhanced NCHW (F16)
+    assert_rgba_near(&out, out_w, 100, 180, orig_color, 2);
+    assert_rgba_near(&out, out_w, 319, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out, out_w, 320, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out, out_w, 500, 180, enh_color, 2);
+
+    // Also verify F32 compare_split path
+    let mut f32_host = vec![0.0f32; 3 * plane_elems];
+    f32_host[0..plane_elems].fill(enh_color.0 as f32 / 255.0);
+    f32_host[plane_elems..2 * plane_elems].fill(enh_color.1 as f32 / 255.0);
+    f32_host[2 * plane_elems..3 * plane_elems].fill(enh_color.2 as f32 / 255.0);
+    let enh_f32 = ctx.alloc(f32_host.len() * 4).expect("alloc enh f32");
+    enh_f32
+        .upload_pod_async(&f32_host, stream.handle())
+        .expect("upload enh f32");
+    kernels
+        .compare_split_by_ratio(
+            &orig.frame,
+            enh_f32.ptr(),
+            TensorDtype::Fp32,
+            out_w,
+            out_h,
+            ChannelOrder::Rgb,
+            rgba_buf.ptr(),
+            out_w * 4,
+            out_w,
+            out_h,
+            0.5,
+            stream.handle(),
+        )
+        .expect("compare_split_f32");
+    stream.synchronize().expect("sync f32");
+    let out_f32 = rgba_buf.download_to_vec().expect("download f32");
+    assert_rgba_near(&out_f32, out_w, 100, 180, orig_color, 2);
+    assert_rgba_near(&out_f32, out_w, 319, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out_f32, out_w, 320, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out_f32, out_w, 500, 180, enh_color, 2);
+
+    // Also verify P016 original with compare_split F16
+    let orig_p016 = upload_p016_quadrants(
+        &ctx,
+        src_w,
+        src_h,
+        src_w as usize * 2,
+        orig_color,
+        orig_color,
+        orig_color,
+        orig_color,
+    );
+    kernels
+        .compare_split_by_ratio(
+            &orig_p016.frame,
+            enh_f16.ptr(),
+            TensorDtype::Fp16,
+            out_w,
+            out_h,
+            ChannelOrder::Rgb,
+            rgba_buf.ptr(),
+            out_w * 4,
+            out_w,
+            out_h,
+            0.5,
+            stream.handle(),
+        )
+        .expect("compare_split_p016_f16");
+    stream.synchronize().expect("sync p016");
+    let out_p016 = rgba_buf.download_to_vec().expect("download p016");
+    assert_rgba_near(&out_p016, out_w, 100, 180, orig_color, 2);
+    assert_rgba_near(&out_p016, out_w, 319, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out_p016, out_w, 320, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out_p016, out_w, 500, 180, enh_color, 2);
+}
+
+#[test]
+fn test_cuda_anime_sharpen_2x_rgba8() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+    let timer = CudaTimer::new(&ctx).expect("timer");
+
+    // 960x540 -> 1920x1080 anime cel scene with crisp dark ink vertical line at x = 480..484
+    let w = 960u32;
+    let h = 540u32;
+    let pitch = w as usize;
+    let y_bytes = pitch * h as usize;
+    let uv_bytes = pitch * (h as usize / 2);
+    let mut host = vec![128u8; y_bytes + uv_bytes];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            host[y * pitch + x] = if (480..=483).contains(&x) { 20 } else { 220 };
+        }
+    }
+    let nv12_buf = ctx.alloc(host.len()).expect("alloc nv12");
+    nv12_buf.upload_sync(&host).expect("upload");
+    let frame = DecodedGpuFrame {
+        luma_ptr: nv12_buf.raw_ptr(),
+        chroma_ptr: nv12_buf.raw_ptr() + y_bytes as u64,
+        pitch,
+        width: w,
+        height: h,
+        format: PixelFormat::Nv12,
+        pts_us: 0,
+        duration_us: 41667,
+        color: ColorMatrix::Bt709Limited,
+    };
+
+    let out_w = w * 2;
+    let out_h = h * 2;
+    let rgba_buf = ctx.alloc((out_w * out_h * 4) as usize).expect("alloc 1080p");
+    // Warmup
+    kernels
+        .anime_sharpen_2x_rgba8(
+            &frame,
+            rgba_buf.ptr(),
+            out_w * 4,
+            out_w,
+            out_h,
+            AnimeSharpenConfig::default(),
+            stream.handle(),
+        )
+        .expect("warmup");
+    stream.synchronize().expect("sync");
+
+    let (_, sharpen_ms) = timer
+        .measure(stream.handle(), || {
+            kernels.anime_sharpen_2x_rgba8(
+                &frame,
+                rgba_buf.ptr(),
+                out_w * 4,
+                out_w,
+                out_h,
+                AnimeSharpenConfig::default(),
+                stream.handle(),
+            )
+        })
+        .expect("anime_sharpen_2x_rgba8");
+    println!("[AnimeSharpen2x] 960x540 -> 1920x1080 elapsed: {sharpen_ms:.4} ms");
+
+    let out = rgba_buf.download_to_vec().expect("download");
+    // Flat background pixel stays neutral bright (~237 from Y=220 limited)
+    let bg_idx = ((540 * out_w + 200) * 4) as usize;
+    assert!(out[bg_idx] > 225, "flat cel background must remain bright");
+    // Dark anime line center (x = 481*2 = 962) stays very dark
+    let line_idx = ((540 * out_w + 963) * 4) as usize;
+    assert!(
+        out[line_idx] < 20,
+        "dark ink line must stay crisp and dark, got {}",
+        out[line_idx]
+    );
+
+    // Verify P016 path for anime_sharpen_2x_rgba8
+    let p016_w = 320u32;
+    let p016_h = 180u32;
+    let p016_src = upload_p016_quadrants(
+        &ctx,
+        p016_w,
+        p016_h,
+        p016_w as usize * 2,
+        (220, 220, 220),
+        (30, 30, 30),
+        (220, 220, 220),
+        (30, 30, 30),
+    );
+    let p016_out_w = p016_w * 2;
+    let p016_out_h = p016_h * 2;
+    let p016_rgba = ctx
+        .alloc((p016_out_w * p016_out_h * 4) as usize)
+        .expect("alloc p016 sharpen");
+    kernels
+        .anime_sharpen_2x_rgba8(
+            &p016_src.frame,
+            p016_rgba.ptr(),
+            p016_out_w * 4,
+            p016_out_w,
+            p016_out_h,
+            AnimeSharpenConfig::default(),
+            stream.handle(),
+        )
+        .expect("p016 sharpen 2x");
+    stream.synchronize().expect("sync p016 sharpen");
+    let p016_out = p016_rgba.download_to_vec().expect("download p016 sharpen");
+    assert_rgba_near(&p016_out, p016_out_w, 80, 180, (220, 220, 220), 2);
+    assert_rgba_near(&p016_out, p016_out_w, 560, 180, (30, 30, 30), 2);
+}
+
+#[test]
+fn test_gpu_frame_diff_reduce_duplicate_and_scene_cut() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+    let timer = CudaTimer::new(&ctx).expect("timer");
+
+    let num_elements = 3u32 * 1920 * 1080; // 1080p NCHW tensor
+    let buf_a = ctx.alloc(num_elements as usize * 2).expect("alloc a");
+    let buf_b = ctx.alloc(num_elements as usize * 2).expect("alloc b");
+    let scratch = ctx.alloc(16).expect("alloc scratch");
+
+    let mut host_a = vec![f32_to_f16_bits(0.2); num_elements as usize];
+    // Duplicate frame
+    buf_a
+        .upload_pod_async(&host_a, stream.handle())
+        .expect("upload a");
+    buf_b
+        .upload_pod_async(&host_a, stream.handle())
+        .expect("upload b");
+    stream.synchronize().expect("sync");
+
+    // Warmup + measure pure async kernel latency (excluding host DtoH sync overhead)
+    kernels
+        .frame_diff_reduce_async(
+            buf_a.ptr(),
+            buf_b.ptr(),
+            num_elements,
+            TensorDtype::Fp16,
+            &scratch,
+            stream.handle(),
+        )
+        .expect("warmup");
+    stream.synchronize().expect("sync");
+
+    let (_, pure_kernel_ms) = timer
+        .measure(stream.handle(), || {
+            kernels.frame_diff_reduce_async(
+                buf_a.ptr(),
+                buf_b.ptr(),
+                num_elements,
+                TensorDtype::Fp16,
+                &scratch,
+                stream.handle(),
+            )
+        })
+        .expect("pure kernel timed");
+
+    let (dup_stats, dup_ms) = timer
+        .measure(stream.handle(), || {
+            kernels.compute_frame_diff(
+                buf_a.ptr(),
+                buf_b.ptr(),
+                num_elements,
+                TensorDtype::Fp16,
+                &scratch,
+                FrameDiffThresholds::default(),
+                stream.handle(),
+            )
+        })
+        .expect("dup diff");
+    println!("[FrameDiff 1080p F16] pure_async_reduce={pure_kernel_ms:.4}ms");
+    assert_eq!(dup_stats.max_diff, 0);
+    assert_eq!(dup_stats.mean_diff, 0.0);
+    assert!(dup_stats.is_duplicate);
+    assert!(!dup_stats.is_scene_cut);
+
+    // Scene cut frame: 0.2 -> 0.9
+    host_a.fill(f32_to_f16_bits(0.9));
+    buf_b
+        .upload_pod_async(&host_a, stream.handle())
+        .expect("upload scene cut");
+    let (cut_stats, cut_ms) = timer
+        .measure(stream.handle(), || {
+            kernels.compute_frame_diff(
+                buf_a.ptr(),
+                buf_b.ptr(),
+                num_elements,
+                TensorDtype::Fp16,
+                &scratch,
+                FrameDiffThresholds::default(),
+                stream.handle(),
+            )
+        })
+        .expect("scene cut diff");
+    println!(
+        "[FrameDiff 1080p F16] dup={dup_ms:.4}ms | cut={cut_ms:.4}ms | max_diff={} mean_diff={:.2}",
+        cut_stats.max_diff, cut_stats.mean_diff
+    );
+    assert!(cut_stats.max_diff >= 170);
+    assert!(cut_stats.mean_diff >= 170.0);
+    assert!(!cut_stats.is_duplicate);
+    assert!(cut_stats.is_scene_cut);
+
+    // Also verify F32 normal-motion frame (neither duplicate nor scene cut)
+    let f32_a = ctx.alloc(num_elements as usize * 4).expect("alloc f32 a");
+    let f32_b = ctx.alloc(num_elements as usize * 4).expect("alloc f32 b");
+    let mut host_f32 = vec![0.25f32; num_elements as usize];
+    f32_a
+        .upload_pod_async(&host_f32, stream.handle())
+        .expect("upload f32 a");
+    // Change 10% of elements by +0.20 (~51/255): mean_diff ~ 5.1, max_diff ~ 51
+    for v in &mut host_f32[..num_elements as usize / 10] {
+        *v = 0.45f32;
+    }
+    f32_b
+        .upload_pod_async(&host_f32, stream.handle())
+        .expect("upload f32 b");
+    let (motion_stats, motion_ms) = timer
+        .measure(stream.handle(), || {
+            kernels.compute_frame_diff(
+                f32_a.ptr(),
+                f32_b.ptr(),
+                num_elements,
+                TensorDtype::Fp32,
+                &scratch,
+                FrameDiffThresholds::default(),
+                stream.handle(),
+            )
+        })
+        .expect("motion diff");
+    println!(
+        "[FrameDiff 1080p F32] motion={motion_ms:.4}ms | max_diff={} mean_diff={:.2}",
+        motion_stats.max_diff, motion_stats.mean_diff
+    );
+    assert!((49..=53).contains(&motion_stats.max_diff));
+    assert!(!motion_stats.is_duplicate);
+    assert!(!motion_stats.is_scene_cut);
+}
