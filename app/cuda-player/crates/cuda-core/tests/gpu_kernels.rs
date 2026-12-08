@@ -1035,3 +1035,81 @@ fn test_gpu_frame_diff_reduce_duplicate_and_scene_cut() {
     assert!(!motion_stats.is_duplicate);
     assert!(!motion_stats.is_scene_cut);
 }
+
+#[test]
+fn test_nchw_resize_sharpen_and_blend_lerp() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+
+    let tw = 64u32;
+    let th = 48u32;
+    let cw = 60u32;
+    let ch = 40u32;
+    let elems = (3 * tw * th) as usize;
+
+    let mut host_a = vec![0.0f32; elems];
+    let mut host_b = vec![0.0f32; elems];
+    let plane = (tw * th) as usize;
+    for y in 0..th as usize {
+        for x in 0..tw as usize {
+            let idx = y * tw as usize + x;
+            // Tensor A = (0.2, 0.4, 0.6), Tensor B = (0.8, 0.4, 0.0)
+            host_a[idx] = 0.2;
+            host_a[plane + idx] = 0.4;
+            host_a[2 * plane + idx] = 0.6;
+            host_b[idx] = 0.8;
+            host_b[plane + idx] = 0.4;
+            host_b[2 * plane + idx] = 0.0;
+        }
+    }
+
+    let buf_a = ctx.alloc(elems * 4).expect("alloc a");
+    let buf_b = ctx.alloc(elems * 4).expect("alloc b");
+    let buf_blend = ctx.alloc(elems * 4).expect("alloc blend");
+    buf_a.upload_pod_async(&host_a, stream.handle()).expect("up a");
+    buf_b.upload_pod_async(&host_b, stream.handle()).expect("up b");
+
+    // alpha = 1/3 -> R=0.4, G=0.4, B=0.4
+    kernels
+        .nchw_blend_lerp(
+            buf_a.ptr(),
+            buf_b.ptr(),
+            buf_blend.ptr(),
+            elems as u32,
+            TensorDtype::Fp32,
+            1.0 / 3.0,
+            stream.handle(),
+        )
+        .expect("nchw_blend_lerp");
+
+    // Upscale 60x40 content -> 180x120 (3x) with sharpen -> RGBA8
+    let out_w = 180u32;
+    let out_h = 120u32;
+    let rgba = ctx.alloc((out_w * out_h * 4) as usize).expect("alloc rgba");
+    kernels
+        .nchw_resize_sharpen_to_rgba8(
+            buf_blend.ptr(),
+            TensorDtype::Fp32,
+            tw,
+            th,
+            cw,
+            ch,
+            ChannelOrder::Rgb,
+            rgba.ptr(),
+            out_w * 4,
+            out_w,
+            out_h,
+            AnimeSharpenConfig {
+                sharpen_strength: 0.35,
+                line_darken: 0.12,
+            },
+            stream.handle(),
+        )
+        .expect("nchw_resize_sharpen_to_rgba8");
+    stream.synchronize().expect("sync");
+
+    let out = rgba.download_to_vec().expect("download rgba");
+    // 0.4 * 255 = 102
+    assert_rgba_near(&out, out_w, 90, 60, (102, 102, 102), 3);
+}

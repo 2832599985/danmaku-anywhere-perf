@@ -7,8 +7,8 @@ import {
   MaximizeIcon,
   MinimizeIcon,
 } from '@/components/Icons'
-import type { AiMode, PipelineTelemetry } from '@/types/ipc'
-import { AI_MODE_OPTIONS } from '@/types/ipc'
+import type { EnhanceConfig, PipelineTelemetry } from '@/types/ipc'
+import { formatFiStatus, formatSrStatus } from '@/types/ipc'
 
 export interface TopBarProps {
   visible: boolean
@@ -17,7 +17,7 @@ export interface TopBarProps {
   fileName: string | null
   videoWidth: number
   videoHeight: number
-  aiMode: AiMode
+  enhance: EnhanceConfig
   telemetry: PipelineTelemetry
   danmakuCount: number
   danmakuVisible: boolean
@@ -41,7 +41,7 @@ export const TopBar = ({
   fileName,
   videoWidth,
   videoHeight,
-  aiMode,
+  enhance,
   telemetry,
   danmakuCount,
   danmakuVisible,
@@ -57,10 +57,9 @@ export const TopBar = ({
   onStartDrag,
   onPointerHoverChange,
 }: TopBarProps) => {
-  const aiMeta =
-    AI_MODE_OPTIONS.find((item) => item.id === aiMode) ?? AI_MODE_OPTIONS[0]
   const outW = telemetry.outputWidth > 0 ? telemetry.outputWidth : videoWidth
   const outH = telemetry.outputHeight > 0 ? telemetry.outputHeight : videoHeight
+  const srTag = enhance.srEnabled ? formatSrStatus(enhance) : '原画'
 
   const handleDragMouseDown = (event: MouseEvent<HTMLElement>) => {
     if (!isTauri || fullscreen) return
@@ -105,8 +104,18 @@ export const TopBar = ({
         )}
 
         {outW > 0 && outH > 0 && (
-          <span className="ink-badge" title={aiMeta.hint}>
-            {outW}×{outH} · {aiMeta.shortLabel}
+          <span className="ink-badge" data-testid="topbar-res-badge">
+            {outW}×{outH} · {srTag}
+          </span>
+        )}
+
+        {enhance.fiEnabled && (
+          <span
+            className="ink-badge is-vermilion"
+            data-testid="topbar-fi-badge"
+            title="AI 运动补帧运行中"
+          >
+            补帧 {formatFiStatus(enhance)}
           </span>
         )}
 

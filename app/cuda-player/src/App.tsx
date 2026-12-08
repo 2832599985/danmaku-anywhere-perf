@@ -23,8 +23,8 @@ import {
   enginePlay,
   engineScreenshot,
   engineSeek,
-  engineSetAiMode,
   engineSetCompare,
+  engineSetEnhance,
   engineSetMuted,
   engineSetRate,
   engineSetVolume,
@@ -45,17 +45,21 @@ import {
   readLocalTextFile,
 } from '@/lib/tauriIpc'
 import type {
-  AiMode,
+  EnhanceConfig,
   PipelineTelemetry,
   PlaybackStateSnapshot,
   RuntimeCheckResult,
 } from '@/types/ipc'
 import {
-  AI_MODE_OPTIONS,
+  DEFAULT_ENHANCE_CONFIG,
+  deriveLegacyAiMode,
+  formatFiStatus,
+  formatSrStatus,
   INITIAL_PLAYBACK_STATE,
   INITIAL_RUNTIME_STATUS,
   INITIAL_TELEMETRY,
   RATE_OPTIONS,
+  SR_QUALITY_OPTIONS,
 } from '@/types/ipc'
 import {
   isDanmakuPath,
@@ -74,6 +78,13 @@ interface OsdNotice {
 
 const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
 const clampSplit = (v: number): number => Math.min(0.98, Math.max(0.02, v))
+
+const normalizeSnapshot = (
+  snap: PlaybackStateSnapshot
+): PlaybackStateSnapshot => ({
+  ...snap,
+  enhance: snap.enhance ?? DEFAULT_ENHANCE_CONFIG,
+})
 
 export const App = () => {
   const isTauri = isTauriRuntime()
@@ -112,10 +123,12 @@ export const App = () => {
   const osdTimerRef = useRef<number | null>(null)
   const osdSeqRef = useRef(0)
   const stageClickTimerRef = useRef<number | null>(null)
-  const lastNonOffAiRef = useRef<AiMode>('span2x')
   const compareRafRef = useRef<number | null>(null)
   const pendingCompareRatioRef = useRef<number | null>(null)
   const lastCompareDragAtRef = useRef(0)
+  const enhanceFlushingRef = useRef(false)
+  const enhanceSeqRef = useRef(0)
+  const latestEnhanceRef = useRef<EnhanceConfig>(DEFAULT_ENHANCE_CONFIG)
 
   const playbackRef = useRef(playback)
   playbackRef.current = playback
@@ -127,10 +140,6 @@ export const App = () => {
   danmakuVisibleRef.current = danmakuVisible
   const fullscreenRef = useRef(fullscreen)
   fullscreenRef.current = fullscreen
-
-  if (playback.aiMode !== 'off') {
-    lastNonOffAiRef.current = playback.aiMode
-  }
 
   const showOsd = useCallback((text: string) => {
     osdSeqRef.current += 1
@@ -186,7 +195,7 @@ export const App = () => {
       try {
         const snap = await engineOpen(filePath)
         if (snap) {
-          setPlayback(snap)
+          setPlayback(normalizeSnapshot(snap))
           setLocalError(snap.error)
           showOsd(`播放：${snap.fileName ?? pathBasename(filePath)}`)
         }
@@ -216,7 +225,20 @@ export const App = () => {
     let active = true
     const unlistenState = listenPlaybackState((snap) => {
       if (!active) return
-      setPlayback(snap)
+      const normalized = normalizeSnapshot(snap)
+      setPlayback((prev) => ({
+        ...normalized,
+        enhance: enhanceFlushingRef.current
+          ? latestEnhanceRef.current
+          : normalized.enhance,
+        aiMode: enhanceFlushingRef.current
+          ? deriveLegacyAiMode(latestEnhanceRef.current)
+          : normalized.aiMode,
+        compare: draggingCompareRef.current ? prev.compare : normalized.compare,
+      }))
+      if (!enhanceFlushingRef.current) {
+        latestEnhanceRef.current = normalized.enhance
+      }
       if (snap.error) setLocalError(snap.error)
       if (
         !draggingCompareRef.current &&
@@ -258,7 +280,11 @@ export const App = () => {
       if (!active) return
       setRuntime(rt)
       setRuntimeChecked(true)
-      setPlayback(initSnap)
+      const normalizedInit = normalizeSnapshot(initSnap)
+      if (!enhanceFlushingRef.current) {
+        latestEnhanceRef.current = normalizedInit.enhance
+      }
+      setPlayback(normalizedInit)
       setTelemetry(initTel)
       if (launchArgs.danmakuPath) {
         void openDanmakuPath(launchArgs.danmakuPath)
@@ -379,7 +405,7 @@ export const App = () => {
     showOsd(nextPlaying ? '播放' : '暂停')
     if (isTauri) {
       void engineTogglePlay().then((snap) => {
-        if (snap) setPlayback(snap)
+        if (snap) setPlayback(normalizeSnapshot(snap))
       })
     }
   }, [isTauri, showOsd])
@@ -394,7 +420,7 @@ export const App = () => {
       setPlayback((prev) => ({ ...prev, currentTime: target }))
       if (isTauri) {
         void engineSeek(target).then((snap) => {
-          if (snap) setPlayback(snap)
+          if (snap) setPlayback(normalizeSnapshot(snap))
         })
       }
     },
@@ -409,11 +435,11 @@ export const App = () => {
       showOsd(nextMuted ? '静音' : `音量 ${Math.round(clamped * 100)}%`)
       if (isTauri) {
         void engineSetVolume(clamped).then((snap) => {
-          if (snap) setPlayback(snap)
+          if (snap) setPlayback(normalizeSnapshot(snap))
         })
         if (playbackRef.current.muted !== nextMuted) {
           void engineSetMuted(nextMuted).then((snap) => {
-            if (snap) setPlayback(snap)
+            if (snap) setPlayback(normalizeSnapshot(snap))
           })
         }
       }
@@ -431,7 +457,7 @@ export const App = () => {
     )
     if (isTauri) {
       void engineSetMuted(nextMuted).then((snap) => {
-        if (snap) setPlayback(snap)
+        if (snap) setPlayback(normalizeSnapshot(snap))
       })
     }
   }, [isTauri, showOsd])
@@ -442,38 +468,83 @@ export const App = () => {
       showOsd(`倍速 ${rate}×`)
       if (isTauri) {
         void engineSetRate(rate).then((snap) => {
-          if (snap) setPlayback(snap)
+          if (snap) setPlayback(normalizeSnapshot(snap))
         })
       }
     },
     [isTauri, showOsd]
   )
 
-  const handleAiModeChange = useCallback(
-    (mode: AiMode) => {
-      if (mode !== 'off') lastNonOffAiRef.current = mode
-      const meta = AI_MODE_OPTIONS.find((item) => item.id === mode)
-      setPlayback((prev) => ({ ...prev, aiMode: mode }))
-      showOsd(`AI 模式：${meta?.label ?? mode}`)
+  const flushEnhanceQueue = useCallback(async () => {
+    if (enhanceFlushingRef.current) return
+    enhanceFlushingRef.current = true
+    try {
+      while (true) {
+        const sentSeq = enhanceSeqRef.current
+        const target = latestEnhanceRef.current
+        const snap = await engineSetEnhance(target)
+        if (enhanceSeqRef.current === sentSeq) {
+          if (snap) {
+            const normalized = normalizeSnapshot(snap)
+            latestEnhanceRef.current = normalized.enhance
+            setPlayback(normalized)
+          }
+          break
+        }
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      setLocalError(msg)
+    } finally {
+      enhanceFlushingRef.current = false
+    }
+  }, [])
+
+  const handleUpdateEnhance = useCallback(
+    (patch: Partial<EnhanceConfig>) => {
+      const prevCfg = enhanceFlushingRef.current
+        ? latestEnhanceRef.current
+        : (playbackRef.current.enhance ?? DEFAULT_ENHANCE_CONFIG)
+      const next: EnhanceConfig = { ...prevCfg, ...patch }
+      const nextAiMode = deriveLegacyAiMode(next)
+      latestEnhanceRef.current = next
+      enhanceSeqRef.current += 1
+      setPlayback((prev) => ({
+        ...prev,
+        enhance: next,
+        aiMode: nextAiMode,
+      }))
+
+      const parts: string[] = []
+      if (
+        patch.srEnabled !== undefined ||
+        patch.srQuality !== undefined ||
+        patch.targetScale !== undefined
+      ) {
+        parts.push(
+          next.srEnabled ? `画质：${formatSrStatus(next)}` : '画质增强：关'
+        )
+      }
+      if (
+        patch.fiEnabled !== undefined ||
+        patch.fiMode !== undefined ||
+        patch.fiMultiplier !== undefined ||
+        patch.fiTargetFps !== undefined
+      ) {
+        parts.push(
+          next.fiEnabled ? `补帧：${formatFiStatus(next)}` : '补帧：关'
+        )
+      }
+      if (parts.length > 0) {
+        showOsd(parts.join(' · '))
+      }
+
       if (isTauri) {
-        void engineSetAiMode(mode)
-          .then((snap) => {
-            if (snap) setPlayback(snap)
-          })
-          .catch((error) => {
-            const msg = error instanceof Error ? error.message : String(error)
-            setLocalError(msg)
-          })
+        void flushEnhanceQueue()
       }
     },
-    [isTauri, showOsd]
+    [flushEnhanceQueue, isTauri, showOsd]
   )
-
-  const handleToggleAiQuick = useCallback(() => {
-    const current = playbackRef.current.aiMode
-    const target = current === 'off' ? lastNonOffAiRef.current : 'off'
-    handleAiModeChange(target)
-  }, [handleAiModeChange])
 
   const handleToggleCompare = useCallback(() => {
     const current = playbackRef.current.compare
@@ -485,7 +556,7 @@ export const App = () => {
     showOsd(nextEnabled ? 'A/B 对比开启' : 'A/B 对比关闭')
     if (isTauri) {
       void engineSetCompare(nextEnabled, current.splitRatio).then((snap) => {
-        if (snap) setPlayback(snap)
+        if (snap) setPlayback(normalizeSnapshot(snap))
       })
     }
   }, [isTauri, showOsd])
@@ -507,7 +578,9 @@ export const App = () => {
           if (latest === null) return
           pendingCompareRatioRef.current = null
           void engineSetCompare(true, latest).then((snap) => {
-            if (snap && !draggingCompareRef.current) setPlayback(snap)
+            if (snap && !draggingCompareRef.current) {
+              setPlayback(normalizeSnapshot(snap))
+            }
           })
         })
       }
@@ -560,8 +633,9 @@ export const App = () => {
         const result = await engineScreenshot(savePath)
         const parts = [`${result.width}×${result.height}`]
         if (result.copiedToClipboard) parts.push('已写入剪贴板')
-        if (result.savedPath)
+        if (result.savedPath) {
           parts.push(`已保存 ${pathBasename(result.savedPath)}`)
+        }
         showOsd(`截图成功：${parts.join(' · ')}`)
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error)
@@ -678,7 +752,20 @@ export const App = () => {
         case 'u':
         case 'U':
           event.preventDefault()
-          if (!event.repeat) handleToggleAiQuick()
+          if (!event.repeat) {
+            handleUpdateEnhance({
+              srEnabled: !playbackRef.current.enhance.srEnabled,
+            })
+          }
+          break
+        case 'i':
+        case 'I':
+          event.preventDefault()
+          if (!event.repeat) {
+            handleUpdateEnhance({
+              fiEnabled: !playbackRef.current.enhance.fiEnabled,
+            })
+          }
           break
         case 'o':
         case 'O':
@@ -709,16 +796,18 @@ export const App = () => {
           }
           break
         }
+        case '0':
+          event.preventDefault()
+          handleUpdateEnhance({ srEnabled: false, fiEnabled: false })
+          break
         case '1':
         case '2':
         case '3':
-        case '4':
-        case '5': {
-          const idx = Number(event.key) - 1
-          const mode = AI_MODE_OPTIONS[idx]
-          if (mode) {
+        case '4': {
+          const tier = SR_QUALITY_OPTIONS[Number(event.key) - 1]
+          if (tier) {
             event.preventDefault()
-            handleAiModeChange(mode.id)
+            handleUpdateEnhance({ srEnabled: true, srQuality: tier.id })
           }
           break
         }
@@ -728,18 +817,17 @@ export const App = () => {
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
-    handleAiModeChange,
     handleOpenVideo,
     handleRateChange,
     handleSeek,
     handleSetFullscreen,
-    handleToggleAiQuick,
     handleToggleCompare,
     handleToggleDanmaku,
     handleToggleFullscreen,
     handleToggleMute,
     handleTogglePlay,
     handleToggleTelemetry,
+    handleUpdateEnhance,
     handleVolumeChange,
     resetIdleTimer,
     runScreenshot,
@@ -795,8 +883,6 @@ export const App = () => {
   const effectiveCompareRatio =
     optimisticCompareRatio ?? playback.compare.splitRatio
 
-  // Note: allow Playwright / tests to hook synthetic play triggers if ever needed,
-  // while leaving playback controls strictly user-driven via IPC.
   void enginePlay
   void enginePause
 
@@ -821,7 +907,6 @@ export const App = () => {
         onChange={(e) => void handleDanmakuInputChange(e)}
       />
 
-      {/* Transparent DOM Danmaku Stage (sits cleanly over the Z-locked D3D11 backdrop HWND) */}
       <DanmakuLayer
         comments={comments}
         currentTime={playback.currentTime}
@@ -858,6 +943,7 @@ export const App = () => {
           visible={telemetryVisible && chromeVisible}
           telemetry={telemetry}
           aiMode={playback.aiMode}
+          enhance={playback.enhance}
           videoWidth={playback.videoWidth}
           videoHeight={playback.videoHeight}
         />
@@ -870,7 +956,7 @@ export const App = () => {
         fileName={playback.fileName}
         videoWidth={playback.videoWidth}
         videoHeight={playback.videoHeight}
-        aiMode={playback.aiMode}
+        enhance={playback.enhance}
         telemetry={telemetry}
         danmakuCount={comments.length}
         danmakuVisible={danmakuVisible}
@@ -897,7 +983,8 @@ export const App = () => {
           volume={playback.volume}
           muted={playback.muted}
           rate={playback.rate}
-          aiMode={playback.aiMode}
+          sourceFps={telemetry.sourceFps}
+          enhance={playback.enhance}
           compareEnabled={playback.compare.enabled}
           fullscreen={fullscreen}
           danmakuVisible={danmakuVisible}
@@ -912,8 +999,7 @@ export const App = () => {
           onVolumeChange={handleVolumeChange}
           onToggleMute={handleToggleMute}
           onRateChange={handleRateChange}
-          onAiModeChange={handleAiModeChange}
-          onToggleAiQuick={handleToggleAiQuick}
+          onUpdateEnhance={handleUpdateEnhance}
           onToggleCompare={handleToggleCompare}
           onToggleDanmaku={handleToggleDanmaku}
           onLoadDanmaku={() => void handleLoadDanmaku()}

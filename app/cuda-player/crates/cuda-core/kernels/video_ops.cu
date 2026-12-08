@@ -913,3 +913,158 @@ extern "C" __global__ void gpu_frame_diff_reduce(
         atomic_add_u64(out_sum, s_sum[0]);
     }
 }
+
+__device__ __forceinline__ float read_nchw_channel(
+    const void* src_nchw,
+    int is_f16,
+    unsigned int plane_stride,
+    unsigned int tensor_w,
+    int c_idx,
+    int x,
+    int y,
+    int content_w,
+    int content_h
+) {
+    int cx = dev_clamp_i(x, 0, content_w - 1);
+    int cy = dev_clamp_i(y, 0, content_h - 1);
+    unsigned int off = (unsigned int)c_idx * plane_stride + (unsigned int)cy * tensor_w + (unsigned int)cx;
+    if (is_f16) {
+        const unsigned short* p16 = (const unsigned short*)src_nchw;
+        return f16_to_f32(p16[off]);
+    } else {
+        const float* p32 = (const float*)src_nchw;
+        return p32[off];
+    }
+}
+
+// High-quality arbitrary-scale NCHW (Fp16/Fp32) -> RGBA8 with Catmull-Rom 4x4 bicubic
+// resampling, anti-ring clamp, and optional adaptive anime luminance sharpening.
+extern "C" __global__ void nchw_resize_sharpen_rgba8(
+    const void* src_nchw,
+    int is_f16,
+    unsigned int tensor_w,
+    unsigned int tensor_h,
+    unsigned int content_w,
+    unsigned int content_h,
+    int is_bgr,
+    unsigned char* dst_rgba,
+    unsigned int dst_pitch,
+    unsigned int out_w,
+    unsigned int out_h,
+    float sharpen_strength,
+    float line_darken
+) {
+    unsigned int dx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int dy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (dx >= out_w || dy >= out_h) return;
+
+    unsigned int plane_stride = tensor_w * tensor_h;
+    int r_ch = is_bgr ? 2 : 0;
+    int g_ch = 1;
+    int b_ch = is_bgr ? 0 : 2;
+    int cw = (int)content_w;
+    int ch = (int)content_h;
+
+    // Fast path when 1:1 crop with no post-sharpening requested.
+    if (content_w == out_w && content_h == out_h && sharpen_strength <= 1e-5f && line_darken <= 1e-5f) {
+        float r = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, r_ch, (int)dx, (int)dy, cw, ch);
+        float g = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, g_ch, (int)dx, (int)dy, cw, ch);
+        float b = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, b_ch, (int)dx, (int)dy, cw, ch);
+        write_rgba8_pixel(dst_rgba, dst_pitch, dx, dy, r, g, b);
+        return;
+    }
+
+    float sx = ((float)dx + 0.5f) * ((float)content_w / (float)out_w) - 0.5f;
+    float sy = ((float)dy + 0.5f) * ((float)content_h / (float)out_h) - 0.5f;
+    int ix = dev_floor_i(sx);
+    int iy = dev_floor_i(sy);
+    float tx = sx - (float)ix;
+    float ty = sy - (float)iy;
+
+    float rgb[3];
+    float y_patch[4][4];
+    int channels[3] = { r_ch, g_ch, b_ch };
+
+    for (int ch_i = 0; ch_i < 3; ++ch_i) {
+        float p[4][4];
+        for (int r = 0; r < 4; ++r) {
+            int py = iy - 1 + r;
+            for (int c = 0; c < 4; ++c) {
+                int px = ix - 1 + c;
+                float val = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, channels[ch_i], px, py, cw, ch);
+                p[r][c] = val;
+                if (ch_i == 0) y_patch[r][c] = 0.2126f * val;
+                else if (ch_i == 1) y_patch[r][c] += 0.7152f * val;
+                else y_patch[r][c] += 0.0722f * val;
+            }
+        }
+        float row0 = catmull_rom_4(p[0][0], p[0][1], p[0][2], p[0][3], tx);
+        float row1 = catmull_rom_4(p[1][0], p[1][1], p[1][2], p[1][3], tx);
+        float row2 = catmull_rom_4(p[2][0], p[2][1], p[2][2], p[2][3], tx);
+        float row3 = catmull_rom_4(p[3][0], p[3][1], p[3][2], p[3][3], tx);
+        float v = catmull_rom_4(row0, row1, row2, row3, ty);
+        float lmin = dev_minf(dev_minf(p[1][1], p[1][2]), dev_minf(p[2][1], p[2][2]));
+        float lmax = dev_maxf(dev_maxf(p[1][1], p[1][2]), dev_maxf(p[2][1], p[2][2]));
+        rgb[ch_i] = dev_clamp01(dev_clamp(v, lmin - 0.02f, lmax + 0.02f));
+    }
+
+    if (sharpen_strength > 1e-5f || line_darken > 1e-5f) {
+        int cx = (tx >= 0.5f) ? 2 : 1;
+        int cy = (ty >= 0.5f) ? 2 : 1;
+        float yc = y_patch[cy][cx];
+        float y_blur = (
+            y_patch[cy - 1][cx - 1] + 2.0f * y_patch[cy - 1][cx] + y_patch[cy - 1][cx + 1] +
+            2.0f * y_patch[cy][cx - 1] + 4.0f * yc + 2.0f * y_patch[cy][cx + 1] +
+            y_patch[cy + 1][cx - 1] + 2.0f * y_patch[cy + 1][cx] + y_patch[cy + 1][cx + 1]
+        ) * (1.0f / 16.0f);
+        float gx = (y_patch[cy - 1][cx + 1] + 2.0f * y_patch[cy][cx + 1] + y_patch[cy + 1][cx + 1]) -
+                   (y_patch[cy - 1][cx - 1] + 2.0f * y_patch[cy][cx - 1] + y_patch[cy + 1][cx - 1]);
+        float gy = (y_patch[cy + 1][cx - 1] + 2.0f * y_patch[cy + 1][cx] + y_patch[cy + 1][cx + 1]) -
+                   (y_patch[cy - 1][cx - 1] + 2.0f * y_patch[cy - 1][cx] + y_patch[cy - 1][cx + 1]);
+        float grad = (dev_fabs(gx) + dev_fabs(gy)) * 0.25f;
+        float edge_weight = dev_clamp01((grad - 0.015f) * 8.0f);
+        float hp = yc - y_blur;
+        float delta = sharpen_strength * edge_weight * hp;
+        float y_cur = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+        if (hp < -0.005f && y_cur < 0.72f) {
+            delta -= line_darken * (-hp) * dev_clamp01(1.0f - y_cur);
+        }
+        rgb[0] = dev_clamp01(rgb[0] + delta);
+        rgb[1] = dev_clamp01(rgb[1] + delta);
+        rgb[2] = dev_clamp01(rgb[2] + delta);
+    }
+
+    write_rgba8_pixel(dst_rgba, dst_pitch, dx, dy, rgb[0], rgb[1], rgb[2]);
+}
+
+// Elementwise GPU linear blend of two NCHW tensors (`Fp16` or `Fp32`):
+//   out[i] = (1 - alpha) * a[i] + alpha * b[i]
+// Used for zero-copy 3x RIFE temporal refinement (t = 1/3, 2/3) from quarter-frame RIFE outputs.
+extern "C" __global__ void nchw_blend_lerp(
+    const void* tensor_a,
+    const void* tensor_b,
+    void* tensor_out,
+    unsigned int num_elements,
+    int is_f16,
+    float alpha
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int stride = gridDim.x * blockDim.x;
+    float inv = 1.0f - alpha;
+    if (is_f16) {
+        const unsigned short* a16 = (const unsigned short*)tensor_a;
+        const unsigned short* b16 = (const unsigned short*)tensor_b;
+        unsigned short* o16 = (unsigned short*)tensor_out;
+        for (; idx < num_elements; idx += stride) {
+            float v = f16_to_f32(a16[idx]) * inv + f16_to_f32(b16[idx]) * alpha;
+            o16[idx] = f32_to_f16(dev_clamp01(v));
+        }
+    } else {
+        const float* a32 = (const float*)tensor_a;
+        const float* b32 = (const float*)tensor_b;
+        float* o32 = (float*)tensor_out;
+        for (; idx < num_elements; idx += stride) {
+            o32[idx] = dev_clamp01(a32[idx] * inv + b32[idx] * alpha);
+        }
+    }
+}

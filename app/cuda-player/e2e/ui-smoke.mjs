@@ -174,6 +174,15 @@ const run = async () => {
           filePath: null,
           fileName: null,
           aiMode: 'off',
+          enhance: {
+            srEnabled: false,
+            srQuality: 'quality',
+            targetScale: 'x2',
+            fiEnabled: false,
+            fiMode: 'multiplier',
+            fiMultiplier: 2,
+            fiTargetFps: 60,
+          },
           compare: { enabled: false, splitRatio: 0.5 },
           error: null,
         }
@@ -307,6 +316,21 @@ const run = async () => {
                 state.aiMode = args.mode
                 emit('playback-state', { ...state })
                 return { ...state }
+              case 'engine_set_enhance':
+                state.enhance = args.enhance
+                state.aiMode =
+                  !args.enhance.srEnabled && !args.enhance.fiEnabled
+                    ? 'off'
+                    : !args.enhance.srEnabled && args.enhance.fiEnabled
+                      ? 'rife2x'
+                      : args.enhance.srEnabled && args.enhance.fiEnabled
+                        ? 'rifePlusSpan2x'
+                        : args.enhance.srQuality === 'fast' ||
+                            args.enhance.srQuality === 'balanced'
+                          ? 'cudaSharpen2x'
+                          : 'span2x'
+                emit('playback-state', { ...state })
+                return { ...state }
               case 'engine_set_compare':
                 state.compare = {
                   enabled: args.enabled,
@@ -384,20 +408,52 @@ const run = async () => {
         '1.5×'
       )
 
-      // 5. AI menu -> select span2x -> select rifePlusSpan2x -> toggle switch
-      await page.getByTestId('btn-ai-menu').click()
-      await page.getByTestId('ai-mode-span2x').click()
+      // 5. SR menu -> test all 4 quality tiers & 6 target resolutions
+      await page.getByTestId('btn-sr-menu').click()
+      await page.getByTestId('sr-quality-fast').click()
       assert.equal(
-        await page.getByTestId('telemetry-hud').getAttribute('data-ai-mode'),
-        'span2x'
+        await page.getByTestId('telemetry-hud').getAttribute('data-sr-quality'),
+        'fast'
       )
-      await page.getByTestId('ai-mode-rifePlusSpan2x').click()
+      await page.getByTestId('sr-quality-balanced').click()
+      await page.getByTestId('sr-quality-quality').click()
+      await page.getByTestId('sr-quality-ultra').click()
       assert.equal(
-        await page.getByTestId('telemetry-hud').getAttribute('data-ai-mode'),
-        'rifePlusSpan2x'
+        await page.getByTestId('telemetry-hud').getAttribute('data-sr-quality'),
+        'ultra'
       )
+      for (const scale of ['x2', 'x4', '1080p', '2k', '4k', 'native']) {
+        await page.getByTestId(`sr-scale-${scale}`).click()
+        assert.equal(
+          await page
+            .getByTestId('telemetry-hud')
+            .getAttribute('data-target-scale'),
+          scale
+        )
+      }
+      await page.getByTestId('sr-scale-4k').click()
+      await page.getByTestId('btn-sr-menu').click()
 
-      // Close AI popover by clicking Compare button
+      // 5b. Dedicated Frame Interpolation (补帧) menu: 2x/3x/4x & target FPS 60/90/120/144
+      await page.getByTestId('btn-fi-menu').click()
+      for (const mult of [2, 3, 4]) {
+        await page.getByTestId(`fi-mult-${mult}`).click()
+        assert.equal(
+          (await page.getByTestId('fi-status-text').textContent())?.trim(),
+          `${mult}×`
+        )
+      }
+      await page.getByTestId('fi-mode-targetFps').click()
+      for (const fps of [60, 90, 120, 144]) {
+        await page.getByTestId(`fi-fps-${fps}`).click()
+        assert.equal(
+          (await page.getByTestId('fi-status-text').textContent())?.trim(),
+          `${fps}fps`
+        )
+      }
+      await page.getByTestId('btn-fi-menu').click()
+
+      // Toggle Compare via button & drag Compare grip
       await page.getByTestId('btn-compare').click()
       await page.getByTestId('compare-overlay').waitFor({ state: 'visible' })
       const gripBox = await page.getByTestId('compare-grip').boundingBox()
@@ -406,16 +462,26 @@ const run = async () => {
       await page.mouse.move(gripBox.x + 140, gripBox.y + 10)
       await page.mouse.up()
 
-      // 6. AI quick toggle
-      await page.getByTestId('btn-ai-toggle').click()
+      // 6. Quick SR & FI main toggle buttons
+      await page.getByTestId('btn-sr-toggle').click()
       assert.equal(
-        await page.getByTestId('telemetry-hud').getAttribute('data-ai-mode'),
-        'off'
+        (await page.getByTestId('sr-status-text').textContent())?.trim(),
+        '关'
       )
-      await page.getByTestId('btn-ai-toggle').click()
+      await page.getByTestId('btn-sr-toggle').click()
       assert.equal(
-        await page.getByTestId('telemetry-hud').getAttribute('data-ai-mode'),
-        'rifePlusSpan2x'
+        (await page.getByTestId('sr-status-text').textContent())?.trim(),
+        '4K · 极致'
+      )
+      await page.getByTestId('btn-fi-toggle').click()
+      assert.equal(
+        (await page.getByTestId('fi-status-text').textContent())?.trim(),
+        '关'
+      )
+      await page.getByTestId('btn-fi-toggle').click()
+      assert.equal(
+        (await page.getByTestId('fi-status-text').textContent())?.trim(),
+        '144fps'
       )
 
       // 7. Danmaku menu & TopBar danmaku actions
@@ -468,7 +534,7 @@ const run = async () => {
         'engine_set_volume',
         'engine_set_muted',
         'engine_set_rate',
-        'engine_set_ai_mode',
+        'engine_set_enhance',
         'engine_set_compare',
         'engine_screenshot',
         'engine_window_set_fullscreen',
@@ -483,7 +549,7 @@ const run = async () => {
         )
       }
 
-      // Keyboard shortcut coverage: Space, m, d, t, c, u, 1..5, [, ], Shift+S, f, Escape
+      // Keyboard shortcut coverage: Space, m, d, t, c, u, i, 1..4, 0, [, ], Shift+S, f, Escape
       const countBeforeKeys = calls.length
       await page.keyboard.press(' ')
       await page.keyboard.press('m')
@@ -491,7 +557,9 @@ const run = async () => {
       await page.keyboard.press('t')
       await page.keyboard.press('c')
       await page.keyboard.press('u')
+      await page.keyboard.press('i')
       await page.keyboard.press('2')
+      await page.keyboard.press('0')
       await page.keyboard.press(']')
       await page.keyboard.press('[')
       await page.keyboard.press('Shift+S')

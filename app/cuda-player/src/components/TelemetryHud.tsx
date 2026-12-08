@@ -1,10 +1,11 @@
-import type { AiMode, PipelineTelemetry } from '@/types/ipc'
-import { AI_MODE_OPTIONS } from '@/types/ipc'
+import type { AiMode, EnhanceConfig, PipelineTelemetry } from '@/types/ipc'
+import { formatFiStatus, formatSrStatus } from '@/types/ipc'
 
 export interface TelemetryHudProps {
   visible: boolean
   telemetry: PipelineTelemetry
   aiMode: AiMode
+  enhance: EnhanceConfig
   videoWidth: number
   videoHeight: number
 }
@@ -21,13 +22,11 @@ export const TelemetryHud = ({
   visible,
   telemetry,
   aiMode,
+  enhance,
   videoWidth,
   videoHeight,
 }: TelemetryHudProps) => {
   if (!visible) return null
-
-  const aiMeta =
-    AI_MODE_OPTIONS.find((m) => m.id === aiMode) ?? AI_MODE_OPTIONS[0]
 
   const stages = [
     { key: 'nvdec', label: 'NVDEC', ms: telemetry.nvdecMs, tone: 'bar-nvdec' },
@@ -51,12 +50,21 @@ export const TelemetryHud = ({
   const vramWarnClass =
     vramPct >= 90 ? 'is-critical' : vramPct >= 75 ? 'is-high' : ''
 
+  const modeSummary = enhance.srEnabled
+    ? formatSrStatus(enhance)
+    : enhance.fiEnabled
+      ? `补帧 ${formatFiStatus(enhance)}`
+      : '原画'
+
   return (
     <aside
       className="ink-telemetry-hud"
       data-testid="telemetry-hud"
       aria-label="CUDA Pipeline Telemetry"
       data-ai-mode={aiMode}
+      data-sr-quality={enhance.srQuality}
+      data-target-scale={enhance.targetScale}
+      data-fi-enabled={enhance.fiEnabled ? 'true' : 'false'}
     >
       <div className="ink-hud-head">
         <div className="ink-hud-gpu">
@@ -77,8 +85,7 @@ export const TelemetryHud = ({
           {telemetry.activeEp || 'CUDA Native'}
         </span>
         <span className="ink-dim-readout">
-          {outW > 0 && outH > 0 ? `${outW}×${outH}` : '--×--'} ·{' '}
-          {aiMeta.shortLabel}
+          {outW > 0 && outH > 0 ? `${outW}×${outH}` : '--×--'} · {modeSummary}
         </span>
       </div>
 

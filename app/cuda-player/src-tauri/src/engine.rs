@@ -1,7 +1,9 @@
 use crate::pipeline::{FrameStepMetrics, GpuVideoPipeline};
 use crate::types::ScreenshotResult;
 use cuda_core::CudaContext;
-use cuda_types::{AiMode, CompareConfig, PipelineTelemetry, PlaybackStateSnapshot};
+use cuda_types::{
+    AiMode, CompareConfig, EnhanceConfig, PipelineTelemetry, PlaybackStateSnapshot,
+};
 use d3d11_present::{CapturedFrame, CudaD3D11Presenter};
 use nvdec::{AudioPacketDecoder, AudioPlayer, Demuxer, GpuFrame, MasterClock, NvdecConfig, NvdecDecoder};
 use parking_lot::{Mutex, RwLock};
@@ -34,8 +36,8 @@ enum EngineCmd {
         seconds: f64,
         reply: mpsc::SyncSender<Result<PlaybackStateSnapshot, String>>,
     },
-    SetAiMode {
-        mode: AiMode,
+    SetEnhance {
+        enhance: EnhanceConfig,
         reply: mpsc::SyncSender<Result<PlaybackStateSnapshot, String>>,
     },
     Wake,
@@ -48,7 +50,7 @@ enum EngineCmd {
 }
 
 struct SharedControls {
-    ai_mode: Mutex<AiMode>,
+    enhance: Mutex<EnhanceConfig>,
     compare: Mutex<CompareConfig>,
     pending_resize: Mutex<Option<(u32, u32)>>,
     compare_seq: AtomicU64,
@@ -107,6 +109,7 @@ impl PlaybackEngine {
             file_path: None,
             file_name: None,
             ai_mode: AiMode::Off,
+            enhance: EnhanceConfig::default(),
             compare: CompareConfig::default(),
             error: None,
         }));
@@ -135,7 +138,7 @@ impl PlaybackEngine {
         }
 
         let shared = Arc::new(SharedControls {
-            ai_mode: Mutex::new(AiMode::Off),
+            enhance: Mutex::new(EnhanceConfig::default()),
             compare: Mutex::new(CompareConfig::default()),
             pending_resize: Mutex::new(None),
             compare_seq: AtomicU64::new(0),
@@ -299,17 +302,29 @@ impl PlaybackEngine {
         snap
     }
 
-    pub fn set_ai_mode(&self, mode: AiMode) -> Result<PlaybackStateSnapshot, String> {
+    pub fn set_enhance(&self, enhance: EnhanceConfig) -> Result<PlaybackStateSnapshot, String> {
+        let enhance = enhance.sanitized();
+        let mode = enhance.to_legacy_ai_mode();
+        *self.shared.enhance.lock() = enhance;
+        {
+            let mut st = self.state.write();
+            st.enhance = enhance;
+            st.ai_mode = mode;
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.cmd_tx
-            .send(EngineCmd::SetAiMode {
-                mode,
+            .send(EngineCmd::SetEnhance {
+                enhance,
                 reply: reply_tx,
             })
             .map_err(|_| "playback engine shut down".to_string())?;
         reply_rx
             .recv()
-            .map_err(|_| "playback engine aborted set_ai_mode".to_string())?
+            .map_err(|_| "playback engine aborted set_enhance".to_string())?
+    }
+
+    pub fn set_ai_mode(&self, mode: AiMode) -> Result<PlaybackStateSnapshot, String> {
+        self.set_enhance(EnhanceConfig::from_legacy_ai_mode(mode))
     }
 
     pub fn set_compare(&self, enabled: bool, split_ratio: f32) -> PlaybackStateSnapshot {
@@ -648,10 +663,11 @@ fn playback_thread_main(
             if !shared.clock.is_playing() {
                 if let Some(m) = media.as_ref() {
                     if let Some(frame) = m.current_frame.as_ref() {
-                        let mode = *shared.ai_mode.lock();
+                        let enhance = *shared.enhance.lock();
+                        let mode = enhance.to_legacy_ai_mode();
                         let compare = *shared.compare.lock();
                         if let Ok(metrics) =
-                            pipeline.redraw_paused(frame, mode, compare, 0)
+                            pipeline.redraw_paused_enhance(frame, enhance, compare, 0)
                         {
                             tracker.record_step(&metrics, mode);
                             let tel = tracker.sync_snapshot(
@@ -679,7 +695,7 @@ fn playback_thread_main(
         }
         if now.saturating_duration_since(tracker.last_tel_emit) >= Duration::from_millis(500) {
             let src_fps = media.as_ref().map(|m| m.demuxer.fps() as f32).unwrap_or(0.0);
-            let mode = *shared.ai_mode.lock();
+            let mode = shared.enhance.lock().to_legacy_ai_mode();
             let tel = tracker.sync_snapshot(&telemetry, &pipeline, src_fps, is_playing, mode);
             let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
             tracker.last_tel_emit = now;
@@ -777,15 +793,17 @@ fn playback_thread_main(
             continue;
         }
 
-        let mode = *shared.ai_mode.lock();
+        let enhance = *shared.enhance.lock();
+        let mode = enhance.to_legacy_ai_mode();
         let compare = *shared.compare.lock();
         let allow_rife = next_frame.pts_us + 60_000 >= clock_pos_us;
         let mut interrupt_cmd: Option<EngineCmd> = None;
         let src_fps = m.demuxer.fps() as f32;
 
-        let step_res = pipeline.process_and_present_frame(
+        let step_res = pipeline.process_and_present_enhance(
             &next_frame,
-            mode,
+            enhance,
+            src_fps,
             compare,
             0,
             allow_rife,
@@ -981,20 +999,25 @@ fn handle_command(
             true
         }
 
-        EngineCmd::SetAiMode { mode, reply } => {
-            *shared.ai_mode.lock() = mode;
+        EngineCmd::SetEnhance { enhance, reply } => {
+            let enhance = enhance.sanitized();
+            let mode = enhance.to_legacy_ai_mode();
+            *shared.enhance.lock() = enhance;
             pipeline.reset_temporal();
-            pipeline.ensure_mode_ready(mode);
+            pipeline.ensure_enhance_ready(enhance);
             if let Some(m) = media.as_ref() {
                 if let Some(frame) = m.current_frame.as_ref() {
                     let compare = *shared.compare.lock();
-                    if let Ok(metrics) = pipeline.redraw_paused(frame, mode, compare, 0) {
+                    if let Ok(metrics) =
+                        pipeline.redraw_paused_enhance(frame, enhance, compare, 0)
+                    {
                         tracker.record_step(&metrics, mode);
                     }
                 }
             }
             let snap = {
                 let mut st = state.write();
+                st.enhance = enhance;
                 st.ai_mode = mode;
                 if st.file_path.is_some() {
                     st.current_time = shared.clock.position_secs().max(0.0);
@@ -1088,13 +1111,21 @@ fn open_media_file(
     let first_frame = pump_next_video_frame(&mut active, tracker)?;
     pump_audio(&mut active, audio_player);
 
-    let mode = *shared.ai_mode.lock();
+    let enhance = *shared.enhance.lock();
+    let mode = enhance.to_legacy_ai_mode();
     let compare = *shared.compare.lock();
-    pipeline.ensure_mode_ready(mode);
+    pipeline.ensure_enhance_ready(enhance);
 
     if let Some(frame) = first_frame {
-        let metrics =
-            pipeline.process_and_present_frame(&frame, mode, compare, 0, false, |_| true)?;
+        let metrics = pipeline.process_and_present_enhance(
+            &frame,
+            enhance,
+            info.fps as f32,
+            compare,
+            0,
+            false,
+            |_| true,
+        )?;
         tracker.record_step(&metrics, mode);
         active.current_frame = Some(frame);
     } else {
@@ -1125,6 +1156,7 @@ fn open_media_file(
         st.file_path = Some(path.to_string());
         st.file_name = file_name;
         st.ai_mode = mode;
+        st.enhance = enhance;
         st.compare = compare;
         st.error = None;
         st.clone()
@@ -1262,13 +1294,21 @@ fn seek_media(
         chosen = Some(frame);
     }
 
-    let mode = *shared.ai_mode.lock();
+    let enhance = *shared.enhance.lock();
+    let mode = enhance.to_legacy_ai_mode();
     let compare = *shared.compare.lock();
 
     let landed_secs = if let Some(frame) = chosen {
         let frame_secs = (frame.pts_us.max(0) as f64) / 1_000_000.0;
-        let metrics =
-            pipeline.process_and_present_frame(&frame, mode, compare, 0, false, |_| true)?;
+        let metrics = pipeline.process_and_present_enhance(
+            &frame,
+            enhance,
+            m.demuxer.fps() as f32,
+            compare,
+            0,
+            false,
+            |_| true,
+        )?;
         tracker.record_step(&metrics, mode);
         m.current_frame = Some(frame);
         frame_secs
@@ -1303,7 +1343,9 @@ fn sync_state_snapshot(
     st.volume = shared.clock.volume();
     st.muted = shared.clock.is_muted();
     st.rate = shared.clock.rate();
-    st.ai_mode = *shared.ai_mode.lock();
+    let enhance = *shared.enhance.lock();
+    st.enhance = enhance;
+    st.ai_mode = enhance.to_legacy_ai_mode();
     st.compare = *shared.compare.lock();
     if media.is_some() {
         let pos = shared.clock.position_secs().max(0.0);

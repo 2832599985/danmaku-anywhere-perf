@@ -3,7 +3,7 @@ pub mod pipeline;
 pub mod types;
 
 use cuda_core::CudaContext;
-use cuda_types::{AiMode, PipelineTelemetry, PlaybackStateSnapshot};
+use cuda_types::{AiMode, EnhanceConfig, PipelineTelemetry, PlaybackStateSnapshot};
 use d3d11_present::CudaD3D11Presenter;
 use engine::PlaybackEngine;
 use std::sync::Arc;
@@ -79,6 +79,17 @@ async fn engine_set_ai_mode(
     tauri::async_runtime::spawn_blocking(move || eng.set_ai_mode(mode))
         .await
         .map_err(|e| format!("set_ai_mode task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn engine_set_enhance(
+    engine: State<'_, SharedEngine>,
+    enhance: EnhanceConfig,
+) -> Result<PlaybackStateSnapshot, String> {
+    let eng = Arc::clone(&engine);
+    tauri::async_runtime::spawn_blocking(move || eng.set_enhance(enhance))
+        .await
+        .map_err(|e| format!("set_enhance task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -263,6 +274,7 @@ pub fn run() {
             engine_set_muted,
             engine_set_rate,
             engine_set_ai_mode,
+            engine_set_enhance,
             engine_set_compare,
             engine_screenshot,
             engine_get_state,

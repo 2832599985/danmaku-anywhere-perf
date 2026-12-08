@@ -1,5 +1,6 @@
 import type {
   AiMode,
+  EnhanceConfig,
   LaunchArgs,
   PipelineTelemetry,
   PlaybackStateSnapshot,
@@ -93,6 +94,13 @@ export const engineSetAiMode = async (
 ): Promise<PlaybackStateSnapshot | null> => {
   if (!isTauriRuntime()) return null
   return invokeCmd<PlaybackStateSnapshot>('engine_set_ai_mode', { mode })
+}
+
+export const engineSetEnhance = async (
+  enhance: EnhanceConfig
+): Promise<PlaybackStateSnapshot | null> => {
+  if (!isTauriRuntime()) return null
+  return invokeCmd<PlaybackStateSnapshot>('engine_set_enhance', { enhance })
 }
 
 export const engineSetCompare = async (

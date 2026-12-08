@@ -99,6 +99,194 @@ pub enum AiMode {
     RifePlusSpan2x,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SrQuality {
+    /// NVRTC CUDA Catmull-Rom + light anime edge sharpen.
+    Fast,
+    /// NVRTC CUDA Catmull-Rom + strong anime line restoration & sharpen.
+    Balanced,
+    /// TensorRT FP16 AI 2x super-resolution + CUDA Catmull-Rom scaling to target resolution.
+    #[default]
+    Quality,
+    /// TensorRT FP16 AI 2x super-resolution + CUDA Catmull-Rom target scaling & crisp edge sharpen.
+    Ultra,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetScale {
+    Native,
+    #[default]
+    X2,
+    X4,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "2k")]
+    P1440,
+    #[serde(rename = "4k")]
+    P2160,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FiMode {
+    #[default]
+    Multiplier,
+    TargetFps,
+}
+
+/// Full CUDA/TensorRT super-resolution & frame-interpolation configuration matching `app/player`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhanceConfig {
+    pub sr_enabled: bool,
+    pub sr_quality: SrQuality,
+    pub target_scale: TargetScale,
+    pub fi_enabled: bool,
+    pub fi_mode: FiMode,
+    /// Fixed multiplier when `fi_mode == FiMode::Multiplier` (`2`, `3`, or `4`).
+    pub fi_multiplier: u8,
+    /// Target output FPS when `fi_mode == FiMode::TargetFps` (`60`, `90`, `120`, or `144`).
+    pub fi_target_fps: u16,
+}
+
+impl Default for EnhanceConfig {
+    fn default() -> Self {
+        Self {
+            sr_enabled: false,
+            sr_quality: SrQuality::Quality,
+            target_scale: TargetScale::X2,
+            fi_enabled: false,
+            fi_mode: FiMode::Multiplier,
+            fi_multiplier: 2,
+            fi_target_fps: 60,
+        }
+    }
+}
+
+impl EnhanceConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.fi_multiplier = self.fi_multiplier.clamp(2, 4);
+        self.fi_target_fps = match self.fi_target_fps {
+            0..=75 => 60,
+            76..=105 => 90,
+            106..=132 => 120,
+            _ => 144,
+        };
+        self
+    }
+
+    pub fn uses_ai_sr(self) -> bool {
+        self.sr_enabled && matches!(self.sr_quality, SrQuality::Quality | SrQuality::Ultra)
+    }
+
+    /// Resolves even target output dimensions clamped safely within 4K UHD (`3840x2160`) for 8 GB VRAM.
+    pub fn resolve_output_dims(self, src_w: u32, src_h: u32) -> (u32, u32) {
+        let sw = src_w.max(2);
+        let sh = src_h.max(2);
+        if !self.sr_enabled {
+            return (sw, sh);
+        }
+        let (raw_w, raw_h) = match self.target_scale {
+            TargetScale::Native => (sw, sh),
+            TargetScale::X2 => (sw.saturating_mul(2), sh.saturating_mul(2)),
+            TargetScale::X4 => (sw.saturating_mul(4), sh.saturating_mul(4)),
+            TargetScale::P1080 => {
+                let h = 1080u32;
+                let w = ((sw as f64) * (h as f64) / (sh as f64)).round() as u32;
+                (w, h)
+            }
+            TargetScale::P1440 => {
+                let h = 1440u32;
+                let w = ((sw as f64) * (h as f64) / (sh as f64)).round() as u32;
+                (w, h)
+            }
+            TargetScale::P2160 => {
+                let h = 2160u32;
+                let w = ((sw as f64) * (h as f64) / (sh as f64)).round() as u32;
+                (w, h)
+            }
+        };
+
+        const MAX_W: f64 = 3840.0;
+        const MAX_H: f64 = 2160.0;
+        let scale_down = (MAX_W / (raw_w.max(2) as f64))
+            .min(MAX_H / (raw_h.max(2) as f64))
+            .min(1.0);
+        let w = (((raw_w as f64) * scale_down).round() as u32).max(2) & !1;
+        let h = (((raw_h as f64) * scale_down).round() as u32).max(2) & !1;
+        (w.max(2), h.max(2))
+    }
+
+    /// Resolves effective temporal interpolation multiplier (`1`, `2`, `3`, or `4`).
+    pub fn resolve_fi_multiplier(self, source_fps: f32) -> u8 {
+        if !self.fi_enabled {
+            return 1;
+        }
+        match self.fi_mode {
+            FiMode::Multiplier => self.fi_multiplier.clamp(2, 4),
+            FiMode::TargetFps => {
+                let src = if source_fps.is_finite() && source_fps > 5.0 {
+                    source_fps
+                } else {
+                    24.0
+                };
+                ((self.fi_target_fps as f32) / src).ceil().clamp(2.0, 4.0) as u8
+            }
+        }
+    }
+
+    pub fn from_legacy_ai_mode(mode: AiMode) -> Self {
+        match mode {
+            AiMode::Off => Self::default(),
+            AiMode::CudaSharpen2x => Self {
+                sr_enabled: true,
+                sr_quality: SrQuality::Balanced,
+                target_scale: TargetScale::X2,
+                ..Self::default()
+            },
+            AiMode::Span2x => Self {
+                sr_enabled: true,
+                sr_quality: SrQuality::Quality,
+                target_scale: TargetScale::X2,
+                ..Self::default()
+            },
+            AiMode::Rife2x => Self {
+                sr_enabled: false,
+                fi_enabled: true,
+                fi_mode: FiMode::Multiplier,
+                fi_multiplier: 2,
+                ..Self::default()
+            },
+            AiMode::RifePlusSpan2x => Self {
+                sr_enabled: true,
+                sr_quality: SrQuality::Quality,
+                target_scale: TargetScale::X2,
+                fi_enabled: true,
+                fi_mode: FiMode::Multiplier,
+                fi_multiplier: 2,
+                ..Self::default()
+            },
+        }
+    }
+
+    pub fn to_legacy_ai_mode(self) -> AiMode {
+        match (self.sr_enabled, self.fi_enabled) {
+            (false, false) => AiMode::Off,
+            (false, true) => AiMode::Rife2x,
+            (true, false) => {
+                if self.uses_ai_sr() {
+                    AiMode::Span2x
+                } else {
+                    AiMode::CudaSharpen2x
+                }
+            }
+            (true, true) => AiMode::RifePlusSpan2x,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompareConfig {
@@ -149,6 +337,7 @@ pub struct PlaybackStateSnapshot {
     pub file_path: Option<String>,
     pub file_name: Option<String>,
     pub ai_mode: AiMode,
+    pub enhance: EnhanceConfig,
     pub compare: CompareConfig,
     pub error: Option<String>,
 }
@@ -184,4 +373,37 @@ pub fn trt_cache_dir() -> PathBuf {
 
 pub fn ptx_cache_dir() -> PathBuf {
     assets_root().join("ptx-cache")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_target_dims_and_fi_multiplier() {
+        let mut cfg = EnhanceConfig {
+            sr_enabled: true,
+            sr_quality: SrQuality::Quality,
+            target_scale: TargetScale::X4,
+            fi_enabled: true,
+            fi_mode: FiMode::Multiplier,
+            fi_multiplier: 4,
+            fi_target_fps: 120,
+        };
+        assert_eq!(cfg.resolve_output_dims(640, 360), (2560, 1440));
+        assert_eq!(cfg.resolve_output_dims(1920, 1080), (3840, 2160));
+        cfg.target_scale = TargetScale::P1080;
+        assert_eq!(cfg.resolve_output_dims(640, 360), (1920, 1080));
+        cfg.target_scale = TargetScale::P1440;
+        assert_eq!(cfg.resolve_output_dims(640, 360), (2560, 1440));
+        cfg.target_scale = TargetScale::P2160;
+        assert_eq!(cfg.resolve_output_dims(640, 360), (3840, 2160));
+        assert_eq!(cfg.resolve_fi_multiplier(24.0), 4);
+        cfg.fi_mode = FiMode::TargetFps;
+        cfg.fi_target_fps = 60;
+        assert_eq!(cfg.resolve_fi_multiplier(24.0), 3);
+        assert_eq!(cfg.resolve_fi_multiplier(30.0), 2);
+        cfg.fi_target_fps = 120;
+        assert_eq!(cfg.resolve_fi_multiplier(30.0), 4);
+    }
 }

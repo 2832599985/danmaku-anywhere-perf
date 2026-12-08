@@ -150,6 +150,8 @@ pub struct VideoCudaKernels {
     fn_compare_split_f16: CudaFunction,
     fn_anime_sharpen_2x: CudaFunction,
     fn_frame_diff_reduce: CudaFunction,
+    fn_nchw_resize_sharpen: CudaFunction,
+    fn_nchw_blend_lerp: CudaFunction,
 }
 
 impl VideoCudaKernels {
@@ -169,6 +171,8 @@ impl VideoCudaKernels {
             fn_compare_split_f16: module.get_function("compare_split_nchw_f16_rgba8")?,
             fn_anime_sharpen_2x: module.get_function("cuda_anime_sharpen_2x_rgba8")?,
             fn_frame_diff_reduce: module.get_function("gpu_frame_diff_reduce")?,
+            fn_nchw_resize_sharpen: module.get_function("nchw_resize_sharpen_rgba8")?,
+            fn_nchw_blend_lerp: module.get_function("nchw_blend_lerp")?,
             ctx: ctx.clone(),
             _module: module,
             ptx_info,
@@ -954,6 +958,127 @@ impl VideoCudaKernels {
     ) -> Result<FrameDiffStats> {
         self.frame_diff_reduce_async(tensor_a, tensor_b, num_elements, dtype, scratch_16b, stream)?;
         self.read_frame_diff_stats(scratch_16b, num_elements, thresholds, stream)
+    }
+
+    /// Resizes an NCHW `[1, 3, tensor_h, tensor_w]` tensor (active area `content_w x content_h`)
+    /// to packed `RGBA8` (`out_w x out_h`) via Catmull-Rom 4x4 bicubic + optional anime sharpen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nchw_resize_sharpen_to_rgba8(
+        &self,
+        src_nchw: CuDevicePtr,
+        dtype: TensorDtype,
+        mut tensor_w: u32,
+        mut tensor_h: u32,
+        mut content_w: u32,
+        mut content_h: u32,
+        order: ChannelOrder,
+        dst_rgba: CuDevicePtr,
+        mut dst_pitch: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+        cfg: AnimeSharpenConfig,
+        stream: CuStreamHandle,
+    ) -> Result<()> {
+        check_ptr("src_nchw", src_nchw)?;
+        check_ptr("dst_rgba", dst_rgba)?;
+        check_nonzero_dims("tensor", tensor_w, tensor_h)?;
+        check_nonzero_dims("content", content_w, content_h)?;
+        check_nonzero_dims("out_rgba8", out_w, out_h)?;
+        if content_w > tensor_w || content_h > tensor_h {
+            return Err(CudaError::InvalidArgument(format!(
+                "content ({content_w}x{content_h}) exceeds tensor ({tensor_w}x{tensor_h})"
+            )));
+        }
+        if dst_pitch < out_w * 4 {
+            return Err(CudaError::InvalidArgument(format!(
+                "dst_pitch ({dst_pitch}) < out_w * 4 ({})",
+                out_w * 4
+            )));
+        }
+
+        let mut src_addr = src_nchw.0;
+        let mut is_f16 = match dtype {
+            TensorDtype::Fp32 => 0i32,
+            TensorDtype::Fp16 => 1i32,
+        };
+        let mut is_bgr = order.as_bgr_flag();
+        let mut dst_addr = dst_rgba.0;
+        let mut sharpen = cfg.sharpen_strength.max(0.0);
+        let mut darken = cfg.line_darken.max(0.0);
+
+        let mut params: [*mut c_void; 13] = [
+            &mut src_addr as *mut u64 as *mut c_void,
+            &mut is_f16 as *mut i32 as *mut c_void,
+            &mut tensor_w as *mut u32 as *mut c_void,
+            &mut tensor_h as *mut u32 as *mut c_void,
+            &mut content_w as *mut u32 as *mut c_void,
+            &mut content_h as *mut u32 as *mut c_void,
+            &mut is_bgr as *mut i32 as *mut c_void,
+            &mut dst_addr as *mut u64 as *mut c_void,
+            &mut dst_pitch as *mut u32 as *mut c_void,
+            &mut out_w as *mut u32 as *mut c_void,
+            &mut out_h as *mut u32 as *mut c_void,
+            &mut sharpen as *mut f32 as *mut c_void,
+            &mut darken as *mut f32 as *mut c_void,
+        ];
+
+        unsafe {
+            self.fn_nchw_resize_sharpen.launch(
+                grid_2d(out_w, out_h),
+                [BLOCK_X, BLOCK_Y, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    /// Blends two same-shaped NCHW GPU tensors (`out = (1 - alpha) * a + alpha * b`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn nchw_blend_lerp(
+        &self,
+        tensor_a: CuDevicePtr,
+        tensor_b: CuDevicePtr,
+        tensor_out: CuDevicePtr,
+        mut num_elements: u32,
+        dtype: TensorDtype,
+        mut alpha: f32,
+        stream: CuStreamHandle,
+    ) -> Result<()> {
+        check_ptr("tensor_a", tensor_a)?;
+        check_ptr("tensor_b", tensor_b)?;
+        check_ptr("tensor_out", tensor_out)?;
+        if num_elements == 0 {
+            return Ok(());
+        }
+        alpha = alpha.clamp(0.0, 1.0);
+        let mut a_addr = tensor_a.0;
+        let mut b_addr = tensor_b.0;
+        let mut out_addr = tensor_out.0;
+        let mut is_f16 = match dtype {
+            TensorDtype::Fp32 => 0i32,
+            TensorDtype::Fp16 => 1i32,
+        };
+        let blocks = num_elements.div_ceil(REDUCE_BLOCK * 4).clamp(1, 2048);
+
+        let mut params: [*mut c_void; 6] = [
+            &mut a_addr as *mut u64 as *mut c_void,
+            &mut b_addr as *mut u64 as *mut c_void,
+            &mut out_addr as *mut u64 as *mut c_void,
+            &mut num_elements as *mut u32 as *mut c_void,
+            &mut is_f16 as *mut i32 as *mut c_void,
+            &mut alpha as *mut f32 as *mut c_void,
+        ];
+
+        unsafe {
+            self.fn_nchw_blend_lerp.launch(
+                [blocks, 1, 1],
+                [REDUCE_BLOCK, 1, 1],
+                0,
+                stream,
+                &mut params,
+            )
+        }
     }
 }
 

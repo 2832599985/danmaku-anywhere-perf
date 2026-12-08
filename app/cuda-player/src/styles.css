@@ -1085,7 +1085,8 @@ body,
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  line-height: 1.05;
+  gap: 2px;
+  line-height: 1.15;
 }
 
 .ink-split-label {
@@ -1152,6 +1153,48 @@ body,
   width: 196px;
 }
 
+.ink-popover-wide {
+  width: 364px;
+}
+
+.ink-popover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ink-popover-subhead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--paper);
+}
+
+.ink-popover-en {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: var(--paper-dim);
+}
+
+.ink-split-btn.is-fi-accent.is-lit {
+  border-color: var(--vermilion);
+}
+
+.ink-split-btn.is-fi-accent.is-lit .ink-split-main {
+  background: var(--vermilion);
+  color: var(--paper);
+}
+
+.ink-split-btn.is-fi-accent.is-lit .ink-split-caret {
+  background: var(--vermilion);
+  color: var(--paper);
+  border-left-color: rgba(10, 10, 12, 0.45);
+}
+
 .ink-popover-head {
   padding: 10px 14px 8px;
   border-bottom: var(--line-subtle);
@@ -1190,6 +1233,37 @@ body,
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 6px;
+}
+
+.ink-toggle-grid-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.ink-toggle-grid-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+@media (max-width: 1080px) {
+  .ink-controls-wrap {
+    padding: 26px 14px 16px;
+  }
+  .ink-volume-group {
+    margin-left: 4px;
+    gap: 6px;
+  }
+  .ink-volume-bar {
+    width: 48px;
+  }
+  .ink-volume-readout {
+    display: none;
+  }
+  .ink-split-main {
+    padding: 0 7px;
+    gap: 5px;
+  }
+  .ink-text-square-btn {
+    padding: 0 8px;
+  }
 }
 
 .ink-grid-cell {
@@ -1375,7 +1449,7 @@ body,
   position: absolute;
   top: 62px;
   right: 26px;
-  width: 296px;
+  width: 326px;
   z-index: 25;
   padding: 10px 14px 12px;
   background: var(--ink-scrim-heavy);
@@ -1449,6 +1523,8 @@ body,
   padding: 2px 6px;
   border: 1px solid rgba(244, 241, 232, 0.36);
   color: var(--paper);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ink-ep-tag.ep-trt {
@@ -1466,6 +1542,9 @@ body,
   font-size: 11px;
   font-weight: 700;
   color: var(--paper-mid);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ink-hud-kpis {
@@ -1684,7 +1763,7 @@ body,
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  z-index: 48;
+  z-index: 32;
   background: var(--ink);
   border: var(--line-strong);
   box-shadow: var(--shadow-4);
