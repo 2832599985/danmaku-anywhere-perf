@@ -1,0 +1,11 @@
+target/
+dist/
+node_modules/
+.cuda-runtime/
+.models/
+.trt-cache/
+*.ptx
+*.engine
+*.log
+src-tauri/gen/
+src-tauri/target/

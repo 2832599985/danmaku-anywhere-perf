@@ -1,0 +1,11 @@
+[package]
+name = "danmaku-cuda-player"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "danmaku_cuda_player_lib"
+crate-type = ["rlib"]
+
+[dependencies]
+cuda-types.workspace = true

@@ -1,0 +1,7 @@
+[package]
+name = "d3d11-present"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cuda-types.workspace = true

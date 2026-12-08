@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/cuda-types",
+  "crates/cuda-core",
+  "crates/nvdec",
+  "crates/ai-pipeline",
+  "crates/d3d11-present",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2"
+tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libloading = "0.8"
+parking_lot = "0.12"
+bytemuck = { version = "1", features = ["derive"] }
+cuda-types = { path = "crates/cuda-types" }
