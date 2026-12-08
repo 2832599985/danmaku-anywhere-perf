@@ -2,9 +2,10 @@
 //! click-through child-HWND embedding behind Tauri WebView2, and headless offscreen render targets.
 
 use crate::error::{D3d11Error, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11RenderTargetView,
@@ -25,19 +26,24 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, PostMessageW,
-    RegisterClassExW, SetWindowPos, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, HWND_BOTTOM,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_APP, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, RegisterClassExW, SetWindowPos, CS_HREDRAW, CS_VREDRAW,
+    HTTRANSPARENT, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_ACTIVATE, WM_APP, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 const WM_APP_DESTROY_CHILD: u32 = WM_APP + 0x44;
 const CHILD_CLASS_NAME: PCWSTR = w!("DanmakuCudaPlayerDCompChild");
+static BACKDROP_SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterInfo {
@@ -214,9 +220,10 @@ pub enum CompositionAlphaMode {
     Premultiplied,
 }
 
-/// Embedded DirectComposition host sitting behind Tauri's WebView2 child window.
+/// DirectComposition video backdrop window Z-locked immediately behind Tauri's transparent WebView2 HWND.
 pub struct CompositionHost {
     pub d3d: D3D11DeviceHost,
+    pub parent_hwnd: HWND,
     pub child_hwnd: HWND,
     creator_thread_id: u32,
     pub dcomp_device: IDCompositionDesktopDevice,
@@ -235,8 +242,9 @@ pub struct CompositionHost {
 unsafe impl Send for CompositionHost {}
 
 impl CompositionHost {
-    /// Creates a click-through borderless child `HWND` at the bottom of `parent_hwnd`'s Z-order
-    /// (`HWND_BOTTOM`) and binds a flip-model DirectComposition swap chain to it.
+    /// Creates an unowned click-through borderless `WS_POPUP` backdrop `HWND` locked directly
+    /// behind `parent_hwnd` (`SetWindowPos(backdrop, parent, ...)`) and attaches a flip-model
+    /// DirectComposition swap chain to it so transparent WebView2 pixels reveal live GPU video.
     pub fn new(parent_hwnd: isize, width: u32, height: u32) -> Result<Self> {
         let parent = HWND(parent_hwnd as *mut core::ffi::c_void);
         // SAFETY: IsWindow safely validates whether the passed HWND is currently valid.
@@ -253,18 +261,29 @@ impl CompositionHost {
             .map_err(|e| D3d11Error::win32("GetModuleHandleW", e))?;
         let hinstance = HINSTANCE(hmodule.0);
 
-        // SAFETY: Creates a borderless click-through child window under `parent` with no GDI redirection bitmap.
+        // Compute initial screen coordinates for `parent` client area.
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: parent is valid; ClientToScreen resolves screen client origin.
+        unsafe {
+            let _ = ClientToScreen(parent, &mut origin);
+        }
+
+        // SAFETY: Creates a non-activating, click-through, unowned popup window without GDI redirection.
+        // Keeping hwndParent = None ensures Windows allows placing it behind `parent` in Z-order.
         let child_hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT,
+                WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOREDIRECTIONBITMAP,
                 CHILD_CLASS_NAME,
                 w!("DanmakuCudaVideoLayer"),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                0,
-                0,
+                WS_POPUP | WS_CLIPSIBLINGS,
+                origin.x,
+                origin.y,
                 width as i32,
                 height as i32,
-                Some(parent),
+                None,
                 None,
                 Some(hinstance),
                 None,
@@ -272,19 +291,16 @@ impl CompositionHost {
         }
         .map_err(|e| D3d11Error::win32("CreateWindowExW", e))?;
 
-        // SAFETY: Places child video HWND at HWND_BOTTOM so WebView2 renders on top.
+        // SAFETY: Synchronizes position, size, visibility, and Z-order behind `parent`.
         unsafe {
-            SetWindowPos(
-                child_hwnd,
-                Some(HWND_BOTTOM),
-                0,
-                0,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
+            sync_backdrop_to_owner(parent, child_hwnd);
+            let _ = SetWindowSubclass(
+                parent,
+                Some(owner_subclass_proc),
+                child_hwnd.0 as usize,
+                child_hwnd.0 as usize,
+            );
         }
-        .map_err(|e| D3d11Error::win32("SetWindowPos(HWND_BOTTOM)", e))?;
 
         // SAFETY: GetCurrentThreadId is always valid.
         let creator_thread_id = unsafe { GetCurrentThreadId() };
@@ -299,8 +315,8 @@ impl CompositionHost {
             unsafe { DCompositionCreateDevice2(&dxgi_device) }
                 .map_err(|e| D3d11Error::win32("DCompositionCreateDevice2", e))?;
 
-        // SAFETY: CreateTargetForHwnd binds DirectComposition visual tree to child_hwnd (topmost = false).
-        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(child_hwnd, false) }
+        // SAFETY: CreateTargetForHwnd binds DirectComposition visual tree directly to backdrop HWND.
+        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(child_hwnd, true) }
             .map_err(|e| D3d11Error::win32("IDCompositionDesktopDevice::CreateTargetForHwnd", e))?;
 
         // SAFETY: Creates root visual for swapchain content.
@@ -326,6 +342,7 @@ impl CompositionHost {
 
         Ok(Self {
             d3d,
+            parent_hwnd: parent,
             child_hwnd,
             creator_thread_id,
             dcomp_device,
@@ -346,21 +363,6 @@ impl CompositionHost {
         if width == self.width && height == self.height {
             return Ok(());
         }
-
-        // Keep child HWND positioned behind WebView2 at the new bounds.
-        // SAFETY: child_hwnd is owned by self and valid until Drop.
-        unsafe {
-            SetWindowPos(
-                self.child_hwnd,
-                Some(HWND_BOTTOM),
-                0,
-                0,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE,
-            )
-        }
-        .map_err(|e| D3d11Error::win32("SetWindowPos(resize)", e))?;
 
         // All backbuffer views and context bindings MUST be released before ResizeBuffers.
         // SAFETY: Clears OM render target binding and drops COM views before ResizeBuffers.
@@ -438,16 +440,23 @@ impl Drop for CompositionHost {
         self.rtv = None;
         self.backbuffer = None;
 
-        // SAFETY: DestroyWindow must run on creator thread; if dropped elsewhere, post destroy msg.
+        // SAFETY: DestroyWindow & RemoveWindowSubclass must run on creator thread; if dropped elsewhere, post destroy msg.
         unsafe {
             if !self.child_hwnd.is_invalid() && IsWindow(Some(self.child_hwnd)).as_bool() {
                 if GetCurrentThreadId() == self.creator_thread_id {
+                    if !self.parent_hwnd.is_invalid() && IsWindow(Some(self.parent_hwnd)).as_bool() {
+                        let _ = RemoveWindowSubclass(
+                            self.parent_hwnd,
+                            Some(owner_subclass_proc),
+                            self.child_hwnd.0 as usize,
+                        );
+                    }
                     let _ = DestroyWindow(self.child_hwnd);
                 } else {
                     let _ = PostMessageW(
                         Some(self.child_hwnd),
                         WM_APP_DESTROY_CHILD,
-                        WPARAM(0),
+                        WPARAM(self.parent_hwnd.0 as usize),
                         LPARAM(0),
                     );
                 }
@@ -571,6 +580,84 @@ fn register_child_window_class() -> Result<()> {
     Ok(())
 }
 
+unsafe fn sync_backdrop_to_owner(owner_hwnd: HWND, backdrop_hwnd: HWND) {
+    if owner_hwnd.is_invalid()
+        || backdrop_hwnd.is_invalid()
+        || !IsWindow(Some(owner_hwnd)).as_bool()
+        || !IsWindow(Some(backdrop_hwnd)).as_bool()
+    {
+        return;
+    }
+    if BACKDROP_SYNC_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let owner_visible = IsWindowVisible(owner_hwnd).as_bool() && !IsIconic(owner_hwnd).as_bool();
+    if !owner_visible {
+        let _ = SetWindowPos(
+            backdrop_hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
+        BACKDROP_SYNC_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+
+    let mut client_rect = RECT::default();
+    if GetClientRect(owner_hwnd, &mut client_rect).is_ok() {
+        let mut origin = POINT { x: 0, y: 0 };
+        if ClientToScreen(owner_hwnd, &mut origin).as_bool() {
+            let w = (client_rect.right - client_rect.left).max(1);
+            let h = (client_rect.bottom - client_rect.top).max(1);
+            let _ = SetWindowPos(
+                backdrop_hwnd,
+                Some(owner_hwnd),
+                origin.x,
+                origin.y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    BACKDROP_SYNC_ACTIVE.store(false, Ordering::Release);
+}
+
+unsafe extern "system" fn owner_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    dw_ref_data: usize,
+) -> LRESULT {
+    let backdrop_hwnd = HWND(dw_ref_data as *mut core::ffi::c_void);
+    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+
+    match msg {
+        WM_WINDOWPOSCHANGED | WM_MOVE | WM_SIZE | WM_SHOWWINDOW | WM_ACTIVATE | WM_DPICHANGED => {
+            sync_backdrop_to_owner(hwnd, backdrop_hwnd);
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(owner_subclass_proc), uid_subclass);
+            if !backdrop_hwnd.is_invalid() && IsWindow(Some(backdrop_hwnd)).as_bool() {
+                let _ = PostMessageW(Some(backdrop_hwnd), WM_APP_DESTROY_CHILD, WPARAM(0), LPARAM(0));
+            }
+        }
+        _ => {}
+    }
+
+    result
+}
+
 unsafe extern "system" fn video_child_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -579,9 +666,18 @@ unsafe extern "system" fn video_child_wndproc(
 ) -> LRESULT {
     match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_APP_DESTROY_CHILD => {
             // SAFETY: Runs on the window's creator thread.
+            if wparam.0 != 0 {
+                let parent = HWND(wparam.0 as *mut core::ffi::c_void);
+                if unsafe { IsWindow(Some(parent)) }.as_bool() {
+                    let _ = unsafe {
+                        RemoveWindowSubclass(parent, Some(owner_subclass_proc), hwnd.0 as usize)
+                    };
+                }
+            }
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }

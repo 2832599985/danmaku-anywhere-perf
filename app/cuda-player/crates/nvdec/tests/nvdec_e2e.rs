@@ -405,8 +405,10 @@ fn test_master_clock_and_audio_player() {
     clock.set_muted(false);
     assert!((clock.effective_gain() - 0.6).abs() < 1e-6);
 
-    // Initialize AudioPlayer against real WASAPI (or headless fallback) and feed real AAC audio
-    let player = AudioPlayer::new_or_headless(MasterClock::new());
+    // Initialize AudioPlayer silently (clock muted beforehand) and feed real AAC audio
+    let audio_clock = MasterClock::new();
+    audio_clock.set_muted(true);
+    let player = AudioPlayer::new_or_headless(audio_clock);
     let path = fixture_path("test.mp4");
     let mut demux = Demuxer::open(&path).expect("open test.mp4");
     let ainfo = demux.audio_info().expect("test.mp4 audio").clone();

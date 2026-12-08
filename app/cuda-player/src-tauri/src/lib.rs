@@ -9,8 +9,8 @@ use engine::PlaybackEngine;
 use std::sync::Arc;
 use tauri::{Manager, State, WebviewWindow, WindowEvent};
 use types::{
-    check_runtime, parse_launch_args, LaunchArgs, LaunchArgsState, RuntimeCheckResult,
-    ScreenshotResult,
+    check_runtime, env_flag_enabled, parse_launch_args, LaunchArgs, LaunchArgsState,
+    RuntimeCheckResult, ScreenshotResult,
 };
 
 pub type SharedEngine = Arc<PlaybackEngine>;
@@ -152,6 +152,21 @@ fn engine_window_set_fullscreen(window: WebviewWindow, fullscreen: bool) -> Resu
     window.set_fullscreen(fullscreen).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn engine_read_file_bytes(path: String) -> Result<Vec<u8>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        const MAX_DANMAKU_BYTES: u64 = 64 * 1024 * 1024;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("failed to inspect `{path}`: {e}"))?;
+        if meta.len() > MAX_DANMAKU_BYTES {
+            return Err(format!("file `{path}` exceeds 64 MB limit"));
+        }
+        std::fs::read(&path).map_err(|e| format!("failed to read `{path}`: {e}"))
+    })
+    .await
+    .map_err(|e| format!("read task failed: {e}"))?
+}
+
 #[cfg(target_os = "windows")]
 fn configure_transparent_webview(window: &WebviewWindow) -> Result<(), String> {
     window
@@ -186,16 +201,30 @@ fn configure_transparent_webview(_window: &WebviewWindow) -> Result<(), String> 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let launch_args = parse_launch_args(std::env::args().skip(1), &cwd);
+    let mut launch_args = parse_launch_args(std::env::args().skip(1), &cwd);
+    if env_flag_enabled("CUDA_PLAYER_MUTE") {
+        launch_args.muted = true;
+    }
+    let initial_muted = launch_args.muted;
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(LaunchArgsState::new(launch_args))
-        .setup(|app| {
-            let window = app
-                .get_webview_window("main")
-                .ok_or_else(|| "missing main webview window".to_string())?;
+        .setup(move |app| {
+            let builder = tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("Danmaku CUDA Player · Zero-Copy")
+            .inner_size(1280.0, 760.0)
+            .min_inner_size(880.0, 540.0)
+            .resizable(true)
+            .decorations(false)
+            .shadow(false)
+            .transparent(true);
+            let window = builder.build().map_err(|e| e.to_string())?;
 
             configure_transparent_webview(&window)?;
 
@@ -219,6 +248,7 @@ pub fn run() {
                 app.handle().clone(),
                 ctx,
                 presenter,
+                initial_muted,
             )?);
             app.manage(engine);
             Ok(())
@@ -244,6 +274,7 @@ pub fn run() {
             engine_window_close,
             engine_window_start_dragging,
             engine_window_set_fullscreen,
+            engine_read_file_bytes,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

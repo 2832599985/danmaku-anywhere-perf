@@ -29,6 +29,7 @@ pub struct RuntimeCheckResult {
 pub struct LaunchArgs {
     pub video_path: Option<String>,
     pub danmaku_path: Option<String>,
+    pub muted: bool,
 }
 
 #[derive(Default)]
@@ -66,7 +67,16 @@ fn resolve_path(raw: &str, cwd: &Path) -> String {
     }
 }
 
-/// Parses `--video <path>` and `--danmaku <path>` (or a single positional video path).
+pub fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Parses `--video <path>`, `--danmaku <path>`, and `--muted` (or a single positional video path).
 pub fn parse_launch_args<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> LaunchArgs {
     let mut out = LaunchArgs::default();
     let mut iter = args.into_iter().peekable();
@@ -102,6 +112,20 @@ pub fn parse_launch_args<I: IntoIterator<Item = String>>(args: I, cwd: &Path) ->
                     out.danmaku_path = Some(resolve_path(trimmed, cwd));
                 }
             }
+            continue;
+        }
+        if arg == "--muted" || arg == "--mute" {
+            out.muted = true;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--muted=")
+            .or_else(|| arg.strip_prefix("--mute="))
+        {
+            out.muted = matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
             continue;
         }
         if arg.starts_with('-') {
@@ -210,18 +234,34 @@ mod tests {
     fn parses_flags_and_positional_args() {
         let cwd = Path::new(r"D:\videos");
         let a = parse_launch_args(
-            ["--video".into(), "ep1.mp4".into(), "--danmaku".into(), "ep1.xml".into()],
+            [
+                "--video".into(),
+                "ep1.mp4".into(),
+                "--danmaku".into(),
+                "ep1.xml".into(),
+                "--muted".into(),
+            ],
             cwd,
         );
         assert_eq!(a.video_path.as_deref(), Some(r"D:\videos\ep1.mp4"));
         assert_eq!(a.danmaku_path.as_deref(), Some(r"D:\videos\ep1.xml"));
+        assert!(a.muted);
 
         let b = parse_launch_args(["--unknown".into(), r"C:\clip.mkv".into()], cwd);
         assert_eq!(b.video_path.as_deref(), Some(r"C:\clip.mkv"));
         assert_eq!(b.danmaku_path, None);
+        assert!(!b.muted);
 
-        let c = parse_launch_args(["--video=sub\\test.mp4".into(), "--danmaku=sub\\d.json".into()], cwd);
+        let c = parse_launch_args(
+            [
+                "--video=sub\\test.mp4".into(),
+                "--danmaku=sub\\d.json".into(),
+                "--mute=true".into(),
+            ],
+            cwd,
+        );
         assert_eq!(c.video_path.as_deref(), Some(r"D:\videos\sub\test.mp4"));
         assert_eq!(c.danmaku_path.as_deref(), Some(r"D:\videos\sub\d.json"));
+        assert!(c.muted);
     }
 }

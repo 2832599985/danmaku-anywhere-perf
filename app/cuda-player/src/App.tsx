@@ -40,6 +40,7 @@ import {
   listenGpuTelemetry,
   listenPlaybackState,
   pickDanmakuFile,
+  pickScreenshotSavePath,
   pickVideoFile,
   readLocalTextFile,
 } from '@/lib/tauriIpc'
@@ -54,9 +55,9 @@ import {
   INITIAL_PLAYBACK_STATE,
   INITIAL_RUNTIME_STATUS,
   INITIAL_TELEMETRY,
+  RATE_OPTIONS,
 } from '@/types/ipc'
 import {
-  formatDuration,
   isDanmakuPath,
   isVideoPath,
   parseDanmakuText,
@@ -64,16 +65,15 @@ import {
 } from '@/utils/danmaku'
 import { decodeTextBytes } from '@/utils/decodeText'
 
-interface OsdToast {
+const CHROME_IDLE_MS = 2500
+
+interface OsdNotice {
   id: number
   text: string
-  tone?: 'normal' | 'accent' | 'warn'
 }
 
-const CHROME_IDLE_MS = 2500
-const OSD_TTL_MS = 1400
-
-const clamp01 = (n: number): number => Math.min(1, Math.max(0, n))
+const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
+const clampSplit = (v: number): number => Math.min(0.98, Math.max(0.02, v))
 
 export const App = () => {
   const isTauri = isTauriRuntime()
@@ -83,7 +83,7 @@ export const App = () => {
   )
   const [telemetry, setTelemetry] =
     useState<PipelineTelemetry>(INITIAL_TELEMETRY)
-  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeCheckResult>(
+  const [runtime, setRuntime] = useState<RuntimeCheckResult>(
     INITIAL_RUNTIME_STATUS
   )
   const [runtimeChecked, setRuntimeChecked] = useState(false)
@@ -95,24 +95,24 @@ export const App = () => {
   const [fullscreen, setFullscreen] = useState(false)
 
   const [chromeVisible, setChromeVisible] = useState(true)
-  const [hoveringChrome, setHoveringChrome] = useState(false)
-  const [scrubbing, setScrubbing] = useState(false)
+  const [isDraggingOver, setIsDraggingOver] = useState(false)
+  const [draggingControl, setDraggingControl] = useState(false)
   const [draggingCompare, setDraggingCompare] = useState(false)
+  const [popoverOpen, setPopoverOpen] = useState(false)
+  const [hoveringChrome, setHoveringChrome] = useState(false)
   const [optimisticCompareRatio, setOptimisticCompareRatio] = useState<
     number | null
   >(null)
-
-  const [dragActive, setDragActive] = useState(false)
-  const [screenshotPending, setScreenshotPending] = useState(false)
   const [localError, setLocalError] = useState<string | null>(null)
-  const [osd, setOsd] = useState<OsdToast | null>(null)
+  const [screenshotPending, setScreenshotPending] = useState(false)
+  const [osd, setOsd] = useState<OsdNotice | null>(null)
 
-  const browserDanmakuInputRef = useRef<HTMLInputElement | null>(null)
+  const danmakuFileInputRef = useRef<HTMLInputElement | null>(null)
   const idleTimerRef = useRef<number | null>(null)
   const osdTimerRef = useRef<number | null>(null)
   const osdSeqRef = useRef(0)
   const stageClickTimerRef = useRef<number | null>(null)
-
+  const lastNonOffAiRef = useRef<AiMode>('span2x')
   const compareRafRef = useRef<number | null>(null)
   const pendingCompareRatioRef = useRef<number | null>(null)
   const lastCompareDragAtRef = useRef(0)
@@ -121,91 +121,103 @@ export const App = () => {
   playbackRef.current = playback
   const draggingCompareRef = useRef(draggingCompare)
   draggingCompareRef.current = draggingCompare
-  const receivedStateEventRef = useRef(false)
-  const danmakuVisibleRef = useRef(danmakuVisible)
-  danmakuVisibleRef.current = danmakuVisible
   const telemetryVisibleRef = useRef(telemetryVisible)
   telemetryVisibleRef.current = telemetryVisible
+  const danmakuVisibleRef = useRef(danmakuVisible)
+  danmakuVisibleRef.current = danmakuVisible
   const fullscreenRef = useRef(fullscreen)
   fullscreenRef.current = fullscreen
 
-  const showOsd = useCallback(
-    (text: string, tone: OsdToast['tone'] = 'normal') => {
-      osdSeqRef.current += 1
-      const id = osdSeqRef.current
-      setOsd({ id, text, tone })
-      if (osdTimerRef.current !== null) {
-        window.clearTimeout(osdTimerRef.current)
-      }
-      osdTimerRef.current = window.setTimeout(() => {
-        setOsd((prev) => (prev?.id === id ? null : prev))
-      }, OSD_TTL_MS)
-    },
-    []
-  )
+  if (playback.aiMode !== 'off') {
+    lastNonOffAiRef.current = playback.aiMode
+  }
 
-  const loadDanmakuContent = useCallback(
-    async (text: string, sourceName: string) => {
+  const showOsd = useCallback((text: string) => {
+    osdSeqRef.current += 1
+    setOsd({ id: osdSeqRef.current, text })
+    if (osdTimerRef.current !== null) {
+      window.clearTimeout(osdTimerRef.current)
+    }
+    osdTimerRef.current = window.setTimeout(() => {
+      setOsd(null)
+      osdTimerRef.current = null
+    }, 1100)
+  }, [])
+
+  const applyDanmakuText = useCallback(
+    async (text: string, label: string) => {
       try {
         const parsed = await parseDanmakuText(text)
         setComments(parsed.comments)
-        setDanmakuName(sourceName)
+        setDanmakuName(label)
         setDanmakuVisible(true)
         setLocalError(null)
         showOsd(
-          `已加载弹幕 · ${parsed.comments.length.toLocaleString()} 条`,
-          'accent'
+          `已挂载 ${parsed.comments.length.toLocaleString()} 条弹幕 (${parsed.format === 'bilibili-xml' ? 'XML' : 'JSON'})`
         )
       } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error)
-        setLocalError(`弹幕解析失败: ${msg}`)
+        const msg = error instanceof Error ? error.message : '弹幕文件解析失败'
+        setLocalError(msg)
+        showOsd('弹幕解析失败')
       }
     },
     [showOsd]
   )
 
-  const loadDanmakuFromPath = useCallback(
-    async (path: string) => {
-      try {
-        const text = await readLocalTextFile(path)
-        await loadDanmakuContent(text, pathBasename(path))
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error)
-        setLocalError(`读取弹幕失败: ${msg}`)
-      }
-    },
-    [loadDanmakuContent]
-  )
-
-  const openVideoFromPath = useCallback(
-    async (path: string) => {
+  const openVideoPath = useCallback(
+    async (filePath: string) => {
       setLocalError(null)
       if (!isTauri) {
-        showOsd('Vite 浏览器预览模式（需在 Tauri 中运行原生后端）', 'warn')
+        const name = pathBasename(filePath)
+        setPlayback((prev) => ({
+          ...prev,
+          playing: true,
+          currentTime: 0,
+          duration: 120,
+          videoWidth: 1920,
+          videoHeight: 1080,
+          filePath,
+          fileName: name,
+          error: null,
+        }))
+        showOsd(`打开：${name}`)
         return
       }
       try {
-        const snap = await engineOpen(path)
+        const snap = await engineOpen(filePath)
         if (snap) {
           setPlayback(snap)
-        } else {
-          const latest = await engineGetState()
-          if (latest.filePath) setPlayback(latest)
+          setLocalError(snap.error)
+          showOsd(`播放：${snap.fileName ?? pathBasename(filePath)}`)
         }
-        showOsd(`打开视频 · ${pathBasename(path)}`)
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error)
-        setLocalError(`打开视频失败: ${msg}`)
+        setLocalError(msg)
+        showOsd('视频打开失败')
       }
     },
     [isTauri, showOsd]
   )
 
-  // Initial Tauri event listeners, runtime probe, state hydration, and startup launch args.
+  const openDanmakuPath = useCallback(
+    async (filePath: string) => {
+      try {
+        const text = await readLocalTextFile(filePath)
+        await applyDanmakuText(text, pathBasename(filePath))
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        setLocalError(`读取弹幕失败：${msg}`)
+      }
+    },
+    [applyDanmakuText]
+  )
+
   useEffect(() => {
-    const offState = listenPlaybackState((snapshot) => {
-      receivedStateEventRef.current = true
-      setPlayback(snapshot)
+    let active = true
+    const unlistenState = listenPlaybackState((snap) => {
+      if (!active) return
+      setPlayback(snap)
+      if (snap.error) setLocalError(snap.error)
       if (
         !draggingCompareRef.current &&
         performance.now() - lastCompareDragAtRef.current > 180
@@ -213,77 +225,64 @@ export const App = () => {
         setOptimisticCompareRatio(null)
       }
     })
-    const offTelemetry = listenGpuTelemetry((nextTelemetry) => {
-      setTelemetry(nextTelemetry)
+    const unlistenTel = listenGpuTelemetry((tel) => {
+      if (!active) return
+      setTelemetry(tel)
     })
 
-    if (isTauri) {
-      void engineGetState()
-        .then((initialState) => {
-          if (!receivedStateEventRef.current) {
-            setPlayback(initialState)
-          }
-        })
-        .catch(() => undefined)
-      void engineGetTelemetry()
-        .then(setTelemetry)
-        .catch(() => undefined)
-      void engineCheckRuntime()
-        .then((status) => {
-          setRuntimeStatus(status)
-          setRuntimeChecked(true)
-        })
-        .catch(() => {
-          setRuntimeChecked(true)
-        })
-      void engineTakeLaunchArgsOnce().then(async (launchArgs) => {
-        if (launchArgs.videoPath) {
-          await openVideoFromPath(launchArgs.videoPath)
-        }
-        if (launchArgs.danmakuPath) {
-          await loadDanmakuFromPath(launchArgs.danmakuPath)
-        }
-      })
-    } else {
-      setRuntimeChecked(true)
-    }
-
-    return () => {
-      offState()
-      offTelemetry()
-    }
-  }, [isTauri, loadDanmakuFromPath, openVideoFromPath])
-
-  // Tauri native file drag & drop subscription.
-  useEffect(() => {
-    const offDrag = listenDragDrop((payload) => {
-      if (payload.type === 'enter') {
-        setDragActive(true)
-      } else if (payload.type === 'leave') {
-        setDragActive(false)
-      } else if (payload.type === 'drop') {
-        setDragActive(false)
-        const videoPath = payload.paths.find(isVideoPath)
-        const danmakuPath = payload.paths.find(isDanmakuPath)
-        if (videoPath) void openVideoFromPath(videoPath)
-        if (danmakuPath) void loadDanmakuFromPath(danmakuPath)
-        if (!videoPath && !danmakuPath && payload.paths.length > 0) {
-          setLocalError(`不支持的文件类型: ${pathBasename(payload.paths[0])}`)
+    const unlistenDrop = listenDragDrop((payload) => {
+      if (!active) return
+      if (payload.type === 'enter' || payload.type === 'over') {
+        setIsDraggingOver(true)
+        return
+      }
+      setIsDraggingOver(false)
+      if (payload.type === 'drop' && payload.paths.length > 0) {
+        const videoPath = payload.paths.find((p) => isVideoPath(p))
+        const dmkPath = payload.paths.find((p) => isDanmakuPath(p))
+        if (dmkPath) void openDanmakuPath(dmkPath)
+        if (videoPath) void openVideoPath(videoPath)
+        if (!videoPath && !dmkPath) {
+          setLocalError(`不支持的文件类型：${pathBasename(payload.paths[0])}`)
         }
       }
     })
-    return offDrag
-  }, [loadDanmakuFromPath, openVideoFromPath])
 
-  // Chrome 2.5s auto-hide timer during active playback.
-  const displayError = playback.error ?? localError
-  const keepChromePinned =
-    playback.filePath === null ||
+    void (async () => {
+      const [rt, initSnap, initTel, launchArgs] = await Promise.all([
+        engineCheckRuntime().catch(() => INITIAL_RUNTIME_STATUS),
+        engineGetState().catch(() => INITIAL_PLAYBACK_STATE),
+        engineGetTelemetry().catch(() => INITIAL_TELEMETRY),
+        engineTakeLaunchArgsOnce(),
+      ])
+      if (!active) return
+      setRuntime(rt)
+      setRuntimeChecked(true)
+      setPlayback(initSnap)
+      setTelemetry(initTel)
+      if (launchArgs.danmakuPath) {
+        void openDanmakuPath(launchArgs.danmakuPath)
+      }
+      if (launchArgs.videoPath) {
+        void openVideoPath(launchArgs.videoPath)
+      }
+    })()
+
+    return () => {
+      active = false
+      unlistenState()
+      unlistenTel()
+      unlistenDrop()
+    }
+  }, [openDanmakuPath, openVideoPath])
+
+  const shouldPinChrome =
+    !playback.filePath ||
     !playback.playing ||
-    Boolean(displayError) ||
-    hoveringChrome ||
-    scrubbing ||
-    draggingCompare
+    draggingControl ||
+    draggingCompare ||
+    popoverOpen ||
+    hoveringChrome
 
   const resetIdleTimer = useCallback(() => {
     setChromeVisible(true)
@@ -291,13 +290,13 @@ export const App = () => {
       window.clearTimeout(idleTimerRef.current)
       idleTimerRef.current = null
     }
-    if (!keepChromePinned) {
+    if (!shouldPinChrome) {
       idleTimerRef.current = window.setTimeout(() => {
         setChromeVisible(false)
         idleTimerRef.current = null
       }, CHROME_IDLE_MS)
     }
-  }, [keepChromePinned])
+  }, [shouldPinChrome])
 
   useEffect(() => {
     resetIdleTimer()
@@ -323,84 +322,78 @@ export const App = () => {
     }
   }, [])
 
-  // Player actions
   const handleOpenVideo = useCallback(async () => {
     if (!isTauri) {
-      showOsd('浏览器预览模式不支持本地硬解，请使用 Tauri 窗口', 'warn')
+      showOsd('桌面端原生打开：请先通过 Tauri 启动')
       return
     }
     try {
       const selected = await pickVideoFile()
-      if (selected) await openVideoFromPath(selected)
+      if (selected) {
+        await openVideoPath(selected)
+      }
     } catch (error) {
-      setLocalError(
-        `选择视频失败: ${error instanceof Error ? error.message : String(error)}`
-      )
+      const msg = error instanceof Error ? error.message : String(error)
+      setLocalError(msg)
     }
-  }, [isTauri, openVideoFromPath, showOsd])
+  }, [isTauri, openVideoPath, showOsd])
 
   const handleLoadDanmaku = useCallback(async () => {
     if (!isTauri) {
-      browserDanmakuInputRef.current?.click()
+      danmakuFileInputRef.current?.click()
       return
     }
     try {
       const selected = await pickDanmakuFile()
-      if (selected) await loadDanmakuFromPath(selected)
+      if (selected) {
+        await openDanmakuPath(selected)
+      }
     } catch (error) {
-      setLocalError(
-        `选择弹幕失败: ${error instanceof Error ? error.message : String(error)}`
-      )
+      const msg = error instanceof Error ? error.message : String(error)
+      setLocalError(msg)
     }
-  }, [isTauri, loadDanmakuFromPath])
+  }, [isTauri, openDanmakuPath])
 
-  const handleBrowserDanmakuFile = useCallback(
+  const handleDanmakuInputChange = useCallback(
     async (event: ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0]
       event.target.value = ''
       if (!file) return
-      try {
-        const bytes = new Uint8Array(await file.arrayBuffer())
-        await loadDanmakuContent(decodeTextBytes(bytes), file.name)
-      } catch (error) {
-        setLocalError(
-          `读取弹幕失败: ${error instanceof Error ? error.message : String(error)}`
-        )
-      }
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const text = decodeTextBytes(bytes)
+      await applyDanmakuText(text, file.name)
     },
-    [loadDanmakuContent]
+    [applyDanmakuText]
   )
 
+  const handleClearDanmaku = useCallback(() => {
+    setComments([])
+    setDanmakuName(null)
+    showOsd('已清空弹幕')
+  }, [showOsd])
+
   const handleTogglePlay = useCallback(() => {
-    const current = playbackRef.current
-    if (!current.filePath) return
-    const nextPlaying = !current.playing
+    if (!playbackRef.current.filePath) return
+    const nextPlaying = !playbackRef.current.playing
     setPlayback((prev) => ({ ...prev, playing: nextPlaying }))
     showOsd(nextPlaying ? '播放' : '暂停')
     if (isTauri) {
-      void (current.playing ? enginePause() : enginePlay())
-        .then((snap) => {
-          if (snap) setPlayback(snap)
-        })
-        .catch(() =>
-          engineTogglePlay().then((snap) => {
-            if (snap) setPlayback(snap)
-          })
-        )
+      void engineTogglePlay().then((snap) => {
+        if (snap) setPlayback(snap)
+      })
     }
   }, [isTauri, showOsd])
 
   const handleSeek = useCallback(
     (seconds: number) => {
-      const current = playbackRef.current
-      if (!current.filePath) return
-      const clamped =
-        current.duration > 0
-          ? Math.min(current.duration, Math.max(0, seconds))
-          : Math.max(0, seconds)
-      setPlayback((prev) => ({ ...prev, currentTime: clamped }))
+      if (!playbackRef.current.filePath) return
+      const target = Math.max(
+        0,
+        Math.min(playbackRef.current.duration || seconds, seconds)
+      )
+      setPlayback((prev) => ({ ...prev, currentTime: target }))
       if (isTauri) {
-        void engineSeek(clamped).then((snap) => {
+        void engineSeek(target).then((snap) => {
           if (snap) setPlayback(snap)
         })
       }
@@ -408,40 +401,24 @@ export const App = () => {
     [isTauri]
   )
 
-  const handleSeekDelta = useCallback(
-    (delta: number) => {
-      const current = playbackRef.current
-      if (!current.filePath) return
-      const target =
-        current.duration > 0
-          ? Math.min(current.duration, Math.max(0, current.currentTime + delta))
-          : Math.max(0, current.currentTime + delta)
-      handleSeek(target)
-      showOsd(`${delta >= 0 ? '+' : ''}${delta}s · ${formatDuration(target)}`)
-    },
-    [handleSeek, showOsd]
-  )
-
   const handleVolumeChange = useCallback(
-    (volume: number) => {
-      const next = clamp01(volume)
-      setPlayback((prev) => ({
-        ...prev,
-        volume: next,
-        muted: next === 0,
-      }))
+    (vol: number) => {
+      const clamped = clamp01(vol)
+      const nextMuted = clamped === 0
+      setPlayback((prev) => ({ ...prev, volume: clamped, muted: nextMuted }))
+      showOsd(nextMuted ? '静音' : `音量 ${Math.round(clamped * 100)}%`)
       if (isTauri) {
-        void engineSetVolume(next).then((snap) => {
+        void engineSetVolume(clamped).then((snap) => {
           if (snap) setPlayback(snap)
         })
-        if (playbackRef.current.muted && next > 0) {
-          void engineSetMuted(false).then((snap) => {
+        if (playbackRef.current.muted !== nextMuted) {
+          void engineSetMuted(nextMuted).then((snap) => {
             if (snap) setPlayback(snap)
           })
         }
       }
     },
-    [isTauri]
+    [isTauri, showOsd]
   )
 
   const handleToggleMute = useCallback(() => {
@@ -450,7 +427,7 @@ export const App = () => {
     showOsd(
       nextMuted
         ? '静音'
-        : `音量 ${Math.round(playbackRef.current.volume * 100)}%`
+        : `取消静音 (${Math.round(playbackRef.current.volume * 100)}%)`
     )
     if (isTauri) {
       void engineSetMuted(nextMuted).then((snap) => {
@@ -474,20 +451,29 @@ export const App = () => {
 
   const handleAiModeChange = useCallback(
     (mode: AiMode) => {
-      setPlayback((prev) => ({ ...prev, aiMode: mode }))
+      if (mode !== 'off') lastNonOffAiRef.current = mode
       const meta = AI_MODE_OPTIONS.find((item) => item.id === mode)
-      showOsd(
-        `管线 · ${meta?.label ?? mode}`,
-        mode === 'off' ? 'normal' : 'accent'
-      )
+      setPlayback((prev) => ({ ...prev, aiMode: mode }))
+      showOsd(`AI 模式：${meta?.label ?? mode}`)
       if (isTauri) {
-        void engineSetAiMode(mode).then((snap) => {
-          if (snap) setPlayback(snap)
-        })
+        void engineSetAiMode(mode)
+          .then((snap) => {
+            if (snap) setPlayback(snap)
+          })
+          .catch((error) => {
+            const msg = error instanceof Error ? error.message : String(error)
+            setLocalError(msg)
+          })
       }
     },
     [isTauri, showOsd]
   )
+
+  const handleToggleAiQuick = useCallback(() => {
+    const current = playbackRef.current.aiMode
+    const target = current === 'off' ? lastNonOffAiRef.current : 'off'
+    handleAiModeChange(target)
+  }, [handleAiModeChange])
 
   const handleToggleCompare = useCallback(() => {
     const current = playbackRef.current.compare
@@ -496,10 +482,7 @@ export const App = () => {
       ...prev,
       compare: { ...prev.compare, enabled: nextEnabled },
     }))
-    showOsd(
-      nextEnabled ? 'A/B 对比开启' : 'A/B 对比关闭',
-      nextEnabled ? 'accent' : 'normal'
-    )
+    showOsd(nextEnabled ? 'A/B 对比开启' : 'A/B 对比关闭')
     if (isTauri) {
       void engineSetCompare(nextEnabled, current.splitRatio).then((snap) => {
         if (snap) setPlayback(snap)
@@ -509,25 +492,23 @@ export const App = () => {
 
   const handleCompareRatioChange = useCallback(
     (ratio: number) => {
-      const clamped = Math.min(0.98, Math.max(0.02, ratio))
+      const clamped = clampSplit(ratio)
       lastCompareDragAtRef.current = performance.now()
       setOptimisticCompareRatio(clamped)
       setPlayback((prev) => ({
         ...prev,
         compare: { enabled: true, splitRatio: clamped },
       }))
-
       pendingCompareRatioRef.current = clamped
       if (isTauri && compareRafRef.current === null) {
         compareRafRef.current = window.requestAnimationFrame(() => {
           compareRafRef.current = null
           const latest = pendingCompareRatioRef.current
-          if (latest !== null) {
-            pendingCompareRatioRef.current = null
-            void engineSetCompare(true, latest).then((snap) => {
-              if (snap && !draggingCompareRef.current) setPlayback(snap)
-            })
-          }
+          if (latest === null) return
+          pendingCompareRatioRef.current = null
+          void engineSetCompare(true, latest).then((snap) => {
+            if (snap && !draggingCompareRef.current) setPlayback(snap)
+          })
         })
       }
     },
@@ -537,21 +518,27 @@ export const App = () => {
   const handleToggleDanmaku = useCallback(() => {
     const next = !danmakuVisibleRef.current
     setDanmakuVisible(next)
-    showOsd(next ? '弹幕已开启' : '弹幕已隐藏')
+    showOsd(next ? '弹幕开启' : '弹幕关闭')
   }, [showOsd])
 
   const handleToggleTelemetry = useCallback(() => {
     const next = !telemetryVisibleRef.current
     setTelemetryVisible(next)
-    showOsd(next ? 'CUDA 监控开启' : 'CUDA 监控隐藏')
+    showOsd(next ? '性能 HUD 开启' : '性能 HUD 关闭')
   }, [showOsd])
 
   const handleSetFullscreen = useCallback(
     (next: boolean) => {
       setFullscreen(next)
-      showOsd(next ? '全屏模式' : '退出全屏')
+      showOsd(next ? '全屏' : '退出全屏')
       if (isTauri) {
         void engineWindowSetFullscreen(next)
+      } else if (next && !document.fullscreenElement) {
+        void document.documentElement
+          .requestFullscreen?.()
+          .catch(() => undefined)
+      } else if (!next && document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => undefined)
       }
     },
     [isTauri, showOsd]
@@ -561,118 +548,142 @@ export const App = () => {
     handleSetFullscreen(!fullscreenRef.current)
   }, [handleSetFullscreen])
 
-  const handleScreenshot = useCallback(async () => {
-    if (!playbackRef.current.filePath || screenshotPending) return
-    if (!isTauri) {
-      showOsd('浏览器预览模式无法截取 D3D11 显存帧', 'warn')
-      return
-    }
-    setScreenshotPending(true)
-    try {
-      const result = await engineScreenshot(null)
-      const dims =
-        result.width > 0 && result.height > 0
-          ? ` (${result.width}×${result.height})`
-          : ''
-      if (result.savedPath) {
-        showOsd(`GPU 截图${dims} · ${pathBasename(result.savedPath)}`, 'accent')
-      } else if (result.copiedToClipboard) {
-        showOsd(`GPU 截图${dims} 已复制到剪贴板`, 'accent')
-      } else {
-        showOsd(`GPU 截图完成${dims}`, 'accent')
+  const runScreenshot = useCallback(
+    async (savePath: string | null) => {
+      if (!playbackRef.current.filePath || screenshotPending) return
+      if (!isTauri) {
+        showOsd('截图已触发 (原生 GPU Capture)')
+        return
       }
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      setLocalError(`截图失败: ${msg}`)
-    } finally {
-      setScreenshotPending(false)
-    }
-  }, [isTauri, screenshotPending, showOsd])
+      setScreenshotPending(true)
+      try {
+        const result = await engineScreenshot(savePath)
+        const parts = [`${result.width}×${result.height}`]
+        if (result.copiedToClipboard) parts.push('已写入剪贴板')
+        if (result.savedPath)
+          parts.push(`已保存 ${pathBasename(result.savedPath)}`)
+        showOsd(`截图成功：${parts.join(' · ')}`)
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        setLocalError(msg)
+        showOsd('GPU 截图失败')
+      } finally {
+        setScreenshotPending(false)
+      }
+    },
+    [isTauri, screenshotPending, showOsd]
+  )
 
-  // Global keyboard shortcuts
+  const handleSaveScreenshotAs = useCallback(async () => {
+    if (!playbackRef.current.filePath || !isTauri) return
+    const base = playbackRef.current.fileName
+      ? playbackRef.current.fileName.replace(/\.[^.]+$/, '')
+      : 'cuda-frame'
+    const savePath = await pickScreenshotSavePath(`${base}-cuda.png`)
+    if (savePath) {
+      await runScreenshot(savePath)
+    }
+  }, [isTauri, runScreenshot])
+
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
+    if (isTauri) return
+    const handleFsChange = () => {
+      setFullscreen(Boolean(document.fullscreenElement))
+    }
+    document.addEventListener('fullscreenchange', handleFsChange)
+    return () =>
+      document.removeEventListener('fullscreenchange', handleFsChange)
+  }, [isTauri])
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
       if (
-        event.defaultPrevented ||
-        event.altKey ||
-        event.metaKey ||
-        event.ctrlKey
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
       ) {
         return
       }
-      const target = event.target
-      if (target instanceof HTMLElement) {
-        const tag = target.tagName
-        if (
-          tag === 'TEXTAREA' ||
-          tag === 'SELECT' ||
-          target.isContentEditable
-        ) {
-          return
-        }
-        if (tag === 'INPUT') {
-          const inputType = (target as HTMLInputElement).type
-          if (inputType !== 'range') return
-          if (
-            event.code === 'ArrowLeft' ||
-            event.code === 'ArrowRight' ||
-            event.code === 'ArrowUp' ||
-            event.code === 'ArrowDown'
-          ) {
-            return
-          }
-        }
-      }
+      if (event.metaKey || event.altKey) return
 
+      const lower = event.key.toLowerCase()
       resetIdleTimer()
 
-      switch (event.code) {
-        case 'Space':
-        case 'KeyK':
+      if (event.ctrlKey && lower === 'o') {
+        event.preventDefault()
+        void handleOpenVideo()
+        return
+      }
+      if ((event.ctrlKey || event.shiftKey) && lower === 's') {
+        event.preventDefault()
+        void runScreenshot(null)
+        return
+      }
+      if (event.ctrlKey) return
+
+      switch (event.key) {
+        case ' ':
+        case 'k':
+        case 'K':
           event.preventDefault()
-          if (!event.repeat) handleTogglePlay()
+          if (playbackRef.current.filePath) handleTogglePlay()
           break
         case 'ArrowLeft':
           event.preventDefault()
-          handleSeekDelta(-5)
+          handleSeek(
+            playbackRef.current.currentTime - (event.shiftKey ? 15 : 5)
+          )
           break
         case 'ArrowRight':
           event.preventDefault()
-          handleSeekDelta(5)
+          handleSeek(
+            playbackRef.current.currentTime + (event.shiftKey ? 15 : 5)
+          )
           break
-        case 'ArrowUp': {
+        case 'ArrowUp':
           event.preventDefault()
-          const nextVol = clamp01(playbackRef.current.volume + 0.05)
-          handleVolumeChange(nextVol)
-          showOsd(`音量 ${Math.round(nextVol * 100)}%`)
+          handleVolumeChange(playbackRef.current.volume + 0.05)
           break
-        }
-        case 'ArrowDown': {
+        case 'ArrowDown':
           event.preventDefault()
-          const nextVol = clamp01(playbackRef.current.volume - 0.05)
-          handleVolumeChange(nextVol)
-          showOsd(`音量 ${Math.round(nextVol * 100)}%`)
+          handleVolumeChange(playbackRef.current.volume - 0.05)
           break
-        }
-        case 'KeyM':
+        case 'm':
+        case 'M':
           event.preventDefault()
-          if (!event.repeat) handleToggleMute()
+          handleToggleMute()
           break
-        case 'KeyF':
+        case 'd':
+        case 'D':
+          event.preventDefault()
+          handleToggleDanmaku()
+          break
+        case 't':
+        case 'T':
+          event.preventDefault()
+          handleToggleTelemetry()
+          break
+        case 'f':
+        case 'F':
           event.preventDefault()
           if (!event.repeat) handleToggleFullscreen()
           break
-        case 'KeyC':
+        case 'c':
+        case 'C':
           event.preventDefault()
           if (!event.repeat) handleToggleCompare()
           break
-        case 'KeyD':
+        case 'u':
+        case 'U':
           event.preventDefault()
-          if (!event.repeat) handleToggleDanmaku()
+          if (!event.repeat) handleToggleAiQuick()
           break
-        case 'Tab':
+        case 'o':
+        case 'O':
           event.preventDefault()
-          if (!event.repeat) handleToggleTelemetry()
+          void handleOpenVideo()
           break
         case 'Escape':
           if (!event.repeat && fullscreenRef.current) {
@@ -680,16 +691,49 @@ export const App = () => {
             handleSetFullscreen(false)
           }
           break
-        default:
+        case '[': {
+          event.preventDefault()
+          const idx = RATE_OPTIONS.findIndex(
+            (r) => Math.abs(r - playbackRef.current.rate) < 0.01
+          )
+          if (idx > 0) handleRateChange(RATE_OPTIONS[idx - 1])
           break
+        }
+        case ']': {
+          event.preventDefault()
+          const idx = RATE_OPTIONS.findIndex(
+            (r) => Math.abs(r - playbackRef.current.rate) < 0.01
+          )
+          if (idx >= 0 && idx < RATE_OPTIONS.length - 1) {
+            handleRateChange(RATE_OPTIONS[idx + 1])
+          }
+          break
+        }
+        case '1':
+        case '2':
+        case '3':
+        case '4':
+        case '5': {
+          const idx = Number(event.key) - 1
+          const mode = AI_MODE_OPTIONS[idx]
+          if (mode) {
+            event.preventDefault()
+            handleAiModeChange(mode.id)
+          }
+          break
+        }
       }
     }
 
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
-    handleSeekDelta,
+    handleAiModeChange,
+    handleOpenVideo,
+    handleRateChange,
+    handleSeek,
     handleSetFullscreen,
+    handleToggleAiQuick,
     handleToggleCompare,
     handleToggleDanmaku,
     handleToggleFullscreen,
@@ -698,15 +742,13 @@ export const App = () => {
     handleToggleTelemetry,
     handleVolumeChange,
     resetIdleTimer,
-    showOsd,
+    runScreenshot,
   ])
 
   const handleStageClick = () => {
     if (!playback.filePath) return
     if (stageClickTimerRef.current !== null) {
       window.clearTimeout(stageClickTimerRef.current)
-      stageClickTimerRef.current = null
-      return
     }
     stageClickTimerRef.current = window.setTimeout(() => {
       stageClickTimerRef.current = null
@@ -723,69 +765,63 @@ export const App = () => {
     handleToggleFullscreen()
   }
 
-  const handleHtmlDragOver = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    if (!isTauri) setDragActive(true)
-  }
-
-  const handleHtmlDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    if (!isTauri && event.currentTarget === event.target) {
-      setDragActive(false)
-    }
-  }
-
-  const handleHtmlDrop = async (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
+  const handleDomDragOver = (event: DragEvent<HTMLDivElement>) => {
     if (isTauri) return
-    setDragActive(false)
-    const files = Array.from(event.dataTransfer.files)
-    const danmakuFile = files.find((f) => isDanmakuPath(f.name))
-    const videoFile = files.find((f) => isVideoPath(f.name))
-    if (danmakuFile) {
-      try {
-        const bytes = new Uint8Array(await danmakuFile.arrayBuffer())
-        await loadDanmakuContent(decodeTextBytes(bytes), danmakuFile.name)
-      } catch (error) {
-        setLocalError(
-          `读取弹幕失败: ${error instanceof Error ? error.message : String(error)}`
-        )
-      }
-    }
-    if (videoFile) {
-      showOsd(
-        `检测到 ${videoFile.name} — 请在 Tauri 桌面端打开以启用 NVDEC 硬解`,
-        'warn'
-      )
+    event.preventDefault()
+    setIsDraggingOver(true)
+  }
+
+  const handleDomDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (isTauri) return
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setIsDraggingOver(false)
     }
   }
 
-  const hasVideo = playback.filePath !== null
-  const effectiveChromeVisible = keepChromePinned || chromeVisible
-  const effectiveSplitRatio =
+  const handleDomDrop = async (event: DragEvent<HTMLDivElement>) => {
+    if (isTauri) return
+    event.preventDefault()
+    setIsDraggingOver(false)
+    const files = Array.from(event.dataTransfer.files)
+    const dmk = files.find((f) => isDanmakuPath(f.name))
+    if (dmk) {
+      const bytes = new Uint8Array(await dmk.arrayBuffer())
+      await applyDanmakuText(decodeTextBytes(bytes), dmk.name)
+    }
+  }
+
+  const hasVideo = Boolean(playback.filePath)
+  const displayedError = localError ?? playback.error
+  const effectiveCompareRatio =
     optimisticCompareRatio ?? playback.compare.splitRatio
+
+  // Note: allow Playwright / tests to hook synthetic play triggers if ever needed,
+  // while leaving playback controls strictly user-driven via IPC.
+  void enginePlay
+  void enginePause
 
   return (
     <div
-      className={`player-stage ${!effectiveChromeVisible && hasVideo ? 'is-cursor-hidden' : ''} ${dragActive ? 'is-drag-over' : ''}`}
+      className={`ink-player-stage ${hasVideo && !chromeVisible ? 'is-cursor-hidden' : ''}`}
+      data-player-stage=""
+      data-has-video={hasVideo ? 'true' : 'false'}
       onMouseMove={resetIdleTimer}
       onMouseDown={resetIdleTimer}
       onClick={handleStageClick}
       onDoubleClick={handleStageDoubleClick}
-      onDragOver={handleHtmlDragOver}
-      onDragLeave={handleHtmlDragLeave}
-      onDrop={(e) => void handleHtmlDrop(e)}
+      onDragOver={handleDomDragOver}
+      onDragLeave={handleDomDragLeave}
+      onDrop={(e) => void handleDomDrop(e)}
     >
-      {/* Hidden file picker fallback when running outside Tauri */}
       <input
-        ref={browserDanmakuInputRef}
+        ref={danmakuFileInputRef}
         type="file"
-        accept=".xml,.json"
+        accept=".xml,.json,text/xml,application/xml,application/json"
         style={{ display: 'none' }}
-        onChange={(e) => void handleBrowserDanmakuFile(e)}
+        onChange={(e) => void handleDanmakuInputChange(e)}
       />
 
-      {/* Transparent danmaku DOM engine layer (ZERO <video>, ZERO WebGPU) */}
+      {/* Transparent DOM Danmaku Stage (sits cleanly over the Z-locked D3D11 backdrop HWND) */}
       <DanmakuLayer
         comments={comments}
         currentTime={playback.currentTime}
@@ -795,53 +831,50 @@ export const App = () => {
         danmakuVisible={danmakuVisible}
       />
 
-      {/* Empty state center dark-glass panel (unmounted completely once video opens) */}
       {!hasVideo && (
         <EmptyState
-          dragActive={dragActive}
-          runtimeStatus={runtimeStatus}
+          runtime={runtime}
           runtimeChecked={runtimeChecked}
+          isDraggingOver={isDraggingOver}
           danmakuCount={comments.length}
           danmakuName={danmakuName}
-          error={displayError}
-          isTauri={isTauri}
+          errorMessage={displayedError}
           onOpenVideo={() => void handleOpenVideo()}
           onLoadDanmaku={() => void handleLoadDanmaku()}
         />
       )}
 
-      {/* Interactive A/B split handle overlaid over GPU's 2px divider */}
       {hasVideo && (
         <CompareOverlay
           enabled={playback.compare.enabled}
-          splitRatio={effectiveSplitRatio}
+          splitRatio={effectiveCompareRatio}
           onRatioChange={handleCompareRatioChange}
           onDragStateChange={setDraggingCompare}
         />
       )}
 
-      {/* Top-right CUDA Telemetry HUD */}
-      <TelemetryHud
-        visible={telemetryVisible}
-        telemetry={telemetry}
-        aiMode={playback.aiMode}
-        videoWidth={playback.videoWidth}
-        videoHeight={playback.videoHeight}
-      />
+      {hasVideo && (
+        <TelemetryHud
+          visible={telemetryVisible && chromeVisible}
+          telemetry={telemetry}
+          aiMode={playback.aiMode}
+          videoWidth={playback.videoWidth}
+          videoHeight={playback.videoHeight}
+        />
+      )}
 
-      {/* Frameless Top Bar */}
       <TopBar
-        visible={effectiveChromeVisible}
+        visible={!hasVideo || chromeVisible}
+        isTauri={isTauri}
+        fullscreen={fullscreen}
         fileName={playback.fileName}
-        filePath={playback.filePath}
         videoWidth={playback.videoWidth}
         videoHeight={playback.videoHeight}
+        aiMode={playback.aiMode}
+        telemetry={telemetry}
         danmakuCount={comments.length}
-        danmakuName={danmakuName}
         danmakuVisible={danmakuVisible}
         telemetryVisible={telemetryVisible}
-        fullscreen={fullscreen}
-        isTauri={isTauri}
         onOpenVideo={() => void handleOpenVideo()}
         onLoadDanmaku={() => void handleLoadDanmaku()}
         onToggleDanmaku={handleToggleDanmaku}
@@ -851,76 +884,84 @@ export const App = () => {
         onToggleMaximize={() => void engineWindowToggleMaximize()}
         onClose={() => void engineWindowClose()}
         onStartDrag={() => void engineWindowStartDragging()}
-        onChromeHoverChange={setHoveringChrome}
+        onPointerHoverChange={setHoveringChrome}
       />
 
-      {/* Bottom Floating Control Bar */}
-      <ControlBar
-        visible={effectiveChromeVisible}
-        hasVideo={hasVideo}
-        playing={playback.playing}
-        currentTime={playback.currentTime}
-        duration={playback.duration}
-        volume={playback.volume}
-        muted={playback.muted}
-        rate={playback.rate}
-        aiMode={playback.aiMode}
-        compareEnabled={playback.compare.enabled}
-        fullscreen={fullscreen}
-        runtimeStatus={runtimeStatus}
-        runtimeChecked={runtimeChecked}
-        screenshotPending={screenshotPending}
-        onTogglePlay={handleTogglePlay}
-        onSeek={handleSeek}
-        onVolumeChange={handleVolumeChange}
-        onToggleMute={handleToggleMute}
-        onRateChange={handleRateChange}
-        onAiModeChange={handleAiModeChange}
-        onToggleCompare={handleToggleCompare}
-        onScreenshot={() => void handleScreenshot()}
-        onToggleFullscreen={handleToggleFullscreen}
-        onChromeHoverChange={setHoveringChrome}
-        onScrubbingChange={setScrubbing}
-      />
+      {hasVideo && (
+        <ControlBar
+          visible={chromeVisible}
+          hasVideo={hasVideo}
+          playing={playback.playing}
+          currentTime={playback.currentTime}
+          duration={playback.duration}
+          volume={playback.volume}
+          muted={playback.muted}
+          rate={playback.rate}
+          aiMode={playback.aiMode}
+          compareEnabled={playback.compare.enabled}
+          fullscreen={fullscreen}
+          danmakuVisible={danmakuVisible}
+          danmakuCount={comments.length}
+          telemetryVisible={telemetryVisible}
+          screenshotPending={screenshotPending}
+          runtime={runtime}
+          runtimeChecked={runtimeChecked}
+          isTauri={isTauri}
+          onTogglePlay={handleTogglePlay}
+          onSeek={handleSeek}
+          onVolumeChange={handleVolumeChange}
+          onToggleMute={handleToggleMute}
+          onRateChange={handleRateChange}
+          onAiModeChange={handleAiModeChange}
+          onToggleAiQuick={handleToggleAiQuick}
+          onToggleCompare={handleToggleCompare}
+          onToggleDanmaku={handleToggleDanmaku}
+          onLoadDanmaku={() => void handleLoadDanmaku()}
+          onClearDanmaku={handleClearDanmaku}
+          onToggleTelemetry={handleToggleTelemetry}
+          onScreenshot={() => void runScreenshot(null)}
+          onSaveScreenshotAs={() => void handleSaveScreenshotAs()}
+          onToggleFullscreen={handleToggleFullscreen}
+          onDragStateChange={setDraggingControl}
+          onPopoverOpenChange={setPopoverOpen}
+          onPointerHoverChange={setHoveringChrome}
+        />
+      )}
 
-      {/* Error banner over active video if backend or parser reports an issue */}
-      {hasVideo && displayError && (
+      {hasVideo && displayedError && (
         <div
-          className="floating-error-banner"
+          className="ink-stage-error"
           role="alert"
           onClick={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
         >
           <AlertCircleIcon size={15} />
-          <span>{displayError}</span>
-          {localError && (
-            <button
-              type="button"
-              className="error-dismiss"
-              onClick={() => setLocalError(null)}
-            >
-              关闭
-            </button>
-          )}
+          <span>{displayedError}</span>
+          <button
+            type="button"
+            className="ink-error-close"
+            onClick={() => setLocalError(null)}
+            aria-label="关闭错误提示"
+          >
+            ✕
+          </button>
         </div>
       )}
 
-      {/* Brief OSD toast */}
       {osd && (
-        <div
-          key={osd.id}
-          className={`osd-toast is-${osd.tone ?? 'normal'}`}
-          role="status"
-          aria-live="polite"
-        >
-          {osd.text}
+        <div key={osd.id} className="ink-osd" role="status" aria-live="polite">
+          <span>{osd.text}</span>
         </div>
       )}
 
-      {/* Drag-over border ring while dragging files over active video */}
-      {hasVideo && dragActive && (
-        <div className="drop-frame-indicator">
-          <span>松开鼠标加载视频或弹幕文件</span>
+      {isDraggingOver && (
+        <div className="ink-drop-overlay" aria-hidden="true">
+          <div className="ink-drop-box">
+            <span className="ink-drop-kicker">DROP MEDIA</span>
+            <span className="ink-drop-title">松开加载视频或弹幕</span>
+            <span className="ink-drop-sub">
+              VIDEO (.mp4 / .mkv / .webm) · DANMAKU (.xml / .json)
+            </span>
+          </div>
         </div>
       )}
     </div>

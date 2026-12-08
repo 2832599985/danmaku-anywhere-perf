@@ -1,5 +1,5 @@
-import { CpuChipIcon } from '@/components/Icons'
 import type { AiMode, PipelineTelemetry } from '@/types/ipc'
+import { AI_MODE_OPTIONS } from '@/types/ipc'
 
 export interface TelemetryHudProps {
   visible: boolean
@@ -26,6 +26,9 @@ export const TelemetryHud = ({
 }: TelemetryHudProps) => {
   if (!visible) return null
 
+  const aiMeta =
+    AI_MODE_OPTIONS.find((m) => m.id === aiMode) ?? AI_MODE_OPTIONS[0]
+
   const stages = [
     { key: 'nvdec', label: 'NVDEC', ms: telemetry.nvdecMs, tone: 'bar-nvdec' },
     { key: 'cuda', label: 'CUDA', ms: telemetry.cudaPreMs, tone: 'bar-cuda' },
@@ -50,90 +53,89 @@ export const TelemetryHud = ({
 
   return (
     <aside
-      className="telemetry-hud"
+      className="ink-telemetry-hud"
+      data-testid="telemetry-hud"
       aria-label="CUDA Pipeline Telemetry"
       data-ai-mode={aiMode}
     >
-      <div className="telemetry-head">
-        <div className="telemetry-gpu">
-          <CpuChipIcon size={14} className="telemetry-gpu-icon" />
-          <span className="telemetry-gpu-name" title={telemetry.gpuName}>
+      <div className="ink-hud-head">
+        <div className="ink-hud-gpu">
+          <span className="ink-blink-square" />
+          <span className="ink-hud-gpu-name" title={telemetry.gpuName}>
             {telemetry.gpuName || 'NVIDIA CUDA GPU'}
           </span>
         </div>
         <span
-          className={`zero-copy-badge ${telemetry.zeroCopy ? 'is-on' : 'is-off'}`}
+          className={`ink-zero-copy-tag ${telemetry.zeroCopy ? 'is-on' : 'is-off'}`}
         >
           {telemetry.zeroCopy ? 'ZERO-COPY' : 'HOST COPY'}
         </span>
       </div>
 
-      <div className="telemetry-pills">
-        <span className={`ep-pill ${getEpToneClass(telemetry.activeEp)}`}>
+      <div className="ink-hud-subrow">
+        <span className={`ink-ep-tag ${getEpToneClass(telemetry.activeEp)}`}>
           {telemetry.activeEp || 'CUDA Native'}
         </span>
-        <span className="dim-pill">
-          {outW > 0 && outH > 0 ? `${outW}×${outH}` : '--×--'}
+        <span className="ink-dim-readout">
+          {outW > 0 && outH > 0 ? `${outW}×${outH}` : '--×--'} ·{' '}
+          {aiMeta.shortLabel}
         </span>
       </div>
 
-      <div className="telemetry-metrics-grid">
-        <div className="metric-box">
-          <span className="metric-label">OUT FPS</span>
-          <span className="metric-value is-accent">
-            {telemetry.fps.toFixed(1)}
-          </span>
+      <div className="ink-hud-kpis">
+        <div className="ink-kpi">
+          <span className="ink-kpi-label">OUTPUT FPS</span>
+          <span className="ink-kpi-big">{telemetry.fps.toFixed(1)}</span>
         </div>
-        <div className="metric-box">
-          <span className="metric-label">SRC FPS</span>
-          <span className="metric-value">{telemetry.sourceFps.toFixed(1)}</span>
+        <div className="ink-kpi">
+          <span className="ink-kpi-label">SRC FPS</span>
+          <span className="ink-kpi-val">{telemetry.sourceFps.toFixed(1)}</span>
         </div>
-        <div className="metric-box">
-          <span className="metric-label">DUP SKIP</span>
-          <span className="metric-value">
-            {telemetry.dupSkipPct.toFixed(1)}%
+        <div className="ink-kpi">
+          <span className="ink-kpi-label">DUP SKIP</span>
+          <span className="ink-kpi-val">
+            {telemetry.dupSkipPct.toFixed(0)}%
           </span>
         </div>
       </div>
 
-      <div className="telemetry-stages">
-        <div className="section-row">
-          <span className="section-title">STAGE LATENCY</span>
-          <span className="section-total">{totalMs.toFixed(2)} ms</span>
+      <div className="ink-hud-stages">
+        <div className="ink-hud-section-row">
+          <span>STAGE LATENCY</span>
+          <span className="ink-mono-val">{totalMs.toFixed(2)} ms</span>
         </div>
-
         {stages.map((stage) => {
           const pct =
             stage.ms > 0
               ? Math.min(100, Math.max(2, (stage.ms / maxStageMs) * 100))
               : 0
           return (
-            <div key={stage.key} className="stage-row">
-              <span className="stage-label">{stage.label}</span>
-              <div className="stage-track">
+            <div key={stage.key} className="ink-stage-row">
+              <span className="ink-stage-label">{stage.label}</span>
+              <div className="ink-stage-track">
                 <div
-                  className={`stage-fill ${stage.tone}`}
+                  className={`ink-stage-fill ${stage.tone}`}
                   style={{ width: `${pct}%` }}
                 />
               </div>
-              <span className="stage-ms">{stage.ms.toFixed(2)} ms</span>
+              <span className="ink-stage-ms">{stage.ms.toFixed(2)} ms</span>
             </div>
           )
         })}
       </div>
 
-      <div className="telemetry-vram">
-        <div className="section-row">
-          <span className="section-title">VRAM</span>
-          <span className="vram-numbers">
+      <div className="ink-hud-vram">
+        <div className="ink-hud-section-row">
+          <span>VRAM</span>
+          <span className="ink-mono-val">
             {telemetry.vramTotalMb > 0
               ? `${telemetry.vramUsedMb} / ${telemetry.vramTotalMb} MB (${vramPct.toFixed(0)}%)`
               : '--'}
           </span>
         </div>
-        <div className="vram-track">
+        <div className="ink-vram-track">
           <div
-            className={`vram-fill ${vramWarnClass}`}
+            className={`ink-vram-fill ${vramWarnClass}`}
             style={{ width: `${vramPct}%` }}
           />
         </div>

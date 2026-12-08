@@ -1,6 +1,6 @@
 import type { PointerEvent } from 'react'
 import { useRef } from 'react'
-import { SplitGripIcon } from '@/components/Icons'
+import { CompareIcon } from '@/components/Icons'
 
 export interface CompareOverlayProps {
   enabled: boolean
@@ -13,8 +13,8 @@ const clampRatio = (value: number): number =>
   Math.min(0.98, Math.max(0.02, value))
 
 /**
- * Interactive A/B split handle overlaid transparently over the native GPU's 2px line.
- * Convention: LEFT = Original, RIGHT = CUDA/AI Enhanced.
+ * Sharp Ink A/B Compare Divider matching `app/player/src/ui/CompareDivider.tsx`.
+ * Convention: LEFT = 原画 ORIGINAL, RIGHT = CUDA 增强 ENHANCED.
  */
 export const CompareOverlay = ({
   enabled,
@@ -62,13 +62,14 @@ export const CompareOverlay = ({
   }
 
   return (
-    <div ref={overlayRef} className="compare-overlay">
-      <div
-        className="compare-divider-anchor"
-        style={{ left: `${ratio * 100}%` }}
-      >
+    <div
+      ref={overlayRef}
+      className="ink-compare-overlay"
+      data-testid="compare-overlay"
+    >
+      <div className="ink-compare-anchor" style={{ left: `${ratio * 100}%` }}>
         <div
-          className="compare-hit-strip"
+          className="ink-compare-hit-strip"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={endDrag}
@@ -79,11 +80,12 @@ export const CompareOverlay = ({
             onRatioChange(0.5)
           }}
         />
-
+        <div className="ink-compare-line" />
         <div
           role="slider"
           tabIndex={0}
-          className="compare-grip"
+          className="ink-compare-grip"
+          data-testid="compare-grip"
           title="拖动对比分割线 · 双击重置 50%"
           aria-label="A/B 对比分割线"
           aria-valuemin={2}
@@ -100,24 +102,24 @@ export const CompareOverlay = ({
           }}
           onKeyDown={(e) => {
             if (e.key === 'ArrowLeft') {
-              e.stopPropagation()
               e.preventDefault()
+              e.stopPropagation()
               onRatioChange(clampRatio(ratio - 0.02))
             } else if (e.key === 'ArrowRight') {
-              e.stopPropagation()
               e.preventDefault()
+              e.stopPropagation()
               onRatioChange(clampRatio(ratio + 0.02))
             }
           }}
         >
-          <SplitGripIcon size={14} />
+          <CompareIcon size={14} />
         </div>
 
         {ratio >= 0.14 && (
-          <span className="compare-badge is-left">原画 / ORIGINAL</span>
+          <span className="ink-compare-tag is-left">原画 / ORIGINAL</span>
         )}
         {ratio <= 0.86 && (
-          <span className="compare-badge is-right">CUDA 增强 / ENHANCED</span>
+          <span className="ink-compare-tag is-right">CUDA 增强 / ENHANCED</span>
         )}
       </div>
     </div>

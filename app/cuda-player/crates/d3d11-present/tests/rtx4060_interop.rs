@@ -10,9 +10,10 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetParent, GetWindow, GetWindowLongW,
-    RegisterClassExW, SendMessageW, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, HTTRANSPARENT,
-    WM_NCHITTEST, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    IsWindowVisible, RegisterClassExW, SendMessageW, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
+    GW_HWNDNEXT, HTTRANSPARENT, SW_HIDE, SW_SHOWNA, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 /// Builds a 4-quadrant RGBA8 test image:
@@ -301,8 +302,8 @@ fn embedded_directcomposition_child_hwnd_behind_webview2_smoke() {
             class_name,
             w!("HiddenTestParent"),
             WS_OVERLAPPEDWINDOW, // intentionally NOT WS_VISIBLE
-            0,
-            0,
+            -16000,
+            -16000,
             800,
             600,
             None,
@@ -344,14 +345,16 @@ fn embedded_directcomposition_child_hwnd_behind_webview2_smoke() {
     );
 
     unsafe {
-        assert_eq!(GetParent(child_hwnd).expect("GetParent"), parent_hwnd);
+        // Unowned popup backdrop so Windows allows placing it immediately behind `parent_hwnd`.
+        assert!(GetParent(child_hwnd).is_err());
 
         let style = GetWindowLongW(child_hwnd, GWL_STYLE) as u32;
-        assert_ne!(style & WS_CHILD.0, 0, "must have WS_CHILD");
-        assert_ne!(style & WS_VISIBLE.0, 0, "must have WS_VISIBLE");
+        assert_ne!(style & WS_POPUP.0, 0, "must have WS_POPUP");
         assert_ne!(style & WS_CLIPSIBLINGS.0, 0, "must have WS_CLIPSIBLINGS");
 
         let ex_style = GetWindowLongW(child_hwnd, GWL_EXSTYLE) as u32;
+        assert_ne!(ex_style & WS_EX_TOOLWINDOW.0, 0, "must have WS_EX_TOOLWINDOW");
+        assert_ne!(ex_style & WS_EX_NOACTIVATE.0, 0, "must have WS_EX_NOACTIVATE");
         assert_ne!(
             ex_style & WS_EX_NOREDIRECTIONBITMAP.0,
             0,
@@ -364,13 +367,18 @@ fn embedded_directcomposition_child_hwnd_behind_webview2_smoke() {
         );
 
         let hit = SendMessageW(child_hwnd, WM_NCHITTEST, None, None);
-        assert_eq!(hit.0, HTTRANSPARENT as isize, "child HWND must be click-through");
+        assert_eq!(hit.0, HTTRANSPARENT as isize, "backdrop HWND must be click-through");
 
-        // Video child HWND must sit below the mock WebView2 sibling in Z-order.
-        let next_after_webview = GetWindow(webview_sibling, GW_HWNDNEXT).expect("GW_HWNDNEXT");
+        // While parent is hidden, backdrop must remain hidden too.
+        assert!(!IsWindowVisible(child_hwnd).as_bool());
+
+        // Showing parent offscreen without activation must show & Z-lock backdrop right behind parent.
+        let _ = ShowWindow(parent_hwnd, SW_SHOWNA);
+        assert!(IsWindowVisible(child_hwnd).as_bool());
+        let next_after_parent = GetWindow(parent_hwnd, GW_HWNDNEXT).expect("GW_HWNDNEXT");
         assert_eq!(
-            next_after_webview, child_hwnd,
-            "video layer must sit below WebView2 sibling at HWND_BOTTOM"
+            next_after_parent, child_hwnd,
+            "video backdrop HWND must sit immediately behind parent HWND in global Z-order"
         );
     }
 
@@ -391,8 +399,18 @@ fn embedded_directcomposition_child_hwnd_behind_webview2_smoke() {
         .present_cuda_rgba8(dptr, 640, 360, 640 * 4, stream, 0)
         .expect("present after composition resize");
 
-    let next_after_resize = unsafe { GetWindow(webview_sibling, GW_HWNDNEXT) }.expect("GW_HWNDNEXT");
-    assert_eq!(next_after_resize, child_hwnd, "video HWND stays at HWND_BOTTOM after resize");
+    let next_after_resize = unsafe { GetWindow(parent_hwnd, GW_HWNDNEXT) }.expect("GW_HWNDNEXT");
+    assert_eq!(
+        next_after_resize, child_hwnd,
+        "video backdrop HWND stays directly behind parent after resize"
+    );
+    unsafe {
+        let _ = ShowWindow(parent_hwnd, SW_HIDE);
+        assert!(
+            !IsWindowVisible(child_hwnd).as_bool(),
+            "video backdrop HWND hides automatically when parent hides"
+        );
+    }
 
     let video_shot = presenter
         .capture_video_screenshot()

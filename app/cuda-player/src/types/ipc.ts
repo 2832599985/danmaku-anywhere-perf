@@ -64,6 +64,7 @@ export interface RuntimeCheckResult {
 export interface LaunchArgs {
   videoPath: string | null
   danmakuPath: string | null
+  muted: boolean
 }
 
 export interface ScreenshotResult {

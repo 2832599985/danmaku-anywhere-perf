@@ -1,28 +1,27 @@
 import type { MouseEvent } from 'react'
 import {
   CloseIcon,
-  DanmakuIcon,
   ExitFullscreenIcon,
-  FolderOpenIcon,
   FullscreenIcon,
+  LogoMark,
   MaximizeIcon,
   MinimizeIcon,
-  SparkleIcon,
-  TelemetryIcon,
 } from '@/components/Icons'
+import type { AiMode, PipelineTelemetry } from '@/types/ipc'
+import { AI_MODE_OPTIONS } from '@/types/ipc'
 
 export interface TopBarProps {
   visible: boolean
+  isTauri: boolean
+  fullscreen: boolean
   fileName: string | null
-  filePath: string | null
   videoWidth: number
   videoHeight: number
+  aiMode: AiMode
+  telemetry: PipelineTelemetry
   danmakuCount: number
-  danmakuName: string | null
   danmakuVisible: boolean
   telemetryVisible: boolean
-  fullscreen: boolean
-  isTauri: boolean
   onOpenVideo: () => void
   onLoadDanmaku: () => void
   onToggleDanmaku: () => void
@@ -32,25 +31,21 @@ export interface TopBarProps {
   onToggleMaximize: () => void
   onClose: () => void
   onStartDrag: () => void
-  onChromeHoverChange: (hovered: boolean) => void
+  onPointerHoverChange?: (hovering: boolean) => void
 }
-
-const isInteractiveElement = (target: EventTarget | null): boolean =>
-  target instanceof HTMLElement &&
-  target.closest('button, input, select, textarea, a, [role="slider"]') !== null
 
 export const TopBar = ({
   visible,
+  isTauri,
+  fullscreen,
   fileName,
-  filePath,
   videoWidth,
   videoHeight,
+  aiMode,
+  telemetry,
   danmakuCount,
-  danmakuName,
   danmakuVisible,
   telemetryVisible,
-  fullscreen,
-  isTauri,
   onOpenVideo,
   onLoadDanmaku,
   onToggleDanmaku,
@@ -60,150 +55,182 @@ export const TopBar = ({
   onToggleMaximize,
   onClose,
   onStartDrag,
-  onChromeHoverChange,
+  onPointerHoverChange,
 }: TopBarProps) => {
-  const handleMouseDown = (event: MouseEvent<HTMLElement>) => {
-    if (event.button !== 0 || isInteractiveElement(event.target)) return
-    onStartDrag()
-  }
+  const aiMeta =
+    AI_MODE_OPTIONS.find((item) => item.id === aiMode) ?? AI_MODE_OPTIONS[0]
+  const outW = telemetry.outputWidth > 0 ? telemetry.outputWidth : videoWidth
+  const outH = telemetry.outputHeight > 0 ? telemetry.outputHeight : videoHeight
 
-  const handleDoubleClick = (event: MouseEvent<HTMLElement>) => {
-    event.stopPropagation()
-    if (isInteractiveElement(event.target)) return
-    onToggleMaximize()
+  const handleDragMouseDown = (event: MouseEvent<HTMLElement>) => {
+    if (!isTauri || fullscreen) return
+    if (event.button !== 0 || event.detail >= 2) return
+    const target = event.target as HTMLElement | null
+    if (target?.closest('button, a, input, [role="button"]')) return
+    onStartDrag()
   }
 
   return (
     <header
-      className={`hud-topbar ${visible ? 'is-visible' : 'is-hidden'}`}
-      onMouseEnter={() => onChromeHoverChange(true)}
-      onMouseLeave={() => onChromeHoverChange(false)}
-      onMouseDown={handleMouseDown}
+      className={`ink-topbar ${visible ? 'is-visible' : 'is-hidden'}`}
+      data-testid="topbar"
       onClick={(e) => e.stopPropagation()}
-      onDoubleClick={handleDoubleClick}
+      onMouseEnter={() => onPointerHoverChange?.(true)}
+      onMouseLeave={() => onPointerHoverChange?.(false)}
     >
-      <div className="hud-topbar-left">
-        <div className="brand-badge">
-          <SparkleIcon size={13} />
-        </div>
-        <span className="brand-title">CUDA PLAYER</span>
-        {!isTauri && <span className="tag-pill tag-muted">PREVIEW</span>}
+      <div
+        className="ink-topbar-left"
+        data-tauri-drag-region={isTauri && !fullscreen ? '' : undefined}
+        onMouseDown={handleDragMouseDown}
+        onDoubleClick={() => {
+          if (isTauri && !fullscreen) onToggleMaximize()
+        }}
+      >
+        <LogoMark size={26} />
+        <span className="ink-wordmark">弾幕プレイヤー</span>
+        <span className="ink-stamp-badge">CUDA</span>
+
         {fileName ? (
           <>
-            <span className="topbar-divider" />
-            <span className="file-title" title={filePath ?? fileName}>
+            <span className="ink-topbar-sep" />
+            <span className="ink-file-name" title={fileName}>
               {fileName}
             </span>
-            {videoWidth > 0 && videoHeight > 0 && (
-              <span className="tag-pill tag-mono">
-                {videoWidth}×{videoHeight}
-              </span>
-            )}
           </>
         ) : (
           <>
-            <span className="topbar-divider" />
-            <span className="file-title is-idle">
-              Zero-Copy DirectComposition Stage
-            </span>
+            <span className="ink-topbar-sep" />
+            <span className="ink-file-idle">ZERO-COPY · DIRECTCOMPOSITION</span>
           </>
+        )}
+
+        {outW > 0 && outH > 0 && (
+          <span className="ink-badge" title={aiMeta.hint}>
+            {outW}×{outH} · {aiMeta.shortLabel}
+          </span>
+        )}
+
+        {danmakuCount > 0 && (
+          <span
+            className="ink-badge is-vermilion"
+            title={`已加载 ${danmakuCount.toLocaleString()} 条弹幕`}
+          >
+            弾 {danmakuCount.toLocaleString()}
+          </span>
         )}
       </div>
 
-      <div className="hud-topbar-actions">
+      <div
+        className="ink-topbar-drag"
+        data-tauri-drag-region={isTauri && !fullscreen ? '' : undefined}
+        onMouseDown={handleDragMouseDown}
+        onDoubleClick={() => {
+          if (isTauri && !fullscreen) onToggleMaximize()
+        }}
+      />
+
+      <div className="ink-topbar-right">
         <button
           type="button"
-          className="hud-btn"
+          className="ink-bar-btn"
+          data-testid="btn-open-video"
+          aria-label="打开视频 (Ctrl+O)"
+          title="打开本地视频 (Ctrl+O)"
           onClick={onOpenVideo}
-          title="打开视频文件"
         >
-          <FolderOpenIcon size={14} />
-          <span>打开视频</span>
+          <span className="ink-bar-glyph">開</span>
+          打开
         </button>
 
         <button
           type="button"
-          className={`hud-btn ${danmakuCount > 0 ? 'has-badge' : ''}`}
+          className="ink-bar-btn"
+          data-testid="btn-load-danmaku"
+          aria-label="挂载弹幕 (.xml / .json)"
+          title="加载 B站 XML / JSON 弹幕"
           onClick={onLoadDanmaku}
-          title={
-            danmakuName
-              ? `已加载: ${danmakuName} (${danmakuCount} 条)`
-              : '加载 .xml / .json 弹幕'
-          }
         >
-          <DanmakuIcon size={14} />
-          <span>
-            {danmakuCount > 0
-              ? `弹幕 ${danmakuCount.toLocaleString()}`
-              : '加载弹幕'}
-          </span>
+          <span className="ink-bar-glyph">弾</span>
+          {danmakuCount > 0 ? '换弹幕' : '弹幕文件'}
         </button>
 
         <button
           type="button"
-          className={`hud-btn ${danmakuVisible ? 'is-active' : ''}`}
-          onClick={onToggleDanmaku}
-          title="显示/隐藏弹幕 (D)"
+          className={`ink-bar-btn ${danmakuVisible && danmakuCount > 0 ? 'is-active' : ''}`}
+          data-testid="btn-toggle-danmaku"
           aria-pressed={danmakuVisible}
+          aria-label={danmakuVisible ? '隐藏弹幕 (D)' : '显示弹幕 (D)'}
+          title="显示 / 隐藏弹幕 (D)"
+          onClick={onToggleDanmaku}
         >
-          <span>{danmakuVisible ? '弹幕开' : '弹幕关'}</span>
-          <kbd className="key-chip">D</kbd>
+          <span className="ink-bar-glyph">幕</span>
+          {danmakuVisible ? '弹幕开' : '弹幕关'}
         </button>
 
         <button
           type="button"
-          className={`hud-btn ${telemetryVisible ? 'is-active' : ''}`}
-          onClick={onToggleTelemetry}
-          title="切换 CUDA 性能监控面板 (Tab)"
+          className={`ink-bar-btn ${telemetryVisible ? 'is-active' : ''}`}
+          data-testid="btn-toggle-telemetry"
           aria-pressed={telemetryVisible}
+          aria-label="切换 GPU 性能监视器 (T)"
+          title="GPU 性能监视器 (T)"
+          onClick={onToggleTelemetry}
         >
-          <TelemetryIcon size={14} />
-          <span>HUD</span>
-          <kbd className="key-chip">Tab</kbd>
+          <span className="ink-bar-glyph">监</span>
+          HUD
         </button>
-      </div>
 
-      <div className="hud-window-controls">
         <button
           type="button"
-          className="win-btn"
-          onClick={onToggleFullscreen}
+          className={`ink-bar-btn ${fullscreen ? 'is-active' : ''}`}
+          data-testid="btn-topbar-fullscreen"
+          aria-pressed={fullscreen}
+          aria-label={fullscreen ? '退出全屏 (F)' : '全屏 (F)'}
           title={fullscreen ? '退出全屏 (Esc / F)' : '全屏 (F)'}
-          aria-label="Toggle fullscreen"
+          onClick={onToggleFullscreen}
         >
           {fullscreen ? (
             <ExitFullscreenIcon size={14} />
           ) : (
             <FullscreenIcon size={14} />
           )}
+          {fullscreen ? '退屏' : '全屏'}
         </button>
-        <button
-          type="button"
-          className="win-btn"
-          onClick={onMinimize}
-          title="最小化"
-          aria-label="Minimize window"
-        >
-          <MinimizeIcon size={14} />
-        </button>
-        <button
-          type="button"
-          className="win-btn"
-          onClick={onToggleMaximize}
-          title="最大化 / 还原"
-          aria-label="Maximize window"
-        >
-          <MaximizeIcon size={14} />
-        </button>
-        <button
-          type="button"
-          className="win-btn is-close"
-          onClick={onClose}
-          title="关闭"
-          aria-label="Close window"
-        >
-          <CloseIcon size={14} />
-        </button>
+
+        {isTauri && (
+          <>
+            <button
+              type="button"
+              className="ink-bar-chrome"
+              data-testid="btn-win-minimize"
+              title="最小化"
+              aria-label="最小化 / Minimize"
+              onClick={onMinimize}
+            >
+              <MinimizeIcon size={15} />
+            </button>
+            <button
+              type="button"
+              className="ink-bar-chrome"
+              data-testid="btn-win-maximize"
+              title="最大化 / 还原"
+              aria-label="最大化 / Maximize"
+              onClick={onToggleMaximize}
+            >
+              <MaximizeIcon size={14} />
+            </button>
+            <button
+              type="button"
+              className="ink-bar-chrome is-danger"
+              data-testid="btn-win-close"
+              title="关闭窗口"
+              aria-label="关闭 / Close"
+              onClick={onClose}
+            >
+              <CloseIcon size={15} />
+            </button>
+          </>
+        )}
       </div>
     </header>
   )

@@ -137,12 +137,12 @@ export const engineCheckRuntime = async (): Promise<RuntimeCheckResult> => {
 
 export const engineTakeLaunchArgsOnce = (): Promise<LaunchArgs> => {
   if (!isTauriRuntime()) {
-    return Promise.resolve({ videoPath: null, danmakuPath: null })
+    return Promise.resolve({ videoPath: null, danmakuPath: null, muted: false })
   }
   if (!cachedLaunchArgsPromise) {
     cachedLaunchArgsPromise = invokeCmd<LaunchArgs>(
       'engine_take_launch_args'
-    ).catch(() => ({ videoPath: null, danmakuPath: null }))
+    ).catch(() => ({ videoPath: null, danmakuPath: null, muted: false }))
   }
   return cachedLaunchArgsPromise
 }
@@ -275,6 +275,19 @@ export const pickDanmakuFile = async (): Promise<string | null> => {
   return typeof selected === 'string' ? selected : null
 }
 
+export const pickScreenshotSavePath = async (
+  defaultName = 'cuda-screenshot.png'
+): Promise<string | null> => {
+  if (!isTauriRuntime()) return null
+  const { save } = await import('@tauri-apps/plugin-dialog')
+  const selected = await save({
+    title: '保存截图 · Save Screenshot',
+    defaultPath: defaultName,
+    filters: [{ name: 'PNG Image', extensions: ['png'] }],
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
 export const readLocalTextFile = async (path: string): Promise<string> => {
   if (!isTauriRuntime()) {
     throw new Error('Not running inside Tauri runtime')
@@ -284,6 +297,15 @@ export const readLocalTextFile = async (path: string): Promise<string> => {
     const bytes = await readFile(path)
     return decodeTextBytes(bytes)
   } catch {
-    return readTextFile(path)
+    try {
+      const text = await readTextFile(path)
+      if (typeof text === 'string' && text.length > 0) return text
+    } catch {
+      // fall through to Rust IPC fallback
+    }
+    const bytes = await invokeCmd<number[]>('engine_read_file_bytes', {
+      path,
+    })
+    return decodeTextBytes(new Uint8Array(bytes))
   }
 }

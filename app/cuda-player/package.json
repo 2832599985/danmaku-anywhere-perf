@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview --port 3061 --strictPort",
     "tauri": "tauri",
+    "test": "node ./e2e/ui-smoke.mjs",
     "type-check": "tsc --noEmit",
     "lint": "biome check --write",
     "lint:ci": "biome ci"
@@ -17,9 +18,9 @@
     "@danmaku-anywhere/danmaku-converter": "workspace:*",
     "@danmaku-anywhere/danmaku-engine": "workspace:*",
     "@danmaku-anywhere/result": "workspace:*",
-    "@tauri-apps/api": "^2.9.0",
-    "@tauri-apps/plugin-dialog": "^2.4.0",
-    "@tauri-apps/plugin-fs": "^2.4.2",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-fs": "^2.8.0",
     "react": "19.2.0",
     "react-dom": "19.2.0"
   },

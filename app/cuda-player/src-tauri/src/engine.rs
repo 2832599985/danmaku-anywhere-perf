@@ -88,6 +88,7 @@ impl PlaybackEngine {
         app: AppHandle,
         ctx: CudaContext,
         presenter: CudaD3D11Presenter,
+        initial_muted: bool,
     ) -> Result<Self, String> {
         let mut pipeline = GpuVideoPipeline::new_with_presenter(ctx, presenter)?;
         pipeline.clear_black();
@@ -99,7 +100,7 @@ impl PlaybackEngine {
             current_time: 0.0,
             duration: 0.0,
             volume: 1.0,
-            muted: false,
+            muted: initial_muted,
             rate: 1.0,
             video_width: 0,
             video_height: 0,
@@ -128,12 +129,17 @@ impl PlaybackEngine {
             output_height: 0,
         }));
 
+        let clock = MasterClock::new();
+        if initial_muted {
+            clock.set_muted(true);
+        }
+
         let shared = Arc::new(SharedControls {
             ai_mode: Mutex::new(AiMode::Off),
             compare: Mutex::new(CompareConfig::default()),
             pending_resize: Mutex::new(None),
             compare_seq: AtomicU64::new(0),
-            clock: MasterClock::new(),
+            clock,
             shutdown_started: AtomicBool::new(false),
         });
 
@@ -1111,6 +1117,9 @@ fn open_media_file(
         st.playing = true;
         st.current_time = 0.0;
         st.duration = duration;
+        st.volume = shared.clock.volume();
+        st.muted = shared.clock.is_muted();
+        st.rate = shared.clock.rate();
         st.video_width = info.width;
         st.video_height = info.height;
         st.file_path = Some(path.to_string());

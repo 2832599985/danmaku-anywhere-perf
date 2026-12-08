@@ -509,6 +509,15 @@ pub struct AudioPlayer {
     device_name: Option<String>,
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 impl AudioPlayer {
     /// Initializes a `cpal` WASAPI audio output stream on Windows default output device.
     pub fn new(clock: MasterClock) -> Result<Self> {
@@ -551,8 +560,20 @@ impl AudioPlayer {
     }
 
     /// Creates a WASAPI audio player if an output endpoint exists, otherwise falls back cleanly
-    /// to silent monotonic `MasterClock` mode.
+    /// to silent monotonic `MasterClock` mode. When `CUDA_PLAYER_MUTE` or `NVDEC_TEST_MUTE` is
+    /// truthy, forces silent headless mode without opening hardware audio output.
     pub fn new_or_headless(clock: MasterClock) -> Self {
+        if env_flag_enabled("CUDA_PLAYER_MUTE") || env_flag_enabled("NVDEC_TEST_MUTE") {
+            clock.set_muted(true);
+            return Self {
+                clock,
+                queue: Arc::new(Mutex::new(AudioQueue::new())),
+                _stream: None,
+                device_sample_rate: None,
+                device_channels: None,
+                device_name: None,
+            };
+        }
         match Self::new(clock.clone()) {
             Ok(player) => player,
             Err(err) => {

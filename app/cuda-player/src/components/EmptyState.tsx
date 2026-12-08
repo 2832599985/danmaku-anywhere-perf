@@ -1,197 +1,140 @@
-import {
-  AlertCircleIcon,
-  CheckCircleIcon,
-  DanmakuIcon,
-  FolderOpenIcon,
-  SparkleIcon,
-} from '@/components/Icons'
+import { AlertCircleIcon, SparkleIcon } from '@/components/Icons'
 import type { RuntimeCheckResult } from '@/types/ipc'
 
 export interface EmptyStateProps {
-  dragActive: boolean
-  runtimeStatus: RuntimeCheckResult
+  runtime: RuntimeCheckResult
   runtimeChecked: boolean
+  isDraggingOver: boolean
   danmakuCount: number
   danmakuName: string | null
-  error: string | null
-  isTauri: boolean
+  errorMessage: string | null
   onOpenVideo: () => void
   onLoadDanmaku: () => void
 }
 
+const AMBIENT_LINES = [
+  { text: 'また会えたね', duration: 17, delay: 0, vermilion: false },
+  { text: '拖入视频就能开始', duration: 21, delay: -7, vermilion: false },
+  { text: '4K 补帧待机中', duration: 19, delay: -12, vermilion: true },
+  { text: 'CUDA 零拷贝直出', duration: 24, delay: -3, vermilion: false },
+] as const
+
 export const EmptyState = ({
-  dragActive,
-  runtimeStatus,
+  runtime,
   runtimeChecked,
+  isDraggingOver,
   danmakuCount,
   danmakuName,
-  error,
-  isTauri,
+  errorMessage,
   onOpenVideo,
   onLoadDanmaku,
 }: EmptyStateProps) => {
-  const runtimeItems = [
-    {
-      label: 'NVRTC',
-      ok: runtimeStatus.nvrtcReady,
-      detail: 'CUDA C++ PTX',
-    },
-    {
-      label: 'ORT',
-      ok: runtimeStatus.ortReady,
-      detail: runtimeStatus.ortVersion
-        ? `ONNX Runtime ${runtimeStatus.ortVersion}`
-        : 'ONNX Runtime GPU',
-    },
-    {
-      label: 'TensorRT',
-      ok: runtimeStatus.tensorrtReady,
-      detail: 'FP16 Execution Provider',
-    },
-    {
-      label: 'sr_2x.onnx',
-      ok: runtimeStatus.srModelReady,
-      detail: '2× Super-Resolution',
-    },
-    {
-      label: 'rife_2x.onnx',
-      ok: runtimeStatus.rifeModelReady,
-      detail: '2× Motion Interpolation',
-    },
+  const statusItems = [
+    { label: 'CUDA', ok: runtime.cudaReady },
+    { label: 'NVDEC', ok: runtime.nvdecReady },
+    { label: 'NVRTC', ok: runtime.nvrtcReady },
+    { label: 'TensorRT', ok: runtime.tensorrtReady },
+    { label: 'SPAN 2×', ok: runtime.srModelReady },
+    { label: 'RIFE 2×', ok: runtime.rifeModelReady },
   ]
 
-  const runtimeDetail =
-    runtimeChecked && runtimeStatus.missing.length > 0
-      ? `缺失项: ${runtimeStatus.missing.join(' · ')}`
-      : runtimeChecked && runtimeStatus.availableEps.length > 0
-        ? `可用 EP: ${runtimeStatus.availableEps.join(' · ')}${runtimeStatus.ortVersion ? ` (ORT ${runtimeStatus.ortVersion})` : ''}`
-        : null
-
   return (
-    <div className="empty-backdrop">
-      <section
-        className={`empty-card ${dragActive ? 'is-drag-active' : ''}`}
-        aria-label="Empty player stage"
-      >
-        <div className="empty-card-accent" />
+    <div
+      className={`ink-empty-stage ${isDraggingOver ? 'is-dragover' : ''}`}
+      data-testid="empty-state"
+    >
+      <div className="ink-speed-lines" aria-hidden="true" />
 
-        <div className="empty-header">
-          <div className="empty-emblem">
-            <SparkleIcon size={20} />
-          </div>
-          <div>
-            <div className="empty-kicker">
-              ZERO-COPY NVDEC · CUDA · TENSORRT · DIRECTCOMPOSITION
-            </div>
-            <h1 className="empty-title">Danmaku CUDA Player</h1>
-          </div>
-        </div>
-
-        <p className="empty-desc">
-          视频帧全程驻留 GPU 显存零拷贝渲染，原生 D3D11 DirectComposition
-          合成透明层叠加弹幕引擎。
-        </p>
-
-        <div className="empty-dropzone">
-          <div className="empty-drop-main">
-            {dragActive
-              ? '松开鼠标即可加载视频或弹幕文件'
-              : '拖入本地视频或弹幕文件到此窗口'}
-          </div>
-          <div className="empty-drop-sub">
-            支持 .mp4 / .mkv / .webm / .mov · .xml / .json 弹幕
-          </div>
-        </div>
-
-        <div className="empty-actions">
-          <button type="button" className="cta-primary" onClick={onOpenVideo}>
-            <FolderOpenIcon size={16} />
-            <span>打开视频 / Open Video</span>
-          </button>
-
-          <button
-            type="button"
-            className="cta-secondary"
-            onClick={onLoadDanmaku}
+      <div className="ink-ambient-danmaku" aria-hidden="true">
+        {AMBIENT_LINES.map((line, index) => (
+          <span
+            key={line.text}
+            className={`ink-ambient-line ${line.vermilion ? 'is-vermilion' : ''}`}
+            style={{
+              top: `${62 + index * 68}px`,
+              fontSize: `${18 + index * 2}px`,
+              animation: `ink-dm ${line.duration}s linear ${line.delay}s infinite`,
+            }}
           >
-            <DanmakuIcon size={16} />
-            <span>
+            {line.text}
+          </span>
+        ))}
+      </div>
+
+      <div className="ink-empty-scroll">
+        <div className="ink-empty-column">
+          <div className="ink-empty-kicker">CUDA ANIME PLAYER · ZERO-COPY</div>
+
+          <div className="ink-hero-slab">
+            <h1 className="ink-hero-title">弾幕プレイヤー</h1>
+            <span className="ink-hero-corner-stamp">CUDA · TRT</span>
+            <SparkleIcon size={20} className="ink-sparkle is-left" />
+            <SparkleIcon size={15} className="ink-sparkle is-right" />
+          </div>
+
+          <div className="ink-empty-subtitle">
+            NVDEC · CUDA · TENSORRT · DIRECTCOMPOSITION
+          </div>
+
+          <div className="ink-empty-actions">
+            <button
+              type="button"
+              className="ink-cta-primary"
+              data-testid="empty-open-video"
+              onClick={onOpenVideo}
+            >
+              <span>打开视频 / OPEN</span>
+            </button>
+
+            <button
+              type="button"
+              className="ink-cta-secondary"
+              data-testid="empty-load-danmaku"
+              onClick={onLoadDanmaku}
+            >
               {danmakuCount > 0
-                ? `已载入 ${danmakuCount.toLocaleString()} 条 (${danmakuName ?? '弹幕'})`
+                ? `已挂载 ${danmakuCount.toLocaleString()} 条弹幕`
                 : '加载弹幕 (.xml / .json)'}
-            </span>
-          </button>
-        </div>
-
-        {error && (
-          <div className="empty-error" role="alert">
-            <AlertCircleIcon size={15} />
-            <span>{error}</span>
-          </div>
-        )}
-
-        <div className="runtime-panel">
-          <div className="runtime-header">
-            <span className="runtime-title">RUNTIME STATUS</span>
-            <span className="runtime-gpu">
-              {!isTauri
-                ? 'Browser Preview (Tauri IPC Guarded)'
-                : runtimeChecked
-                  ? runtimeStatus.gpuName || 'NVIDIA CUDA Device'
-                  : 'Probing GPU Runtime...'}
-            </span>
+            </button>
           </div>
 
-          <div className="runtime-grid">
-            {runtimeItems.map((item) => (
-              <div
-                key={item.label}
-                className={`runtime-chip ${
-                  !runtimeChecked
-                    ? 'is-pending'
-                    : item.ok
-                      ? 'is-ok'
-                      : 'is-missing'
-                }`}
-                title={item.detail}
-              >
-                {item.ok ? (
-                  <CheckCircleIcon size={13} />
-                ) : (
-                  <AlertCircleIcon size={13} />
-                )}
-                <span className="runtime-chip-label">{item.label}</span>
-              </div>
-            ))}
+          <div className="ink-empty-caption">
+            拖动本地 VIDEO (.mp4 / .mkv / .webm) 或 DANMAKU (.xml / .json)
+            至窗口
+            {danmakuName ? ` · 当前弹幕：${danmakuName}` : ''}
           </div>
 
-          {runtimeDetail && (
-            <div className="runtime-detail">{runtimeDetail}</div>
+          {errorMessage && (
+            <div className="ink-error-banner" role="alert">
+              <AlertCircleIcon size={15} />
+              <span>{errorMessage}</span>
+            </div>
           )}
-        </div>
 
-        <div className="shortcut-footer">
-          <span>
-            <kbd>Space</kbd> 播放/暂停
-          </span>
-          <span>
-            <kbd>←</kbd>
-            <kbd>→</kbd> ±5s
-          </span>
-          <span>
-            <kbd>C</kbd> 对比
-          </span>
-          <span>
-            <kbd>D</kbd> 弹幕
-          </span>
-          <span>
-            <kbd>Tab</kbd> HUD
-          </span>
-          <span>
-            <kbd>F</kbd> 全屏
-          </span>
+          <div className="ink-runtime-panel" aria-label="GPU Runtime Status">
+            <div className="ink-runtime-head">
+              <span className="ink-runtime-kicker">RUNTIME CHECK</span>
+              <span className="ink-runtime-gpu">
+                {runtimeChecked
+                  ? runtime.gpuName || '等待 CUDA 设备'
+                  : '正在检测 RTX / CUDA 环境…'}
+              </span>
+            </div>
+
+            <div className="ink-runtime-grid">
+              {statusItems.map((item) => (
+                <span
+                  key={item.label}
+                  className={`ink-runtime-cell ${item.ok ? 'is-ready' : 'is-missing'}`}
+                >
+                  <i className="ink-status-square" />
+                  <span>{item.label}</span>
+                </span>
+              ))}
+            </div>
+          </div>
         </div>
-      </section>
+      </div>
     </div>
   )
 }
