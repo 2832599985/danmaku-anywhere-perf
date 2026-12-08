@@ -2,10 +2,44 @@
 name = "danmaku-cuda-player"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+default-run = "danmaku-cuda-player"
 
 [lib]
 name = "danmaku_cuda_player_lib"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "danmaku-cuda-player"
+path = "src/main.rs"
+
+[[bin]]
+name = "cuda-player-bench"
+path = "src/bin/cuda_player_bench.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+
 cuda-types.workspace = true
+cuda-core = { path = "../crates/cuda-core" }
+nvdec = { path = "../crates/nvdec" }
+ai-pipeline = { path = "../crates/ai-pipeline" }
+d3d11-present = { path = "../crates/d3d11-present" }
+
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Direct3D11",
+] }
