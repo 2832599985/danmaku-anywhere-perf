@@ -26,6 +26,54 @@ pub struct DecodedAudio {
     pub frames: usize,
 }
 
+impl DecodedAudio {
+    /// Duration of the decoded PCM chunk in microseconds.
+    #[inline]
+    pub fn duration_us(&self) -> i64 {
+        if self.sample_rate == 0 || self.frames == 0 {
+            return 0;
+        }
+        ((i128::from(self.frames as i64) * 1_000_000) / i128::from(self.sample_rate)) as i64
+    }
+
+    /// Timestamp immediately after the final sample of this chunk.
+    #[inline]
+    pub fn end_pts_us(&self) -> i64 {
+        self.pts_us.saturating_add(self.duration_us())
+    }
+
+    /// Trims leading PCM frames prior to `min_pts_us` (used to strip negative encoder priming
+    /// samples at stream start and pre-target audio overlap after seeks).
+    pub fn trim_before_pts(mut self, min_pts_us: i64) -> Option<Self> {
+        if self.frames == 0 || self.channels == 0 || self.sample_rate == 0 {
+            return None;
+        }
+        if self.pts_us >= min_pts_us {
+            return Some(self);
+        }
+        let end_us = self.end_pts_us();
+        if end_us <= min_pts_us {
+            return None;
+        }
+        let drop_frames =
+            (((i128::from(min_pts_us - self.pts_us)) * i128::from(self.sample_rate)) / 1_000_000)
+                as usize;
+        if drop_frames == 0 {
+            return Some(self);
+        }
+        if drop_frames >= self.frames {
+            return None;
+        }
+        let drop_samples = drop_frames * usize::from(self.channels);
+        self.samples_f32.drain(..drop_samples);
+        self.frames -= drop_frames;
+        self.pts_us = self.pts_us.saturating_add(
+            ((i128::from(drop_frames as i64) * 1_000_000) / i128::from(self.sample_rate)) as i64,
+        );
+        Some(self)
+    }
+}
+
 pub struct AudioPacketDecoder {
     decoder: Box<dyn AudioDecoder>,
     sample_rate: u32,
@@ -274,6 +322,13 @@ impl MasterClock {
     }
 
     pub fn position_secs(&self) -> f64 {
+        self.pacing_position_secs().max(0.0)
+    }
+
+    /// Raw signed audio/master playback time for video frame pacing.
+    /// May temporarily be slightly negative during initial WASAPI buffer prefill so video waits
+    /// for the physical DAC output delay instead of leading audio.
+    pub fn pacing_position_secs(&self) -> f64 {
         let now = Instant::now();
         let playing = self.is_playing();
         let rate = self.rate();
@@ -298,8 +353,8 @@ impl MasterClock {
             let since_cb = now
                 .saturating_duration_since(st.audio_callback_instant)
                 .as_secs_f64();
-            if since_cb <= 0.12 {
-                return st.audio_played_secs + since_cb.min(0.06) * rate64;
+            if since_cb <= 0.15 {
+                return st.audio_played_secs + since_cb.min(0.08) * rate64;
             }
         }
         let elapsed = now.saturating_duration_since(st.anchor_instant).as_secs_f64();
@@ -390,7 +445,7 @@ impl AudioQueue {
     }
 
     /// Renders `out_frames` interleaved `f32` samples at `(dst_rate, dst_channels)` with `rate`
-    /// speed factor and `gain`. Returns `Some(media_secs)` if real audio samples were rendered.
+    /// speed factor and `gain`. Returns `Some(start_media_secs)` for the first rendered sample.
     fn render_f32(
         &mut self,
         dst: &mut [f32],
@@ -401,7 +456,7 @@ impl AudioQueue {
     ) -> Option<f64> {
         let dst_ch = usize::from(dst_channels.max(1));
         let out_frames = dst.len() / dst_ch;
-        let mut rendered_any = false;
+        let mut first_media_secs: Option<f64> = None;
 
         for frame_idx in 0..out_frames {
             let out_base = frame_idx * dst_ch;
@@ -431,40 +486,44 @@ impl AudioQueue {
             let chunk_pts_secs = (front.audio.pts_us as f64) / 1_000_000.0;
             let src_rate = f64::from(front.audio.sample_rate.max(1));
             let pos_in_chunk_secs = chunk_pts_secs + front.read_pos / src_rate;
-            if self.need_pts_anchor || (pos_in_chunk_secs - self.media_secs).abs() > 0.08 {
+            if self.need_pts_anchor || (pos_in_chunk_secs - self.media_secs).abs() > 0.004 {
                 self.media_secs = pos_in_chunk_secs;
                 self.need_pts_anchor = false;
             }
+            if first_media_secs.is_none() {
+                first_media_secs = Some(self.media_secs);
+            }
 
-            let src_ch = usize::from(front.audio.channels.max(1));
-            let i0 = (front.read_pos as usize).min(front.audio.frames - 1);
-            let i1 = (i0 + 1).min(front.audio.frames - 1);
-            let frac = (front.read_pos - (i0 as f64)) as f32;
+            if gain <= 0.0 {
+                for s in &mut dst[out_base..out_base + dst_ch] {
+                    *s = 0.0;
+                }
+            } else {
+                let src_ch = usize::from(front.audio.channels.max(1));
+                let i0 = (front.read_pos as usize).min(front.audio.frames - 1);
+                let i1 = (i0 + 1).min(front.audio.frames - 1);
+                let frac = (front.read_pos - (i0 as f64)) as f32;
 
-            for ch in 0..dst_ch {
-                let sample = sample_channel_adapted(
-                    &front.audio.samples_f32,
-                    src_ch,
-                    dst_ch,
-                    i0,
-                    i1,
-                    frac,
-                    ch,
-                );
-                dst[out_base + ch] = sample * gain;
+                for ch in 0..dst_ch {
+                    let sample = sample_channel_adapted(
+                        &front.audio.samples_f32,
+                        src_ch,
+                        dst_ch,
+                        i0,
+                        i1,
+                        frac,
+                        ch,
+                    );
+                    dst[out_base + ch] = sample * gain;
+                }
             }
 
             let step = (src_rate * f64::from(rate)) / f64::from(dst_rate.max(1));
             front.read_pos += step;
             self.media_secs += f64::from(rate) / f64::from(dst_rate.max(1));
-            rendered_any = true;
         }
 
-        if rendered_any {
-            Some(self.media_secs)
-        } else {
-            None
-        }
+        first_media_secs
     }
 }
 
@@ -607,7 +666,14 @@ impl AudioPlayer {
     }
 
     pub fn push_decoded(&self, chunk: DecodedAudio) {
-        self.queue.lock().push(chunk);
+        let epoch = self.clock.epoch();
+        let mut q = self.queue.lock();
+        if q.epoch != epoch {
+            q.chunks.clear();
+            q.need_pts_anchor = true;
+            q.epoch = epoch;
+        }
+        q.push(chunk);
     }
 
     pub fn push_packet(&self, decoder: &mut AudioPacketDecoder, packet: &DemuxPacket) -> Result<()> {
@@ -678,7 +744,8 @@ fn build_cpal_stream(
     let stream = match format {
         CpalSampleFormat::F32 => device.build_output_stream(
             *config,
-            move |data: &mut [f32], _: &OutputCallbackInfo| {
+            move |data: &mut [f32], info: &OutputCallbackInfo| {
+                let hw_latency = output_latency_secs(info);
                 render_audio_callback(
                     data,
                     &mut scratch_f32,
@@ -686,6 +753,7 @@ fn build_cpal_stream(
                     &queue,
                     dst_rate,
                     dst_channels,
+                    hw_latency,
                 );
             },
             err_fn,
@@ -693,7 +761,8 @@ fn build_cpal_stream(
         ),
         CpalSampleFormat::I16 => device.build_output_stream(
             *config,
-            move |data: &mut [i16], _: &OutputCallbackInfo| {
+            move |data: &mut [i16], info: &OutputCallbackInfo| {
+                let hw_latency = output_latency_secs(info);
                 scratch_f32.resize(data.len(), 0.0);
                 render_into_f32_slice(
                     &mut scratch_f32,
@@ -701,6 +770,7 @@ fn build_cpal_stream(
                     &queue,
                     dst_rate,
                     dst_channels,
+                    hw_latency,
                 );
                 for (dst, &src) in data.iter_mut().zip(scratch_f32.iter()) {
                     *dst = <i16 as FromSample<f32>>::from_sample_(src);
@@ -711,7 +781,8 @@ fn build_cpal_stream(
         ),
         CpalSampleFormat::U16 => device.build_output_stream(
             *config,
-            move |data: &mut [u16], _: &OutputCallbackInfo| {
+            move |data: &mut [u16], info: &OutputCallbackInfo| {
+                let hw_latency = output_latency_secs(info);
                 scratch_f32.resize(data.len(), 0.0);
                 render_into_f32_slice(
                     &mut scratch_f32,
@@ -719,6 +790,7 @@ fn build_cpal_stream(
                     &queue,
                     dst_rate,
                     dst_channels,
+                    hw_latency,
                 );
                 for (dst, &src) in data.iter_mut().zip(scratch_f32.iter()) {
                     *dst = <u16 as FromSample<f32>>::from_sample_(src);
@@ -737,6 +809,15 @@ fn build_cpal_stream(
     stream.map_err(|e| NvdecError::Audio(format!("failed to build WASAPI output stream: {e}")))
 }
 
+#[inline]
+fn output_latency_secs(info: &OutputCallbackInfo) -> f64 {
+    let ts = info.timestamp();
+    ts.playback
+        .saturating_duration_since(ts.callback)
+        .as_secs_f64()
+        .clamp(0.0, 1.0)
+}
+
 fn render_audio_callback(
     out: &mut [f32],
     _scratch: &mut Vec<f32>,
@@ -744,8 +825,9 @@ fn render_audio_callback(
     queue: &Mutex<AudioQueue>,
     dst_rate: u32,
     dst_channels: u16,
+    hw_latency_secs: f64,
 ) {
-    render_into_f32_slice(out, clock, queue, dst_rate, dst_channels);
+    render_into_f32_slice(out, clock, queue, dst_rate, dst_channels, hw_latency_secs);
 }
 
 fn render_into_f32_slice(
@@ -754,6 +836,7 @@ fn render_into_f32_slice(
     queue: &Mutex<AudioQueue>,
     dst_rate: u32,
     dst_channels: u16,
+    hw_latency_secs: f64,
 ) {
     if !clock.is_playing() {
         out.fill(0.0);
@@ -764,17 +847,105 @@ fn render_into_f32_slice(
     let rate = clock.rate();
     let gain = clock.effective_gain();
 
-    let rendered_pts = {
+    let rendered_start_pts = {
         let mut q = queue.lock();
         if q.epoch != epoch {
             q.chunks.clear();
+            q.need_pts_anchor = true;
             q.epoch = epoch;
         }
         q.render_f32(out, dst_rate, dst_channels, rate, gain)
     };
 
-    match rendered_pts {
-        Some(media_secs) => clock.on_audio_rendered(media_secs, epoch),
+    match rendered_start_pts {
+        Some(start_media_secs) => {
+            let audible_now = start_media_secs - hw_latency_secs * f64::from(rate);
+            clock.on_audio_rendered(audible_now, epoch);
+        }
         None => clock.clear_audio_sync(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_chunk(pts_us: i64, sample_rate: u32, channels: u16, frames: usize, fill: f32) -> DecodedAudio {
+        DecodedAudio {
+            samples_f32: vec![fill; frames * usize::from(channels)],
+            sample_rate,
+            channels,
+            pts_us,
+            frames,
+        }
+    }
+
+    #[test]
+    fn trim_before_pts_handles_priming_and_partial_overlap() {
+        // 1024 samples at 48kHz = 21_333 us
+        let c0 = make_chunk(-42_666, 48_000, 2, 1024, 0.5);
+        assert!(c0.trim_before_pts(0).is_none());
+
+        let c1 = make_chunk(-21_333, 48_000, 2, 1024, 0.5);
+        assert!(c1.trim_before_pts(0).is_none());
+
+        // Partial overlap across 600.000s (half chunk trimmed)
+        let mut c2 = make_chunk(599_990_000, 48_000, 2, 1024, 0.25);
+        for f in 480..1024 {
+            c2.samples_f32[f * 2] = 0.75;
+            c2.samples_f32[f * 2 + 1] = -0.75;
+        }
+        let trimmed = c2.trim_before_pts(600_000_000).expect("trimmed chunk");
+        assert_eq!(trimmed.pts_us, 600_000_000);
+        assert_eq!(trimmed.frames, 1024 - 480);
+        assert!((trimmed.samples_f32[0] - 0.75).abs() < 1e-6);
+
+        let c3 = make_chunk(600_021_333, 48_000, 2, 1024, 0.1);
+        let kept = c3.trim_before_pts(600_000_000).expect("kept intact");
+        assert_eq!(kept.pts_us, 600_021_333);
+        assert_eq!(kept.frames, 1024);
+    }
+
+    #[test]
+    fn render_reports_buffer_start_and_hw_latency_compensation() {
+        let clock = MasterClock::new();
+        clock.play();
+        let queue = Mutex::new(AudioQueue::new());
+        queue.lock().push(make_chunk(0, 48_000, 2, 1024, 0.25));
+        queue.lock().push(make_chunk(21_333, 48_000, 2, 1024, 0.25));
+
+        let mut out = vec![0.0f32; 480 * 2]; // 10ms callback
+        render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.032);
+
+        // Acoustic time of out[0] starts at 0.000 - 0.032s = -0.032s; UI position_secs clamps >= 0.
+        let pacing = clock.pacing_position_secs();
+        assert!(pacing < 0.0 && (pacing - (-0.032)).abs() < 0.01, "pacing={pacing}");
+        assert!(clock.position_secs() >= 0.0);
+
+        // Next callback at +10ms (hw_latency still 32ms): start sample is 10ms -> audible = -22ms.
+        render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.032);
+        let pacing2 = clock.pacing_position_secs();
+        assert!((pacing2 - (-0.022)).abs() < 0.01, "pacing2={pacing2}");
+
+        // Continue past hw_latency so clock advances cleanly to >= 0.010s.
+        render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.010);
+        let pacing3 = clock.pacing_position_secs();
+        assert!((pacing3 - 0.010).abs() < 0.01, "pacing3={pacing3}");
+    }
+
+    #[test]
+    fn muted_render_advances_clock_without_nan_leak() {
+        let clock = MasterClock::new();
+        clock.set_muted(true);
+        clock.play();
+        let queue = Mutex::new(AudioQueue::new());
+        queue.lock().push(make_chunk(0, 48_000, 2, 1024, f32::NAN));
+        queue.lock().push(make_chunk(21_333, 48_000, 2, 1024, f32::INFINITY));
+
+        let mut out = vec![1.0f32; 960 * 2];
+        render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
+        assert!(out.iter().all(|&s| s == 0.0 && !s.is_nan()));
+        assert!(queue.lock().media_secs >= 0.019);
+    }
+}
+

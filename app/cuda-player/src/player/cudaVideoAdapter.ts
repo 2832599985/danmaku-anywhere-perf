@@ -466,10 +466,10 @@ export class CudaVideoAdapter extends EventTarget {
     const prevRate = this._rate
 
     if (!this._seeking && !this.seekInFlight) {
-      // Gently reconcile anchor with Rust's authoritative audio/master clock.
+      // Tightly reconcile anchor with Rust's authoritative audio/master clock.
       const localEst = this.currentTime
       const drift = Math.abs(snap.currentTime - localEst)
-      if (!snap.playing || drift > 0.08 || initial) {
+      if (!snap.playing || drift > 0.025 || initial) {
         this._baseTime = snap.currentTime
         this._basePerf = performance.now()
       }

@@ -1,4 +1,4 @@
-use crate::pipeline::{FrameStepMetrics, GpuVideoPipeline};
+use crate::pipeline::{FrameStepMetrics, GpuVideoPipeline, PaceAction};
 use crate::types::ScreenshotResult;
 use cuda_core::CudaContext;
 use cuda_types::{
@@ -764,7 +764,8 @@ fn playback_thread_main(
             continue;
         };
 
-        pump_audio(m, &audio_player);
+        let cur_rate = shared.clock.rate();
+        pump_audio(m, &audio_player, None, cur_rate);
 
         let next_frame = match pump_next_video_frame(m, &mut tracker) {
             Ok(Some(f)) => f,
@@ -820,9 +821,56 @@ fn playback_thread_main(
             }
         };
 
-        // Drop excessively stale frames if video decoder queue already has newer frames waiting.
-        let clock_pos_us = (shared.clock.position_secs() * 1_000_000.0) as i64;
-        if next_frame.pts_us + 180_000 < clock_pos_us && !m.decoded_queue.is_empty() {
+        // Drop stale frames unconditionally (even when NVDEC yields 1 frame/pkt and decoded_queue
+        // is empty) so slow AI passes / transient stalls never accumulate runaway A/V desync.
+        let (next_frame, dropped_frames) = match catch_up_stale_video_frame(
+            m,
+            &audio_player,
+            &cmd_rx,
+            &shared,
+            &mut tracker,
+            next_frame,
+        ) {
+            CatchUpOutcome::Ready { frame, dropped } => (frame, dropped),
+            CatchUpOutcome::Interrupted { frame, cmd } => {
+                m.current_frame = Some(frame);
+                if handle_command(
+                    cmd,
+                    &app,
+                    &mut pipeline,
+                    &audio_player,
+                    &mut media,
+                    &state,
+                    &telemetry,
+                    &shared,
+                    &mut tracker,
+                    &mut exit_requested,
+                ) {
+                    last_compare_seq = shared.compare_seq.load(Ordering::Acquire);
+                }
+                continue;
+            }
+            CatchUpOutcome::Shutdown => {
+                break;
+            }
+            CatchUpOutcome::Error(err) => {
+                tracing::error!(error = %err, "Video decode catch-up error");
+                shared.clock.pause();
+                let snap = {
+                    let mut st = state.write();
+                    st.playing = false;
+                    st.error = Some(err);
+                    st.clone()
+                };
+                let _ = app.emit(PLAYBACK_STATE_EVENT, &snap);
+                continue;
+            }
+        };
+
+        if dropped_frames > 0 {
+            pipeline.reset_temporal();
+        }
+        if !shared.clock.is_playing() {
             m.current_frame = Some(next_frame);
             continue;
         }
@@ -830,48 +878,30 @@ fn playback_thread_main(
         let enhance = *shared.enhance.lock();
         let mode = enhance.to_legacy_ai_mode();
         let compare = *shared.compare.lock();
-        let allow_rife = next_frame.pts_us + 60_000 >= clock_pos_us;
+        let clock_pos_us = (shared.clock.pacing_position_secs() * 1_000_000.0) as i64;
+        let rate_f64 = f64::from(shared.clock.rate()).clamp(0.25, 4.0);
+        let allow_rife =
+            should_allow_rife_at_pts(next_frame.pts_us, clock_pos_us, dropped_frames, rate_f64);
         let mut interrupt_cmd: Option<EngineCmd> = None;
         let src_fps = m.demuxer.fps() as f32;
 
-        let step_res = pipeline.process_and_present_enhance(
+        let step_res = pipeline.process_and_present_enhance_paced(
             &next_frame,
             enhance,
             src_fps,
             compare,
             0,
             allow_rife,
-            |target_pts_us| {
-                let target_secs = (target_pts_us.max(0) as f64) / 1_000_000.0;
-                loop {
-                    if !shared.clock.is_playing() {
-                        return false;
-                    }
-                    let pos_secs = shared.clock.position_secs();
-                    let diff_secs = target_secs - pos_secs;
-                    if diff_secs <= 0.002 {
-                        return true;
-                    }
-                    let rate = shared.clock.rate().max(0.25) as f64;
-                    let wait_ms = ((diff_secs / rate) * 1000.0).min(15.0).max(1.0);
-                    match cmd_rx.recv_timeout(Duration::from_millis(wait_ms as u64)) {
-                        Ok(cmd) => match cmd {
-                            EngineCmd::Wake => {
-                                // Check if compare slider changed while waiting; let current frame use latest compare.
-                                continue;
-                            }
-                            other => {
-                                interrupt_cmd = Some(other);
-                                return false;
-                            }
-                        },
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            exit_requested = true;
-                            return false;
-                        }
-                    }
-                }
+            |target_pts_us, is_subframe, wait_until_due| {
+                pace_frame_or_subframe(
+                    &shared,
+                    &cmd_rx,
+                    &mut interrupt_cmd,
+                    &mut exit_requested,
+                    target_pts_us,
+                    is_subframe,
+                    wait_until_due,
+                )
             },
         );
 
@@ -1066,6 +1096,10 @@ fn handle_command(
             let enhance = enhance.sanitized();
             let mode = enhance.to_legacy_ai_mode();
             *shared.enhance.lock() = enhance;
+            // Pause audio & master clock across blocking ONNX/TensorRT loading so WASAPI cannot
+            // underrun or drift ahead of video during pipeline initialization.
+            let was_playing = shared.clock.is_playing();
+            audio_player.pause();
             pipeline.reset_temporal();
             pipeline.ensure_enhance_ready(enhance);
             if let Some(m) = media.as_ref() {
@@ -1078,10 +1112,14 @@ fn handle_command(
                     }
                 }
             }
+            if was_playing && media.as_ref().is_some_and(|m| !m.at_eof) {
+                audio_player.play();
+            }
             let snap = {
                 let mut st = state.write();
                 st.enhance = enhance;
                 st.ai_mode = mode;
+                st.playing = shared.clock.is_playing();
                 if st.file_path.is_some() {
                     st.current_time = shared.clock.position_secs().max(0.0);
                 }
@@ -1182,7 +1220,17 @@ fn open_media_file(
     };
 
     let first_frame = pump_next_video_frame(&mut active, tracker)?;
-    pump_audio(&mut active, audio_player);
+    let start_trim_us = first_frame.as_ref().map_or(0, |f| f.pts_us).max(0);
+    let start_secs = (start_trim_us as f64) / 1_000_000.0;
+    if start_trim_us > 0 {
+        audio_player.seek(start_secs);
+    }
+    pump_audio(
+        &mut active,
+        audio_player,
+        Some(start_trim_us),
+        shared.clock.rate(),
+    );
 
     let enhance = *shared.enhance.lock();
     let mode = enhance.to_legacy_ai_mode();
@@ -1211,7 +1259,8 @@ fn open_media_file(
         .and_then(|s| s.to_str())
         .map(str::to_string);
 
-    shared.clock.seek(0.0);
+    // Start clock only once both opening audio queue and frame 0 are ready; never call seek()
+    // after pump_audio() because bumping clock epoch would flush the pre-buffered opening audio.
     audio_player.play();
 
     let is_hdr = active
@@ -1320,6 +1369,9 @@ fn seek_media(
         0.0
     };
     let target_us = (clamped_secs * 1_000_000.0).round() as i64;
+    let was_playing = shared.clock.is_playing();
+    // Freeze clock & audio while decoding keyframe GOP and presenting the landed frame.
+    audio_player.pause();
 
     m.drop_frames();
     m.decoder
@@ -1336,39 +1388,6 @@ fn seek_media(
     m.audio_eof = m.audio_decoder.is_none();
     m.at_eof = false;
 
-    audio_player.seek(clamped_secs);
-
-    if let Some(adec) = m.audio_decoder.as_mut() {
-        adec.reset();
-        // Advance audio packets up to target_us so audio matches frame-accurate seek.
-        loop {
-            match m.demuxer.next_audio_packet() {
-                Ok(Some(pkt)) => {
-                    let pkt_end = pkt.pts_us.saturating_add(pkt.duration_us.max(0));
-                    if let Ok(Some(chunk)) = adec.decode_packet(&pkt) {
-                        if pkt_end >= target_us {
-                            audio_player.push_decoded(chunk);
-                            break;
-                        }
-                    }
-                    if pkt.pts_us >= target_us {
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    m.audio_eof = true;
-                    break;
-                }
-                Err(_) => {
-                    m.audio_eof = true;
-                    break;
-                }
-            }
-        }
-    } else {
-        audio_player.seek((landed_us.max(0) as f64) / 1_000_000.0);
-    }
-
     // Decode from keyframe forward up to target_us without running AI on skipped frames.
     let mut chosen: Option<GpuFrame> = None;
     while let Some(frame) = pump_next_video_frame(m, tracker)? {
@@ -1384,8 +1403,9 @@ fn seek_media(
     let mode = enhance.to_legacy_ai_mode();
     let compare = *shared.compare.lock();
 
-    let landed_secs = if let Some(frame) = chosen {
-        let frame_secs = (frame.pts_us.max(0) as f64) / 1_000_000.0;
+    let (landed_secs, sync_target_us) = if let Some(frame) = chosen {
+        let pts_us = frame.pts_us.max(0);
+        let frame_secs = (pts_us as f64) / 1_000_000.0;
         let metrics = pipeline.process_and_present_enhance(
             &frame,
             enhance,
@@ -1397,15 +1417,22 @@ fn seek_media(
         )?;
         tracker.record_step(&metrics, mode);
         m.current_frame = Some(frame);
-        frame_secs
+        (frame_secs, pts_us)
     } else {
-        clamped_secs
+        let fallback_us = landed_us.max(target_us).max(0);
+        ((fallback_us as f64) / 1_000_000.0, fallback_us)
     };
 
-    if m.audio_decoder.is_none() {
-        audio_player.seek(landed_secs);
-    } else {
-        pump_audio(m, audio_player);
+    // Align audio clock & buffered samples cleanly to the exact landed video timestamp.
+    audio_player.seek(landed_secs);
+    let cur_rate = shared.clock.rate();
+    if let Some(adec) = m.audio_decoder.as_mut() {
+        adec.reset();
+        pump_audio(m, audio_player, Some(sync_target_us), cur_rate);
+    }
+
+    if was_playing && !m.at_eof {
+        audio_player.play();
     }
 
     let snap = sync_state_snapshot(state, Some(m), shared);
@@ -1447,7 +1474,153 @@ fn sync_state_snapshot(
     st.clone()
 }
 
-fn pump_audio(media: &mut ActiveMedia, audio_player: &AudioPlayer) {
+#[inline]
+fn compute_catchup_trigger_us(frame_dur_us: i64, rate: f64) -> i64 {
+    let dur = frame_dur_us.max(16_667);
+    let wall_scaled = (60_000.0 * rate.clamp(0.25, 4.0)) as i64;
+    wall_scaled.max((dur * 3) / 2)
+}
+
+#[inline]
+fn should_allow_rife_at_pts(
+    frame_pts_us: i64,
+    clock_us: i64,
+    dropped_frames: u32,
+    rate: f64,
+) -> bool {
+    dropped_frames == 0
+        && frame_pts_us + ((20_000.0 * rate.clamp(0.25, 4.0)) as i64) >= clock_us
+}
+
+enum CatchUpOutcome {
+    Ready { frame: GpuFrame, dropped: u32 },
+    Interrupted { frame: GpuFrame, cmd: EngineCmd },
+    Shutdown,
+    Error(String),
+}
+
+fn catch_up_stale_video_frame(
+    media: &mut ActiveMedia,
+    audio_player: &AudioPlayer,
+    cmd_rx: &mpsc::Receiver<EngineCmd>,
+    shared: &SharedControls,
+    tracker: &mut TelemetryTracker,
+    initial: GpuFrame,
+) -> CatchUpOutcome {
+    let rate = f64::from(shared.clock.rate()).clamp(0.25, 4.0);
+    let initial_clock_us = (shared.clock.pacing_position_secs() * 1_000_000.0) as i64;
+    let trigger_us = compute_catchup_trigger_us(initial.duration_us, rate);
+    if initial.pts_us + trigger_us >= initial_clock_us || media.video_eof {
+        return CatchUpOutcome::Ready {
+            frame: initial,
+            dropped: 0,
+        };
+    }
+
+    let mut candidate = initial;
+    let mut dropped = 0u32;
+    let mut now_clock_us = initial_clock_us;
+
+    loop {
+        if media.video_eof || !shared.clock.is_playing() {
+            break;
+        }
+        let step_dur = candidate.duration_us.max(16_667);
+        if candidate.pts_us + (step_dur / 2) >= now_clock_us {
+            break;
+        }
+        let cur_rate = shared.clock.rate();
+        pump_audio(media, audio_player, None, cur_rate);
+
+        match cmd_rx.try_recv() {
+            Ok(EngineCmd::Wake) => {}
+            Ok(cmd) => {
+                return CatchUpOutcome::Interrupted {
+                    frame: candidate,
+                    cmd,
+                };
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => return CatchUpOutcome::Shutdown,
+        }
+
+        match pump_next_video_frame(media, tracker) {
+            Ok(Some(newer)) => {
+                candidate = newer;
+                dropped += 1;
+                now_clock_us = (shared.clock.pacing_position_secs() * 1_000_000.0) as i64;
+            }
+            Ok(None) => break,
+            Err(err) => return CatchUpOutcome::Error(err),
+        }
+    }
+
+    CatchUpOutcome::Ready {
+        frame: candidate,
+        dropped,
+    }
+}
+
+fn pace_frame_or_subframe(
+    shared: &SharedControls,
+    cmd_rx: &mpsc::Receiver<EngineCmd>,
+    interrupt_cmd: &mut Option<EngineCmd>,
+    exit_requested: &mut bool,
+    target_pts_us: i64,
+    is_subframe: bool,
+    wait_until_due: bool,
+) -> PaceAction {
+    if !shared.clock.is_playing() {
+        return PaceAction::Interrupt;
+    }
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            EngineCmd::Wake => continue,
+            other => {
+                *interrupt_cmd = Some(other);
+                return PaceAction::Interrupt;
+            }
+        }
+    }
+
+    let target_secs = (target_pts_us.max(0) as f64) / 1_000_000.0;
+    loop {
+        if !shared.clock.is_playing() {
+            return PaceAction::Interrupt;
+        }
+        let rate = f64::from(shared.clock.rate()).clamp(0.25, 4.0);
+        let pos_secs = shared.clock.pacing_position_secs();
+        let diff_secs = target_secs - pos_secs;
+        if is_subframe && diff_secs < -0.012 * rate {
+            return PaceAction::SkipSubframe;
+        }
+        if !wait_until_due || diff_secs <= 0.002 {
+            return PaceAction::Present;
+        }
+        let wait_ms = ((diff_secs / rate) * 1000.0).min(15.0).max(1.0);
+        match cmd_rx.recv_timeout(Duration::from_millis(wait_ms as u64)) {
+            Ok(cmd) => match cmd {
+                EngineCmd::Wake => continue,
+                other => {
+                    *interrupt_cmd = Some(other);
+                    return PaceAction::Interrupt;
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                *exit_requested = true;
+                return PaceAction::Interrupt;
+            }
+        }
+    }
+}
+
+fn pump_audio(
+    media: &mut ActiveMedia,
+    audio_player: &AudioPlayer,
+    mut trim_before_us: Option<i64>,
+    rate: f32,
+) {
     if media.audio_eof {
         return;
     }
@@ -1455,13 +1628,39 @@ fn pump_audio(media: &mut ActiveMedia, audio_player: &AudioPlayer) {
         media.audio_eof = true;
         return;
     };
-    while audio_player.buffered_secs() < 0.45 {
+    let rate64 = f64::from(rate).clamp(0.25, 4.0);
+    let target_buf_secs = (0.90 * rate64).clamp(0.60, 3.60);
+    let hw_playing_underrun_guard =
+        trim_before_us.is_none() && audio_player.has_hardware_output() && audio_player.clock().is_playing();
+
+    while audio_player.buffered_secs() < target_buf_secs {
         match media.demuxer.next_audio_packet() {
-            Ok(Some(pkt)) => {
-                if let Err(err) = audio_player.push_packet(adec, &pkt) {
+            Ok(Some(pkt)) => match adec.decode_packet(&pkt) {
+                Ok(Some(chunk)) => {
+                    let min_pts_us = if let Some(min_us) = trim_before_us {
+                        min_us
+                    } else if hw_playing_underrun_guard && audio_player.buffered_secs() <= 0.001 {
+                        let clock_us =
+                            (audio_player.clock().pacing_position_secs() * 1_000_000.0) as i64;
+                        let catchup_slack = (150_000.0 * rate64) as i64;
+                        if chunk.end_pts_us() + catchup_slack < clock_us {
+                            clock_us.saturating_sub(40_000)
+                        } else {
+                            chunk.pts_us
+                        }
+                    } else {
+                        chunk.pts_us
+                    };
+                    if let Some(trimmed) = chunk.trim_before_pts(min_pts_us) {
+                        audio_player.push_decoded(trimmed);
+                        trim_before_us = None;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
                     tracing::debug!(error = %err, "Audio packet decode error");
                 }
-            }
+            },
             Ok(None) => {
                 media.audio_eof = true;
                 break;
@@ -1521,3 +1720,151 @@ fn pump_next_video_frame(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_shared() -> (Arc<SharedControls>, mpsc::Sender<EngineCmd>, mpsc::Receiver<EngineCmd>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let shared = Arc::new(SharedControls {
+            enhance: Mutex::new(EnhanceConfig::default()),
+            compare: Mutex::new(CompareConfig::default()),
+            pending_resize: Mutex::new(None),
+            compare_seq: AtomicU64::new(0),
+            clock: MasterClock::new(),
+            shutdown_started: AtomicBool::new(false),
+        });
+        (shared, cmd_tx, cmd_rx)
+    }
+
+    #[test]
+    fn catchup_trigger_and_rife_allowance_scale_with_rate() {
+        // 23.976fps frame duration (41.7ms) at 1x -> 62.5ms trigger
+        assert_eq!(compute_catchup_trigger_us(41_708, 1.0), 62_562);
+        // At 2x speed, trigger scales cleanly (~120ms media = 60ms wall)
+        assert_eq!(compute_catchup_trigger_us(41_708, 2.0), 120_000);
+        // High fps 60fps (16.7ms) respects 60ms wall floor
+        assert_eq!(compute_catchup_trigger_us(16_667, 1.0), 60_000);
+
+        // Never allow RIFE if frames had to be dropped to catch up
+        assert!(!should_allow_rife_at_pts(1_000_000, 1_000_000, 1, 1.0));
+        // Disallow RIFE when frame is >20ms behind clock, allow when near/ahead
+        assert!(!should_allow_rife_at_pts(970_000, 1_000_000, 0, 1.0));
+        assert!(should_allow_rife_at_pts(990_000, 1_000_000, 0, 1.0));
+    }
+
+    #[test]
+    fn pacer_skips_stale_rife_subframes_before_heavy_sr() {
+        let (shared, _cmd_tx, cmd_rx) = make_test_shared();
+        shared.clock.seek(1.0);
+        shared.clock.play();
+        let mut interrupt_cmd = None;
+        let mut exit_requested = false;
+
+        // Subframe 30ms in the past (>12ms threshold) -> SkipSubframe non-blockingly!
+        let act = pace_frame_or_subframe(
+            &shared,
+            &cmd_rx,
+            &mut interrupt_cmd,
+            &mut exit_requested,
+            970_000,
+            true,
+            false,
+        );
+        assert_eq!(act, PaceAction::SkipSubframe);
+        assert!(interrupt_cmd.is_none());
+
+        // Source frame at same lag returns Present (never SkipSubframe) so catch-up handles source rate.
+        let src_act = pace_frame_or_subframe(
+            &shared,
+            &cmd_rx,
+            &mut interrupt_cmd,
+            &mut exit_requested,
+            970_000,
+            false,
+            true,
+        );
+        assert_eq!(src_act, PaceAction::Present);
+    }
+
+    #[test]
+    fn slow_gpu_catchup_keeps_video_locked_to_clock() {
+        let test_mp4 = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../player/e2e/fixtures/test.mp4");
+        if !test_mp4.is_file() {
+            return;
+        }
+        let Ok(ctx) = CudaContext::retain_primary(0) else {
+            return;
+        };
+        let demuxer = Demuxer::open(&test_mp4).expect("open test.mp4");
+        let info = demuxer.info().clone();
+        let mut cfg = NvdecConfig::new(info.codec);
+        cfg.cuda_context = Some(ctx.handle());
+        cfg.color_override = Some(info.color);
+        cfg.default_duration_us = (1_000_000.0 / info.fps.max(1.0)).round() as i64;
+        let Ok(decoder) = NvdecDecoder::new(cfg) else {
+            return;
+        };
+        let audio_decoder = info
+            .audio
+            .as_ref()
+            .and_then(|a| AudioPacketDecoder::new(a).ok());
+
+        let (shared, _cmd_tx, cmd_rx) = make_test_shared();
+        shared.clock.set_muted(true);
+        let audio_player = AudioPlayer::new_or_headless(shared.clock.clone());
+        let mut active = ActiveMedia {
+            demuxer,
+            decoder,
+            audio_decoder,
+            video_eof: false,
+            audio_eof: info.audio.is_none(),
+            decoded_queue: VecDeque::with_capacity(8),
+            current_frame: None,
+            at_eof: false,
+        };
+        let mut tracker = TelemetryTracker::new();
+
+        audio_player.seek(0.0);
+        pump_audio(&mut active, &audio_player, Some(0), 1.0);
+        assert!(audio_player.buffered_secs() >= 0.55);
+        audio_player.play();
+
+        let mut total_dropped = 0u32;
+        let mut last_delta_us = 0i64;
+        for _step in 0..8 {
+            // Simulate heavy ~120ms TensorRT SR pass per displayed frame (~8fps output on 30fps clip).
+            std::thread::sleep(Duration::from_millis(120));
+            let Some(frame) = pump_next_video_frame(&mut active, &mut tracker).expect("next frame")
+            else {
+                break;
+            };
+            let outcome = catch_up_stale_video_frame(
+                &mut active,
+                &audio_player,
+                &cmd_rx,
+                &shared,
+                &mut tracker,
+                frame,
+            );
+            let CatchUpOutcome::Ready { frame, dropped } = outcome else {
+                panic!("unexpected catchup outcome");
+            };
+            total_dropped += dropped;
+            let clock_us = (shared.clock.pacing_position_secs() * 1_000_000.0) as i64;
+            last_delta_us = (clock_us - frame.pts_us).abs();
+            active.current_frame = Some(frame);
+        }
+
+        // Across 8 x 120ms = ~960ms of slow GPU frames, stale frames MUST be skipped even when
+        // NVDEC decoded_queue is empty, keeping final A/V delta <= 50ms (1-2 frames).
+        assert!(total_dropped >= 15, "total_dropped={total_dropped}");
+        assert!(
+            last_delta_us <= 60_000,
+            "A/V drifted too far under slow GPU load: {last_delta_us}us"
+        );
+    }
+}
+

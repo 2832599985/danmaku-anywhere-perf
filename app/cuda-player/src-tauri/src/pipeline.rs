@@ -82,6 +82,17 @@ pub struct FrameStepMetrics {
     pub interrupted: bool,
 }
 
+/// Decision returned by the playback pacer before/after GPU frame work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaceAction {
+    /// Proceed with computing or presenting this frame/sub-frame.
+    Present,
+    /// Skip this expired interpolated RIFE sub-frame before wasting GPU inference/present time.
+    SkipSubframe,
+    /// Interrupt the current step (pause, seek, mode switch, close, shutdown).
+    Interrupt,
+}
+
 fn cuda_sharpen_for_enhance(quality: SrQuality, mode: SrMode) -> AnimeSharpenConfig {
     let base = match quality {
         SrQuality::Fast => AnimeSharpenConfig {
@@ -545,7 +556,7 @@ impl GpuVideoPipeline {
             compare,
             sync_interval,
             false,
-            |_| true,
+            |_, _, _| PaceAction::Present,
         )?;
         metrics.frames_presented = 1;
         Ok(metrics)
@@ -577,10 +588,43 @@ impl GpuVideoPipeline {
         compare: CompareConfig,
         sync_interval: u32,
         allow_rife: bool,
-        pace_fn: F,
+        mut pace_fn: F,
     ) -> Result<FrameStepMetrics, String>
     where
         F: FnMut(i64) -> bool,
+    {
+        self.process_and_present_enhance_paced(
+            decoded,
+            cfg,
+            source_fps,
+            compare,
+            sync_interval,
+            allow_rife,
+            |pts_us, _is_subframe, wait_until_due| {
+                if !wait_until_due || pace_fn(pts_us) {
+                    PaceAction::Present
+                } else {
+                    PaceAction::Interrupt
+                }
+            },
+        )
+    }
+
+    /// Variant of [`process_and_present_enhance`] allowing the engine to skip expired RIFE
+    /// sub-frames prior to expensive GPU SR/RIFE work while preserving source frame delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_and_present_enhance_paced<F>(
+        &mut self,
+        decoded: &DecodedGpuFrame,
+        cfg: EnhanceConfig,
+        source_fps: f32,
+        compare: CompareConfig,
+        sync_interval: u32,
+        allow_rife: bool,
+        pace_fn: F,
+    ) -> Result<FrameStepMetrics, String>
+    where
+        F: FnMut(i64, bool, bool) -> PaceAction,
     {
         let (eff, fallback_label) = self.resolve_effective_enhance(cfg);
         self.process_and_present_enhance_inner(
@@ -632,7 +676,7 @@ impl GpuVideoPipeline {
         mut pace_fn: F,
     ) -> Result<FrameStepMetrics, String>
     where
-        F: FnMut(i64) -> bool,
+        F: FnMut(i64, bool, bool) -> PaceAction,
     {
         self.ctx.make_current().map_err(|e| e.to_string())?;
         let stream = self.stream.handle();
@@ -672,7 +716,7 @@ impl GpuVideoPipeline {
                 self.ev1.synchronize().map_err(|e| e.to_string())?;
                 let cuda_pre_ms = CudaEvent::elapsed_ms(&self.ev0, &self.ev1).unwrap_or(0.0);
 
-                if !pace_fn(decoded.pts_us) {
+                if matches!(pace_fn(decoded.pts_us, false, true), PaceAction::Interrupt) {
                     return Ok(FrameStepMetrics {
                         cuda_pre_ms,
                         rife_ms: 0.0,
@@ -774,7 +818,7 @@ impl GpuVideoPipeline {
                 self.ev1.synchronize().map_err(|e| e.to_string())?;
                 let cuda_pre_ms = CudaEvent::elapsed_ms(&self.ev0, &self.ev1).unwrap_or(0.0);
 
-                if !pace_fn(decoded.pts_us) {
+                if matches!(pace_fn(decoded.pts_us, false, true), PaceAction::Interrupt) {
                     return Ok(FrameStepMetrics {
                         cuda_pre_ms,
                         rife_ms: 0.0,
@@ -929,7 +973,7 @@ impl GpuVideoPipeline {
                 active_ep: sr_ep.clone(),
             });
 
-            if !pace_fn(decoded.pts_us) {
+            if matches!(pace_fn(decoded.pts_us, false, true), PaceAction::Interrupt) {
                 return Ok(FrameStepMetrics {
                     cuda_pre_ms,
                     rife_ms: 0.0,
@@ -1203,7 +1247,7 @@ impl GpuVideoPipeline {
 
             match fi_mult {
                 2 => {
-                    let ok = self.emit_rife_tensor(
+                    let act = self.emit_rife_tensor(
                         decoded,
                         mid_ptr,
                         CachedNchwBuf::RifeMid,
@@ -1224,6 +1268,7 @@ impl GpuVideoPipeline {
                         eff,
                         compare,
                         prev_pts + dt / 2,
+                        true,
                         sync_interval,
                         &mut cuda_pre_ms,
                         &mut sr_ms,
@@ -1233,206 +1278,42 @@ impl GpuVideoPipeline {
                         &mut active_ep_sr,
                         &mut pace_fn,
                     )?;
-                    if !ok {
+                    if act == PaceAction::Interrupt {
                         interrupted = true;
                     }
                 }
                 3 => {
                     // Sub-frame 1 (t = 1/3): q1 = RIFE(prev, mid), blend(q1, mid, 1/3)
-                    {
-                        let rife = self.rife_runner.as_mut().unwrap();
-                        let r_stats = rife
-                            .run_with_ptrs(prev_ptr, mid_ptr, q1_ptr, pad_w, pad_h, 0.5, stream, true)
-                            .map_err(|e| format!("RIFE q1 failed: {e}"))?;
-                        rife_ms += r_stats.gpu_ms;
-                    }
-                    self.kernels
-                        .nchw_blend_lerp(
-                            q1_ptr,
-                            mid_ptr,
-                            blend_ptr,
-                            num_elems,
-                            rife_out_dtype,
-                            1.0 / 3.0,
-                            stream,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let ok1 = self.emit_rife_tensor(
-                        decoded,
-                        blend_ptr,
-                        CachedNchwBuf::RifeMid,
-                        rife_out_dtype,
-                        rife_order,
-                        pad_w,
-                        pad_h,
-                        out_pad_w,
-                        out_pad_h,
-                        content_scaled_w,
-                        content_scaled_h,
-                        use_ai_sr,
-                        sr_out_dtype,
-                        sr_order,
-                        out_w,
-                        out_h,
-                        post_sharpen,
-                        eff,
-                        compare,
-                        prev_pts + dt / 3,
-                        sync_interval,
-                        &mut cuda_pre_ms,
-                        &mut sr_ms,
-                        &mut present_ms,
-                        &mut frames_presented,
-                        active_ep_rife,
-                        &mut active_ep_sr,
-                        &mut pace_fn,
-                    )?;
-                    if !ok1 {
-                        interrupted = true;
-                    } else {
-                        // Sub-frame 2 (t = 2/3): q3 = RIFE(mid, curr), blend(mid, q3, 2/3)
-                        {
-                            let rife = self.rife_runner.as_mut().unwrap();
-                            let r_stats = rife
-                                .run_with_ptrs(
-                                    mid_ptr, curr_ptr, q3_ptr, pad_w, pad_h, 0.5, stream, true,
-                                )
-                                .map_err(|e| format!("RIFE q3 failed: {e}"))?;
-                            rife_ms += r_stats.gpu_ms;
-                        }
-                        self.kernels
-                            .nchw_blend_lerp(
-                                mid_ptr,
-                                q3_ptr,
-                                blend_ptr,
-                                num_elems,
-                                rife_out_dtype,
-                                2.0 / 3.0,
-                                stream,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        let ok2 = self.emit_rife_tensor(
-                            decoded,
-                            blend_ptr,
-                            CachedNchwBuf::RifeMid,
-                            rife_out_dtype,
-                            rife_order,
-                            pad_w,
-                            pad_h,
-                            out_pad_w,
-                            out_pad_h,
-                            content_scaled_w,
-                            content_scaled_h,
-                            use_ai_sr,
-                            sr_out_dtype,
-                            sr_order,
-                            out_w,
-                            out_h,
-                            post_sharpen,
-                            eff,
-                            compare,
-                            prev_pts + (dt * 2) / 3,
-                            sync_interval,
-                            &mut cuda_pre_ms,
-                            &mut sr_ms,
-                            &mut present_ms,
-                            &mut frames_presented,
-                            active_ep_rife,
-                            &mut active_ep_sr,
-                            &mut pace_fn,
-                        )?;
-                        if !ok2 {
+                    let pts1 = prev_pts + dt / 3;
+                    match pace_fn(pts1, true, false) {
+                        PaceAction::Interrupt => {
                             interrupted = true;
                         }
-                    }
-                }
-                _ => {
-                    // 4x Recursive Bisection: t = 0.25, 0.50, 0.75
-                    {
-                        let rife = self.rife_runner.as_mut().unwrap();
-                        let r_stats = rife
-                            .run_with_ptrs(prev_ptr, mid_ptr, q1_ptr, pad_w, pad_h, 0.5, stream, true)
-                            .map_err(|e| format!("RIFE 4x q1 failed: {e}"))?;
-                        rife_ms += r_stats.gpu_ms;
-                    }
-                    let ok1 = self.emit_rife_tensor(
-                        decoded,
-                        q1_ptr,
-                        CachedNchwBuf::RifeMid,
-                        rife_out_dtype,
-                        rife_order,
-                        pad_w,
-                        pad_h,
-                        out_pad_w,
-                        out_pad_h,
-                        content_scaled_w,
-                        content_scaled_h,
-                        use_ai_sr,
-                        sr_out_dtype,
-                        sr_order,
-                        out_w,
-                        out_h,
-                        post_sharpen,
-                        eff,
-                        compare,
-                        prev_pts + dt / 4,
-                        sync_interval,
-                        &mut cuda_pre_ms,
-                        &mut sr_ms,
-                        &mut present_ms,
-                        &mut frames_presented,
-                        active_ep_rife,
-                        &mut active_ep_sr,
-                        &mut pace_fn,
-                    )?;
-                    if !ok1 {
-                        interrupted = true;
-                    } else {
-                        let ok2 = self.emit_rife_tensor(
-                            decoded,
-                            mid_ptr,
-                            CachedNchwBuf::RifeMid,
-                            rife_out_dtype,
-                            rife_order,
-                            pad_w,
-                            pad_h,
-                            out_pad_w,
-                            out_pad_h,
-                            content_scaled_w,
-                            content_scaled_h,
-                            use_ai_sr,
-                            sr_out_dtype,
-                            sr_order,
-                            out_w,
-                            out_h,
-                            post_sharpen,
-                            eff,
-                            compare,
-                            prev_pts + dt / 2,
-                            sync_interval,
-                            &mut cuda_pre_ms,
-                            &mut sr_ms,
-                            &mut present_ms,
-                            &mut frames_presented,
-                            active_ep_rife,
-                            &mut active_ep_sr,
-                            &mut pace_fn,
-                        )?;
-                        if !ok2 {
-                            interrupted = true;
-                        } else {
+                        PaceAction::SkipSubframe => {}
+                        PaceAction::Present => {
                             {
                                 let rife = self.rife_runner.as_mut().unwrap();
                                 let r_stats = rife
                                     .run_with_ptrs(
-                                        mid_ptr, curr_ptr, q3_ptr, pad_w, pad_h, 0.5, stream, true,
+                                        prev_ptr, mid_ptr, q1_ptr, pad_w, pad_h, 0.5, stream, true,
                                     )
-                                    .map_err(|e| format!("RIFE 4x q3 failed: {e}"))?;
+                                    .map_err(|e| format!("RIFE q1 failed: {e}"))?;
                                 rife_ms += r_stats.gpu_ms;
                             }
-                            let ok3 = self.emit_rife_tensor(
+                            self.kernels
+                                .nchw_blend_lerp(
+                                    q1_ptr,
+                                    mid_ptr,
+                                    blend_ptr,
+                                    num_elems,
+                                    rife_out_dtype,
+                                    1.0 / 3.0,
+                                    stream,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            let act1 = self.emit_rife_tensor(
                                 decoded,
-                                q3_ptr,
+                                blend_ptr,
                                 CachedNchwBuf::RifeMid,
                                 rife_out_dtype,
                                 rife_order,
@@ -1450,7 +1331,8 @@ impl GpuVideoPipeline {
                                 post_sharpen,
                                 eff,
                                 compare,
-                                prev_pts + (dt * 3) / 4,
+                                pts1,
+                                true,
                                 sync_interval,
                                 &mut cuda_pre_ms,
                                 &mut sr_ms,
@@ -1460,8 +1342,222 @@ impl GpuVideoPipeline {
                                 &mut active_ep_sr,
                                 &mut pace_fn,
                             )?;
-                            if !ok3 {
+                            if act1 == PaceAction::Interrupt {
                                 interrupted = true;
+                            }
+                        }
+                    }
+                    if !interrupted {
+                        // Sub-frame 2 (t = 2/3): q3 = RIFE(mid, curr), blend(mid, q3, 2/3)
+                        let pts2 = prev_pts + (dt * 2) / 3;
+                        match pace_fn(pts2, true, false) {
+                            PaceAction::Interrupt => {
+                                interrupted = true;
+                            }
+                            PaceAction::SkipSubframe => {}
+                            PaceAction::Present => {
+                                {
+                                    let rife = self.rife_runner.as_mut().unwrap();
+                                    let r_stats = rife
+                                        .run_with_ptrs(
+                                            mid_ptr, curr_ptr, q3_ptr, pad_w, pad_h, 0.5, stream,
+                                            true,
+                                        )
+                                        .map_err(|e| format!("RIFE q3 failed: {e}"))?;
+                                    rife_ms += r_stats.gpu_ms;
+                                }
+                                self.kernels
+                                    .nchw_blend_lerp(
+                                        mid_ptr,
+                                        q3_ptr,
+                                        blend_ptr,
+                                        num_elems,
+                                        rife_out_dtype,
+                                        2.0 / 3.0,
+                                        stream,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                let act2 = self.emit_rife_tensor(
+                                    decoded,
+                                    blend_ptr,
+                                    CachedNchwBuf::RifeMid,
+                                    rife_out_dtype,
+                                    rife_order,
+                                    pad_w,
+                                    pad_h,
+                                    out_pad_w,
+                                    out_pad_h,
+                                    content_scaled_w,
+                                    content_scaled_h,
+                                    use_ai_sr,
+                                    sr_out_dtype,
+                                    sr_order,
+                                    out_w,
+                                    out_h,
+                                    post_sharpen,
+                                    eff,
+                                    compare,
+                                    pts2,
+                                    true,
+                                    sync_interval,
+                                    &mut cuda_pre_ms,
+                                    &mut sr_ms,
+                                    &mut present_ms,
+                                    &mut frames_presented,
+                                    active_ep_rife,
+                                    &mut active_ep_sr,
+                                    &mut pace_fn,
+                                )?;
+                                if act2 == PaceAction::Interrupt {
+                                    interrupted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // 4x Recursive Bisection: t = 0.25, 0.50, 0.75
+                    let pts_q1 = prev_pts + dt / 4;
+                    match pace_fn(pts_q1, true, false) {
+                        PaceAction::Interrupt => {
+                            interrupted = true;
+                        }
+                        PaceAction::SkipSubframe => {}
+                        PaceAction::Present => {
+                            {
+                                let rife = self.rife_runner.as_mut().unwrap();
+                                let r_stats = rife
+                                    .run_with_ptrs(
+                                        prev_ptr, mid_ptr, q1_ptr, pad_w, pad_h, 0.5, stream, true,
+                                    )
+                                    .map_err(|e| format!("RIFE 4x q1 failed: {e}"))?;
+                                rife_ms += r_stats.gpu_ms;
+                            }
+                            let act1 = self.emit_rife_tensor(
+                                decoded,
+                                q1_ptr,
+                                CachedNchwBuf::RifeMid,
+                                rife_out_dtype,
+                                rife_order,
+                                pad_w,
+                                pad_h,
+                                out_pad_w,
+                                out_pad_h,
+                                content_scaled_w,
+                                content_scaled_h,
+                                use_ai_sr,
+                                sr_out_dtype,
+                                sr_order,
+                                out_w,
+                                out_h,
+                                post_sharpen,
+                                eff,
+                                compare,
+                                pts_q1,
+                                true,
+                                sync_interval,
+                                &mut cuda_pre_ms,
+                                &mut sr_ms,
+                                &mut present_ms,
+                                &mut frames_presented,
+                                active_ep_rife,
+                                &mut active_ep_sr,
+                                &mut pace_fn,
+                            )?;
+                            if act1 == PaceAction::Interrupt {
+                                interrupted = true;
+                            }
+                        }
+                    }
+                    if !interrupted {
+                        let pts_mid = prev_pts + dt / 2;
+                        let act2 = self.emit_rife_tensor(
+                            decoded,
+                            mid_ptr,
+                            CachedNchwBuf::RifeMid,
+                            rife_out_dtype,
+                            rife_order,
+                            pad_w,
+                            pad_h,
+                            out_pad_w,
+                            out_pad_h,
+                            content_scaled_w,
+                            content_scaled_h,
+                            use_ai_sr,
+                            sr_out_dtype,
+                            sr_order,
+                            out_w,
+                            out_h,
+                            post_sharpen,
+                            eff,
+                            compare,
+                            pts_mid,
+                            true,
+                            sync_interval,
+                            &mut cuda_pre_ms,
+                            &mut sr_ms,
+                            &mut present_ms,
+                            &mut frames_presented,
+                            active_ep_rife,
+                            &mut active_ep_sr,
+                            &mut pace_fn,
+                        )?;
+                        if act2 == PaceAction::Interrupt {
+                            interrupted = true;
+                        }
+                    }
+                    if !interrupted {
+                        let pts_q3 = prev_pts + (dt * 3) / 4;
+                        match pace_fn(pts_q3, true, false) {
+                            PaceAction::Interrupt => {
+                                interrupted = true;
+                            }
+                            PaceAction::SkipSubframe => {}
+                            PaceAction::Present => {
+                                {
+                                    let rife = self.rife_runner.as_mut().unwrap();
+                                    let r_stats = rife
+                                        .run_with_ptrs(
+                                            mid_ptr, curr_ptr, q3_ptr, pad_w, pad_h, 0.5, stream,
+                                            true,
+                                        )
+                                        .map_err(|e| format!("RIFE 4x q3 failed: {e}"))?;
+                                    rife_ms += r_stats.gpu_ms;
+                                }
+                                let act3 = self.emit_rife_tensor(
+                                    decoded,
+                                    q3_ptr,
+                                    CachedNchwBuf::RifeMid,
+                                    rife_out_dtype,
+                                    rife_order,
+                                    pad_w,
+                                    pad_h,
+                                    out_pad_w,
+                                    out_pad_h,
+                                    content_scaled_w,
+                                    content_scaled_h,
+                                    use_ai_sr,
+                                    sr_out_dtype,
+                                    sr_order,
+                                    out_w,
+                                    out_h,
+                                    post_sharpen,
+                                    eff,
+                                    compare,
+                                    pts_q3,
+                                    true,
+                                    sync_interval,
+                                    &mut cuda_pre_ms,
+                                    &mut sr_ms,
+                                    &mut present_ms,
+                                    &mut frames_presented,
+                                    active_ep_rife,
+                                    &mut active_ep_sr,
+                                    &mut pace_fn,
+                                )?;
+                                if act3 == PaceAction::Interrupt {
+                                    interrupted = true;
+                                }
                             }
                         }
                     }
@@ -1472,7 +1568,7 @@ impl GpuVideoPipeline {
         // 4. Emit source frame at decoded.pts_us.
         if !interrupted {
             let curr_ptr = self.rife_curr_buf.ptr();
-            let ok_curr = self.emit_rife_tensor(
+            let act_curr = self.emit_rife_tensor(
                 decoded,
                 curr_ptr,
                 CachedNchwBuf::RifePrev,
@@ -1493,6 +1589,7 @@ impl GpuVideoPipeline {
                 eff,
                 compare,
                 decoded.pts_us,
+                false,
                 sync_interval,
                 &mut cuda_pre_ms,
                 &mut sr_ms,
@@ -1502,7 +1599,7 @@ impl GpuVideoPipeline {
                 &mut active_ep_sr,
                 &mut pace_fn,
             )?;
-            if !ok_curr {
+            if act_curr == PaceAction::Interrupt {
                 interrupted = true;
             }
         }
@@ -1561,6 +1658,7 @@ impl GpuVideoPipeline {
         eff: EnhanceConfig,
         compare: CompareConfig,
         target_pts_us: i64,
+        is_subframe: bool,
         sync_interval: u32,
         cuda_pre_ms: &mut f32,
         sr_ms: &mut f32,
@@ -1569,10 +1667,17 @@ impl GpuVideoPipeline {
         active_ep_rife: Option<&'static str>,
         active_ep_sr: &mut Option<&'static str>,
         pace_fn: &mut F,
-    ) -> Result<bool, String>
+    ) -> Result<PaceAction, String>
     where
-        F: FnMut(i64) -> bool,
+        F: FnMut(i64, bool, bool) -> PaceAction,
     {
+        if is_subframe {
+            match pace_fn(target_pts_us, true, false) {
+                PaceAction::Present => {}
+                other => return Ok(other),
+            }
+        }
+
         let stream = self.stream.handle();
         let (tensor_ptr, dtype, order, cache_tag) = if use_ai_sr {
             let sr = self.sr_runner.as_mut().unwrap();
@@ -1610,8 +1715,9 @@ impl GpuVideoPipeline {
         self.ev1.synchronize().map_err(|e| e.to_string())?;
         *cuda_pre_ms += CudaEvent::elapsed_ms(&self.ev0, &self.ev1).unwrap_or(0.0);
 
-        if !pace_fn(target_pts_us) {
-            return Ok(false);
+        match pace_fn(target_pts_us, is_subframe, true) {
+            PaceAction::Present => {}
+            other => return Ok(other),
         }
 
         let t_pres = Instant::now();
@@ -1651,7 +1757,7 @@ impl GpuVideoPipeline {
             active_ep: ep_now,
         });
 
-        Ok(true)
+        Ok(PaceAction::Present)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1840,3 +1946,4 @@ fn map_channel_order(order: ai_pipeline::ChannelOrder) -> ChannelOrder {
         ai_pipeline::ChannelOrder::Bgr => ChannelOrder::Bgr,
     }
 }
+

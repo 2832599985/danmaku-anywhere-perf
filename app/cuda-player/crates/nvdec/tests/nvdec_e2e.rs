@@ -665,3 +665,141 @@ fn test_av1_mp4_hevc_mkv_extra_audio_codecs_and_shared_context() {
         println!("[H264+PCM_S16LE MKV] decoded {} PCM audio frames", pframes);
     }
 }
+
+#[test]
+fn test_bframe_mp4_av_sync_and_priming_trim() {
+    let ffmpeg_default = Path::new(r"C:\_DEV\ffmpeg\bin\ffmpeg.exe");
+    let ffmpeg = if ffmpeg_default.exists() {
+        ffmpeg_default.as_os_str()
+    } else if Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+        std::ffi::OsStr::new("ffmpeg")
+    } else {
+        println!("ffmpeg unavailable; skipping B-frame MP4 A/V sync test");
+        return;
+    };
+
+    let tmp = std::env::temp_dir().join("nvdec_test_bframe_avsync.mp4");
+    let out = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=24000/1001:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ffmpeg generate bframe mp4");
+    assert!(out.status.success(), "ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let mut demux = Demuxer::open(&tmp).expect("open bframe mp4");
+    let info = demux.info().clone();
+    let ainfo = info.audio.as_ref().expect("aac track").clone();
+    let mut adec = AudioPacketDecoder::new(&ainfo).expect("aac dec");
+
+    // First decoded audio sample after priming trim must start at >= 0ms and <= 15ms.
+    let mut trimmed_chunks = Vec::new();
+    for _ in 0..10 {
+        if let Some(apkt) = demux.next_audio_packet().expect("apkt") {
+            if let Some(chunk) = adec.decode_packet(&apkt).expect("adec") {
+                if let Some(trimmed) = chunk.trim_before_pts(0) {
+                    trimmed_chunks.push(trimmed);
+                }
+            }
+        }
+    }
+    assert!(!trimmed_chunks.is_empty());
+    assert!(
+        trimmed_chunks[0].pts_us >= 0 && trimmed_chunks[0].pts_us <= 15_000,
+        "unexpected first audio pts after priming trim: {}us",
+        trimmed_chunks[0].pts_us
+    );
+
+    // Decode first 24 video frames (recording timestamps so GpuFrames return cleanly to VramPool)
+    // and verify strictly monotonic display PTS starting at ~0ms.
+    let mut vcfg = NvdecConfig::new(info.codec);
+    vcfg.color_override = Some(info.color);
+    vcfg.default_duration_us = (1_000_000.0 / info.fps.max(1.0)).round() as i64;
+    let mut vdec = NvdecDecoder::new(vcfg).expect("nvdec");
+    let mut vframe_pts: Vec<(i64, i64)> = Vec::new();
+    for _ in 0..32 {
+        let Some(vpkt) = demux.next_video_packet().expect("vpkt") else { break };
+        vframe_pts.extend(
+            vdec.decode_packet(&vpkt)
+                .expect("decode")
+                .into_iter()
+                .map(|f| (f.pts_us, f.duration_us)),
+        );
+        if vframe_pts.len() >= 24 {
+            break;
+        }
+    }
+    vframe_pts.extend(
+        vdec.drain()
+            .expect("drain")
+            .into_iter()
+            .map(|f| (f.pts_us, f.duration_us)),
+    );
+    assert!(vframe_pts.len() >= 20, "decoded {}", vframe_pts.len());
+    for pair in vframe_pts.windows(2) {
+        assert!(
+            pair[1].0 > pair[0].0,
+            "non-monotonic B-frame PTS: {} -> {}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    assert!(
+        (vframe_pts[0].0 - trimmed_chunks[0].pts_us).abs() <= 25_000,
+        "initial A/V PTS delta too large: video={} audio={}",
+        vframe_pts[0].0,
+        trimmed_chunks[0].pts_us
+    );
+
+    // Verify seek(1.0s) re-aligns audio & video within <= 2ms without stale priming leak.
+    let _landed = demux.seek(1_000_000).expect("seek 1s");
+    vdec.flush().expect("flush");
+    adec.reset();
+    let mut landed_video_pts = None;
+    while let Some(vp) = demux.next_video_packet().expect("seek vpkt") {
+        let frames = vdec.decode_packet(&vp).expect("seek vdec");
+        if let Some(f) = frames.into_iter().find(|f| f.pts_us + f.duration_us / 2 >= 1_000_000) {
+            landed_video_pts = Some(f.pts_us);
+            break;
+        }
+    }
+    let v_seek_pts = landed_video_pts.expect("seek video landed");
+    let mut a_seek_pts = None;
+    while let Some(ap) = demux.next_audio_packet().expect("seek apkt") {
+        if let Some(chunk) = adec.decode_packet(&ap).expect("seek adec") {
+            if let Some(trimmed) = chunk.trim_before_pts(v_seek_pts) {
+                a_seek_pts = Some(trimmed.pts_us);
+                break;
+            }
+        }
+    }
+    let a_seek_pts = a_seek_pts.expect("seek audio landed");
+    assert!(
+        (v_seek_pts - a_seek_pts).abs() <= 2_000,
+        "seek A/V offset exceeded 2ms: v={v_seek_pts} a={a_seek_pts}"
+    );
+
+    let _ = std::fs::remove_file(&tmp);
+}
+
