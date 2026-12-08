@@ -5,3 +5,14 @@ edition.workspace = true
 
 [dependencies]
 cuda-types.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+libloading.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+
+matroska-demuxer = "0.8"
+symphonia = { version = "0.6", features = ["aac", "mp3", "flac", "vorbis", "pcm", "adpcm", "alac", "isomp4", "mkv", "ogg"] }
+symphonia-core = "0.6"
+symphonia-opus = "0.1"
+cpal = "0.18"
