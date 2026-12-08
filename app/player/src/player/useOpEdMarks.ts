@@ -51,3 +51,35 @@ export const useOpEdMarks = (
     return { opEnd, edStart }
   }, [durationKey, comments])
 }
+
+/**
+ * Decide whether AutoSkipOp should seek past the inferred OP on this tick.
+ * Suppresses auto-skip when the user resumed directly inside `[0, opEnd)`,
+ * preventing a cold-open or mid-OP resume from jumping away unexpectedly.
+ */
+export const shouldAutoSkipOp = ({
+  skipOpEd,
+  opEnd,
+  currentTime,
+  alreadySkipped,
+  resumedTime,
+}: {
+  skipOpEd: 'auto' | 'ask' | 'off'
+  opEnd: number | null
+  currentTime: number
+  alreadySkipped: boolean
+  resumedTime: number | null
+}): 'skip' | 'suppress' | 'noop' => {
+  if (
+    alreadySkipped ||
+    skipOpEd !== 'auto' ||
+    opEnd === null ||
+    !(currentTime > 1 && currentTime < opEnd)
+  ) {
+    return 'noop'
+  }
+  if (resumedTime !== null && resumedTime < opEnd) {
+    return 'suppress'
+  }
+  return 'skip'
+}

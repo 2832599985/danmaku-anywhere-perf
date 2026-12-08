@@ -36,25 +36,6 @@ export const CompareDivider = () => {
   return (
     <Box
       data-compare-divider
-      onPointerDown={(event) => {
-        event.stopPropagation()
-        event.preventDefault()
-        event.currentTarget.setPointerCapture(event.pointerId)
-        drag(event)
-      }}
-      onPointerMove={(event) => {
-        if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
-        event.stopPropagation()
-        drag(event)
-      }}
-      onPointerUp={(event) => {
-        event.stopPropagation()
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-          event.currentTarget.releasePointerCapture(event.pointerId)
-        }
-      }}
-      onDoubleClick={(event) => event.stopPropagation()}
-      onClick={(event) => event.stopPropagation()}
       sx={{
         position: 'absolute',
         top: 0,
@@ -79,6 +60,28 @@ export const CompareDivider = () => {
       />
       {/* the grip */}
       <Box
+        onPointerDown={(event) => {
+          event.stopPropagation()
+          event.preventDefault()
+          event.currentTarget.setPointerCapture(event.pointerId)
+          drag(event)
+        }}
+        onPointerMove={(event) => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+          event.stopPropagation()
+          drag(event)
+        }}
+        onPointerUp={(event) => {
+          event.stopPropagation()
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId)
+          }
+        }}
+        onClick={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => {
+          event.stopPropagation()
+          setRatio(0.5)
+        }}
         sx={{
           position: 'absolute',
           top: '50%',
@@ -103,6 +106,7 @@ export const CompareDivider = () => {
         }}
         role="slider"
         tabIndex={0}
+        title="拖动对比 · 双击回中"
         aria-label="对比分割线 / Compare"
         aria-valuemin={0}
         aria-valuemax={100}
@@ -114,47 +118,53 @@ export const CompareDivider = () => {
       >
         <CompareIcon size={14} />
       </Box>
-      {/* side labels */}
-      <Typography
-        component="span"
-        sx={{
-          position: 'absolute',
-          top: 56,
-          left: 14,
-          fontFamily: MONO,
-          fontSize: 9,
-          fontWeight: 700,
-          letterSpacing: '0.18em',
-          color: PAPER,
-          background: INK,
-          border: `1px solid ${VERMILION}`,
-          padding: '2px 6px',
-          whiteSpace: 'nowrap',
-          pointerEvents: 'none',
-        }}
-      >
-        增强 / ENHANCED
-      </Typography>
-      <Typography
-        component="span"
-        sx={{
-          position: 'absolute',
-          top: 56,
-          right: 14,
-          fontFamily: MONO,
-          fontSize: 9,
-          fontWeight: 700,
-          letterSpacing: '0.18em',
-          color: PAPER,
-          background: INK,
-          border: `1px solid ${PAPER}`,
-          padding: '2px 6px',
-          whiteSpace: 'nowrap',
-          pointerEvents: 'none',
-        }}
-      >
-        原片 / ORIGINAL
-      </Typography>
+      {/* side labels — left side is enhanced (clip-path), right side is original */}
+      {ratio >= 0.14 && (
+        <Typography
+          component="span"
+          data-compare-label="enhanced"
+          sx={{
+            position: 'absolute',
+            top: 56,
+            right: 14,
+            fontFamily: MONO,
+            fontSize: 9,
+            fontWeight: 700,
+            letterSpacing: '0.18em',
+            color: PAPER,
+            background: INK,
+            border: `1px solid ${VERMILION}`,
+            padding: '2px 6px',
+            whiteSpace: 'nowrap',
+            pointerEvents: 'none',
+          }}
+        >
+          增强 / ENHANCED
+        </Typography>
+      )}
+      {ratio <= 0.86 && (
+        <Typography
+          component="span"
+          data-compare-label="original"
+          sx={{
+            position: 'absolute',
+            top: 56,
+            left: 14,
+            fontFamily: MONO,
+            fontSize: 9,
+            fontWeight: 700,
+            letterSpacing: '0.18em',
+            color: PAPER,
+            background: INK,
+            border: `1px solid ${PAPER}`,
+            padding: '2px 6px',
+            whiteSpace: 'nowrap',
+            pointerEvents: 'none',
+          }}
+        >
+          原片 / ORIGINAL
+        </Typography>
+      )}
     </Box>
   )
 }

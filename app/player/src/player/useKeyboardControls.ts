@@ -162,67 +162,70 @@ export const useKeyboardControls = (commands: PlayerCommands): void => {
           event.preventDefault()
           commands.changeVolume(-volumeStep)
           break
+        case 'Comma':
+        case 'Period':
+          event.preventDefault()
+          subtitleOffset(event.code === 'Period' ? 100 : -100)
+          break
         case 'Space':
         case 'KeyK':
           event.preventDefault()
-          commands.togglePlay()
+          if (!event.repeat) commands.togglePlay()
           break
         case 'KeyF':
           event.preventDefault()
-          commands.toggleFullscreen()
+          if (!event.repeat) commands.toggleFullscreen()
           break
         case 'KeyP':
           event.preventDefault()
-          void commands.toggleMiniPlayer()
+          if (!event.repeat) void commands.toggleMiniPlayer()
           break
         case 'Escape':
           // Esc already leaves fullscreen natively; give the mini window the
           // same "get me out" key.
-          if (usePlayerStore.getState().miniPlayer) {
+          if (!event.repeat && usePlayerStore.getState().miniPlayer) {
             event.preventDefault()
             void commands.toggleMiniPlayer()
           }
           break
         case 'KeyM':
           event.preventDefault()
-          commands.toggleMute()
+          if (!event.repeat) commands.toggleMute()
           break
         case 'KeyD':
           event.preventDefault()
-          commands.toggleDanmaku()
+          if (!event.repeat) commands.toggleDanmaku()
           break
         case 'KeyU':
           event.preventDefault()
-          commands.toggleUpscale()
+          if (!event.repeat) commands.toggleUpscale()
           break
         case 'KeyC':
           event.preventDefault()
-          commands.toggleCompare()
+          if (!event.repeat) commands.toggleCompare()
           break
         case 'KeyS':
           event.preventDefault()
-          commands.toggleSubtitles()
+          if (!event.repeat) commands.toggleSubtitles()
           break
         case 'KeyT':
           // 双语 → 译文 → 原文, only meaningful for the AI track
-          if (usePlayerStore.getState().subtitleSource?.kind !== 'generated') {
+          if (
+            event.repeat ||
+            usePlayerStore.getState().subtitleSource?.kind !== 'generated'
+          ) {
             break
           }
           event.preventDefault()
           cycleDisplayMode()
           break
-        case 'Comma':
-        case 'Period':
-          event.preventDefault()
-          subtitleOffset(event.code === 'Period' ? 100 : -100)
-          break
         case 'BracketLeft':
           event.preventDefault()
-          commands.playlistPrev()
+          if (!event.repeat) commands.playlistPrev()
           break
         case 'BracketRight':
           event.preventDefault()
-          commands.playlistNext()
+          if (!event.repeat) commands.playlistNext()
           break
         default:
           break

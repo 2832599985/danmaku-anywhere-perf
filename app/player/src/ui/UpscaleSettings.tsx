@@ -140,6 +140,7 @@ export const UpscaleSettings = () => {
       combo: 'A · 2× · OFF',
       check: () =>
         upscale.modeId === 'builtin-mode-a' &&
+        upscale.performanceTier === 'performance' &&
         upscale.targetResolution === 'x2' &&
         !fi.enabled,
     },
@@ -149,6 +150,7 @@ export const UpscaleSettings = () => {
       combo: 'B · 2× · 60',
       check: () =>
         upscale.modeId === 'builtin-mode-b' &&
+        upscale.performanceTier === 'balanced' &&
         upscale.targetResolution === 'x2' &&
         fi.enabled &&
         fi.mode === 'targetFps' &&
@@ -193,6 +195,7 @@ export const UpscaleSettings = () => {
                     updateUpscale({
                       enabled: true,
                       modeId: 'builtin-mode-a',
+                      performanceTier: 'performance',
                       targetResolution: 'x2',
                       frameInterpolation: { enabled: false },
                     })
@@ -200,6 +203,7 @@ export const UpscaleSettings = () => {
                     updateUpscale({
                       enabled: true,
                       modeId: 'builtin-mode-b',
+                      performanceTier: 'balanced',
                       targetResolution: 'x2',
                       frameInterpolation: {
                         enabled: true,

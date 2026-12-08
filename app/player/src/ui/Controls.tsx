@@ -103,6 +103,68 @@ interface ControlsProps {
   onHeightChange?: (height: number) => void
 }
 
+interface DensityBinsProps {
+  bins: readonly number[]
+  max: number
+  duration: number
+  hoveredBucket: number
+  visible: boolean
+}
+
+/**
+ * Isolated 48-bin histogram cells: only subscribes to playback time while the
+ * bar is visible, and only re-renders on discrete bin boundaries (~30s).
+ */
+const DensityBins = ({
+  bins,
+  max,
+  duration,
+  hoveredBucket,
+  visible,
+}: DensityBinsProps) => {
+  const bucketCount = bins.length
+  const liveBinCount = usePlayerStore((s) =>
+    visible && duration > 0
+      ? Math.floor((s.playback.currentTime / duration) * bucketCount + 0.5)
+      : -1
+  )
+  const lastBinCountRef = useRef(0)
+  useEffect(() => {
+    lastBinCountRef.current = 0
+  }, [bins])
+  if (liveBinCount >= 0) lastBinCountRef.current = liveBinCount
+  const playedBinCount =
+    liveBinCount >= 0 ? liveBinCount : lastBinCountRef.current
+
+  return (
+    <>
+      {bins.map((count, i) => {
+        const played = i < playedBinCount
+        const hovered = i === hoveredBucket
+        return (
+          <Box
+            key={`bin-${i}`}
+            sx={{
+              flex: 1,
+              minHeight: 2,
+              height: `${(count / max) * 100}%`,
+              opacity: played ? 1 : hovered ? 0.78 : 0.42,
+              background: played
+                ? `linear-gradient(to top, ${VERMILION}, ${alpha(PAPER, 0.92)})`
+                : alpha(PAPER, hovered ? 0.38 : 0.12),
+              outline: hovered ? `2px solid ${PAPER}` : 'none',
+              outlineOffset: 1,
+              position: 'relative',
+              zIndex: hovered ? 1 : 0,
+              transition: 'background 0ms, opacity 0ms, outline-color 0ms',
+            }}
+          />
+        )
+      })}
+    </>
+  )
+}
+
 export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
   const commands = usePlayerCommands()
   const playing = usePlayerStore((s) => s.playback.playing)
@@ -120,11 +182,33 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
 
   const [rateAnchor, setRateAnchor] = useState<HTMLElement | null>(null)
   const [hoveredBucket, setHoveredBucket] = useState(-1)
+  const [densityHoverRatio, setDensityHoverRatio] = useState<number | null>(
+    null
+  )
+  const [draggingDensity, setDraggingDensity] = useState(false)
+  const draggingDensityRef = useRef(false)
+  const densityBarRef = useRef<HTMLDivElement | null>(null)
+
   const handleHoverRatio = useCallback((ratio: number | null) => {
     const next =
       ratio === null ? -1 : Math.min(47, Math.max(0, Math.floor(ratio * 48)))
     setHoveredBucket((prev) => (prev === next ? prev : next))
   }, [])
+
+  useEffect(() => {
+    if (!draggingDensity) return
+    holdControls(1)
+    return () => holdControls(-1)
+  }, [draggingDensity, holdControls])
+
+  const densityRatioAt = (clientX: number): number => {
+    const el = densityBarRef.current
+    if (!el) return 0
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0) return 0
+    const raw = (clientX - rect.left) / rect.width
+    return raw < 0 ? 0 : raw > 1 ? 1 : raw
+  }
   const barRef = useRef<HTMLDivElement | null>(null)
   const [barHeight, setBarHeight] = useState(0)
 
@@ -158,26 +242,6 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
     }
   }, [onHeightChange])
 
-  useLayoutEffect(() => {
-    measureBar()
-  })
-
-  useEffect(() => {
-    const bar = barRef.current
-    if (!bar) return
-    // The observer covers changes that do not re-render this component (the
-    // density strip's own resize, a font swap); the layout effect covers the
-    // ones that do.
-    const observer = new ResizeObserver(measureBar)
-    observer.observe(bar)
-    return () => observer.disconnect()
-  }, [measureBar])
-
-  const canPrev = playlistIndex > 0
-  const canNext = playlistIndex >= 0 && playlistIndex < playlist.length - 1
-
-  // 48-bucket danmaku density. Recomputed only when the comment set or the
-  // (rounded) duration changes — never per frame.
   const durationKey = Math.round(duration)
   const density = useMemo(() => {
     if (durationKey <= 0 || comments.length === 0) return null
@@ -199,18 +263,40 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
       peakTime: (peakIdx / BUCKETS) * durationKey,
     }
   }, [comments, durationKey])
+  const hasDensity = Boolean(density)
+
+  useLayoutEffect(() => {
+    measureBar()
+  }, [measureBar, hasDensity])
+
+  useEffect(() => {
+    const bar = barRef.current
+    if (!bar) return
+    // The observer covers changes that do not re-render this component (the
+    // density strip's own resize, a font swap); the layout effect covers the
+    // density strip mounting/unmounting synchronously before paint.
+    const observer = new ResizeObserver(measureBar)
+    observer.observe(bar)
+    return () => observer.disconnect()
+  }, [measureBar])
+
+  const canPrev = playlistIndex > 0
+  const canNext = playlistIndex >= 0 && playlistIndex < playlist.length - 1
 
   const fi = upscale.frameInterpolation
   const upscaleStats = usePlayerStore((s) => s.upscaleStats)
   const interpolationStatus = usePlayerStore((s) => s.interpolationStatus)
   const playbackSettings = usePlayerStore((s) => s.playbackSettings)
-  const currentTime = usePlayerStore((s) => s.playback.currentTime)
 
   // OP/ED marks for the skip-OP button (auto-skip itself runs in PlayerHost so
   // it has no render-phase side effects and stays active in Mini Player).
+  // Subscribing only to the boolean `currentTime < opEnd` avoids 4Hz renders.
   const { opEnd } = useOpEdMarks(comments, duration)
+  const beforeOpEnd = usePlayerStore(
+    (s) => opEnd !== null && s.playback.currentTime < opEnd
+  )
   const showSkipOp =
-    playbackSettings.skipOpEd !== 'off' && opEnd !== null && currentTime < opEnd
+    playbackSettings.skipOpEd !== 'off' && opEnd !== null && beforeOpEnd
 
   const peakClock = (sec: number) => {
     const s = Math.max(0, Math.floor(sec))
@@ -222,8 +308,6 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
     transition: `opacity ${MOTION_PANEL}`,
     pointerEvents: visible ? ('auto' as const) : ('none' as const),
   }
-
-  const playedRatio = duration > 0 ? currentTime / duration : 0
 
   return (
     <>
@@ -446,38 +530,72 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
           {density && (
             <>
               <Box
+                ref={densityBarRef}
+                data-density-strip
+                onPointerDown={(e: React.PointerEvent<HTMLDivElement>) => {
+                  if (duration <= 0) return
+                  e.preventDefault()
+                  e.currentTarget.setPointerCapture(e.pointerId)
+                  draggingDensityRef.current = true
+                  setDraggingDensity(true)
+                  const r = densityRatioAt(e.clientX)
+                  setDensityHoverRatio(r)
+                  handleHoverRatio(r)
+                  commands.seekTo(r * duration)
+                }}
+                onPointerEnter={(e: React.PointerEvent<HTMLDivElement>) => {
+                  if (duration <= 0) return
+                  const r = densityRatioAt(e.clientX)
+                  setDensityHoverRatio(r)
+                  handleHoverRatio(r)
+                }}
+                onPointerMove={(e: React.PointerEvent<HTMLDivElement>) => {
+                  if (duration <= 0) return
+                  const r = densityRatioAt(e.clientX)
+                  setDensityHoverRatio(r)
+                  handleHoverRatio(r)
+                  if (draggingDensityRef.current) commands.seekTo(r * duration)
+                }}
+                onPointerUp={(e: React.PointerEvent<HTMLDivElement>) => {
+                  if (!draggingDensityRef.current) return
+                  const r = densityRatioAt(e.clientX)
+                  commands.seekTo(r * duration)
+                  draggingDensityRef.current = false
+                  setDraggingDensity(false)
+                  setDensityHoverRatio(r)
+                  handleHoverRatio(r)
+                  try {
+                    e.currentTarget.releasePointerCapture(e.pointerId)
+                  } catch {
+                    // capture may already be released
+                  }
+                }}
+                onPointerCancel={() => {
+                  draggingDensityRef.current = false
+                  setDraggingDensity(false)
+                }}
+                onPointerLeave={() => {
+                  if (draggingDensityRef.current) return
+                  setDensityHoverRatio(null)
+                  handleHoverRatio(null)
+                }}
                 sx={{
                   display: 'flex',
                   alignItems: 'flex-end',
                   gap: '2px',
                   height: 34,
                   marginBottom: '5px',
+                  cursor: duration > 0 ? 'pointer' : 'default',
+                  touchAction: 'none',
                 }}
               >
-                {density.bins.map((count, i) => {
-                  const played = (i + 0.5) / density.bins.length <= playedRatio
-                  const hovered = i === hoveredBucket
-                  return (
-                    <Box
-                      key={`bin-${i}`}
-                      sx={{
-                        flex: 1,
-                        minHeight: 2,
-                        height: `${(count / density.max) * 100}%`,
-                        opacity: played ? 1 : hovered ? 0.78 : 0.42,
-                        background: played
-                          ? `linear-gradient(to top, ${VERMILION}, ${alpha(PAPER, 0.92)})`
-                          : alpha(PAPER, hovered ? 0.38 : 0.12),
-                        outline: hovered ? `2px solid ${PAPER}` : 'none',
-                        outlineOffset: 1,
-                        position: 'relative',
-                        zIndex: hovered ? 1 : 0,
-                        transition:
-                          'background 0ms, opacity 0ms, outline-color 0ms',
-                      }}
-                    />
-                  )
-                })}
+                <DensityBins
+                  bins={density.bins}
+                  max={density.max}
+                  duration={duration}
+                  hoveredBucket={hoveredBucket}
+                  visible={visible}
+                />
               </Box>
               <Box
                 sx={{
@@ -512,7 +630,11 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
             </>
           )}
 
-          <ProgressBar onHoverRatio={handleHoverRatio} />
+          <ProgressBar
+            active={visible}
+            onHoverRatio={handleHoverRatio}
+            externalHoverRatio={densityHoverRatio}
+          />
         </Box>
 
         {/* control row */}
@@ -575,7 +697,7 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
             <NextIcon size={16} />
           </Box>
 
-          <TimeDisplay />
+          <TimeDisplay active={visible} />
           <VolumeControl />
 
           <Box sx={{ flex: 1, minWidth: 8 }} />

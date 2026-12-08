@@ -18,6 +18,7 @@ export default defineConfig({
         '--enable-unsafe-webgpu',
         '--enable-features=Vulkan',
         '--ignore-gpu-blocklist',
+        '--mute-audio',
       ],
     },
   },

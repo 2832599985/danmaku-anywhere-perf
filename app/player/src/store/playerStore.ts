@@ -70,6 +70,7 @@ export interface ResumeEntry {
 export interface PlaybackState {
   ready: boolean
   playing: boolean
+  buffering: boolean
   currentTime: number
   duration: number
   volume: number
@@ -127,6 +128,7 @@ export interface OsdMessage {
 const INITIAL_PLAYBACK: PlaybackState = {
   ready: false,
   playing: false,
+  buffering: false,
   currentTime: 0,
   duration: 0,
   volume: 1,

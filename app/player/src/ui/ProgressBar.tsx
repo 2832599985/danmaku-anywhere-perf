@@ -1,5 +1,5 @@
 import { alpha, Box, Typography } from '@mui/material'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { preparedUrlForPath } from '@/platform/prepared'
 import { usePlayerCommands } from '@/player/commands'
 import {
@@ -34,14 +34,26 @@ const THUMB_H = 132
  * hover preview card that decodes the frame at the hovered timestamp.
  */
 interface ProgressBarProps {
+  /** When false (bar hidden), stops subscribing to 4Hz currentTime updates. */
+  active?: boolean
   /** Immediate pointer ratio for the density strip; null when not hovering. */
   onHoverRatio?: (ratio: number | null) => void
+  /** Hover ratio driven by the adjacent density strip above the bar. */
+  externalHoverRatio?: number | null
 }
 
-export const ProgressBar = ({ onHoverRatio }: ProgressBarProps) => {
+export const ProgressBar = ({
+  active = true,
+  onHoverRatio,
+  externalHoverRatio = null,
+}: ProgressBarProps) => {
   const commands = usePlayerCommands()
-  const currentTime = usePlayerStore((s) => s.playback.currentTime)
+  const liveTime = usePlayerStore((s) => (active ? s.playback.currentTime : -1))
+  const lastTimeRef = useRef(0)
   const duration = usePlayerStore((s) => s.playback.duration)
+  if (duration <= 0) lastTimeRef.current = 0
+  if (liveTime >= 0) lastTimeRef.current = liveTime
+  const currentTime = liveTime >= 0 ? liveTime : lastTimeRef.current
   const bufferedEnd = usePlayerStore((s) => s.playback.bufferedEnd)
   const comments = usePlayerStore((s) => s.comments)
   const media = usePlayerStore((s) => s.media)
@@ -91,16 +103,16 @@ export const ProgressBar = ({ onHoverRatio }: ProgressBarProps) => {
     onHoverRatio?.(ratio)
   }
 
-  const clearFrameTimer = () => {
+  const clearFrameTimer = useCallback(() => {
     if (frameTimer.current !== null) {
       window.clearTimeout(frameTimer.current)
       frameTimer.current = null
     }
-  }
+  }, [])
 
   // Visual tracking is immediate; frame decode/seek is limited to ~160ms. A
   // trailing timer makes sure the last pointer position still gets decoded.
-  const queueFrame = (ratio: number) => {
+  const queueFrame = useCallback((ratio: number) => {
     pendingFrame.current = ratio
     const now = performance.now()
     const wait = 160 - (now - lastFrameAt.current)
@@ -115,7 +127,7 @@ export const ProgressBar = ({ onHoverRatio }: ProgressBarProps) => {
       lastFrameAt.current = performance.now()
       if (pendingFrame.current !== null) setFrameRatio(pendingFrame.current)
     }, wait)
-  }
+  }, [])
 
   const resetHover = () => {
     clearFrameTimer()
@@ -124,7 +136,7 @@ export const ProgressBar = ({ onHoverRatio }: ProgressBarProps) => {
     setFrameRatio(null)
   }
 
-  useEffect(() => clearFrameTimer, [])
+  useEffect(() => clearFrameTimer, [clearFrameTimer])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!hasDuration) return
@@ -173,13 +185,24 @@ export const ProgressBar = ({ onHoverRatio }: ProgressBarProps) => {
   const thumbTransition = smooth && smallStep ? 'left 240ms linear' : 'none'
   useEffect(() => {
     prevRatio.current = playedRatio
-  })
+  }, [playedRatio])
 
-  const tipRatio = dragging ? scrubRatio : hoverRatio
+  const tipRatio = dragging ? scrubRatio : (hoverRatio ?? externalHoverRatio)
   const showTip = hasDuration && tipRatio !== null
   const tipTime = (tipRatio ?? 0) * duration
   // Only this throttled timestamp drives the hidden video seek.
   const frameTime = frameRatio !== null ? frameRatio * duration : null
+
+  useEffect(() => {
+    if (!hasDuration || draggingRef.current || hoverRatio !== null) return
+    if (externalHoverRatio !== null) {
+      queueFrame(externalHoverRatio)
+      return
+    }
+    clearFrameTimer()
+    pendingFrame.current = null
+    setFrameRatio(null)
+  }, [externalHoverRatio, hasDuration, hoverRatio, queueFrame, clearFrameTimer])
 
   const sortedTimes = useMemo(() => getSortedCommentTimes(comments), [comments])
   const commentsNearTip = useMemo(() => {
@@ -193,13 +216,20 @@ export const ProgressBar = ({ onHoverRatio }: ProgressBarProps) => {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const decoderRef = useRef<HTMLVideoElement | null>(null)
 
-  useEffect(
-    () => () => {
-      decoderRef.current?.remove()
+  // Release the hidden decoder whenever media switches or the bar unmounts so
+  // an earlier episode's stream/decoder buffers don't stay alive until hovered.
+  const mediaUrl = media?.url
+  const mediaPath = media?.path
+  useEffect(() => {
+    lastTimeRef.current = 0
+    return () => {
+      if (!decoderRef.current) return
+      decoderRef.current.removeAttribute('src')
+      decoderRef.current.load()
+      decoderRef.current.remove()
       decoderRef.current = null
-    },
-    []
-  )
+    }
+  }, [mediaUrl, mediaPath])
 
   // The card is gone between hovers; the next one always starts undecoded.
   useEffect(() => {
@@ -298,6 +328,21 @@ export const ProgressBar = ({ onHoverRatio }: ProgressBarProps) => {
       aria-valuemin={0}
       aria-valuemax={Math.round(duration)}
       aria-valuenow={Math.round(currentTime)}
+      aria-valuetext={
+        hasDuration
+          ? `${formatTime(currentTime)} / ${formatTime(duration)}`
+          : undefined
+      }
+      onKeyDown={(e) => {
+        if (!hasDuration) return
+        if (e.key === 'Home') {
+          e.preventDefault()
+          commands.seekTo(0)
+        } else if (e.key === 'End') {
+          e.preventDefault()
+          commands.seekTo(duration)
+        }
+      }}
       onPointerDown={handlePointerDown}
       onPointerEnter={(e) => {
         if (!hasDuration) return

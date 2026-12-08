@@ -41,8 +41,14 @@ const buttonSx = {
 export const MiniControls = ({ visible }: { visible: boolean }) => {
   const commands = usePlayerCommands()
   const playing = usePlayerStore((s) => s.playback.playing)
-  const currentTime = usePlayerStore((s) => s.playback.currentTime)
+  const liveTime = usePlayerStore((s) =>
+    visible ? s.playback.currentTime : -1
+  )
   const duration = usePlayerStore((s) => s.playback.duration)
+  const lastTimeRef = useRef(0)
+  if (duration <= 0) lastTimeRef.current = 0
+  if (liveTime >= 0) lastTimeRef.current = liveTime
+  const currentTime = liveTime >= 0 ? liveTime : lastTimeRef.current
   const ratio = duration > 0 ? Math.min(currentTime / duration, 1) : 0
   const barRef = useRef<HTMLDivElement>(null)
   const draggingRef = useRef(false)
@@ -172,10 +178,11 @@ export const MiniControls = ({ visible }: { visible: boolean }) => {
         onKeyDown={(e: React.KeyboardEvent) => {
           if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
           e.preventDefault()
+          const nowTime = usePlayerStore.getState().playback.currentTime
           commands.seekTo(
             Math.max(
               0,
-              Math.min(duration, currentTime + (e.key === 'ArrowLeft' ? -5 : 5))
+              Math.min(duration, nowTime + (e.key === 'ArrowLeft' ? -5 : 5))
             )
           )
         }}

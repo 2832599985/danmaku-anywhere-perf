@@ -1,5 +1,20 @@
-import { Alert, Box, createTheme, ThemeProvider, useTheme } from '@mui/material'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Alert,
+  Box,
+  createTheme,
+  Stack,
+  ThemeProvider,
+  Typography,
+  useTheme,
+} from '@mui/material'
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { aiExtractTitle } from '@/danmaku/ai'
 import {
   autoMatch,
@@ -28,6 +43,7 @@ import {
 import {
   extOf,
   type Platform,
+  REMUX_EXTENSIONS,
   readFileText,
   SUBTITLE_EXTENSIONS,
   VIDEO_EXTENSIONS,
@@ -49,13 +65,24 @@ import {
 } from '@/subtitle/generate'
 import { focusEmbeddedExtraction } from '@/subtitle/native'
 import { rankSiblingSubtitles } from '@/subtitle/siblings'
-import { STAGE_Z } from '@/theme/theme'
+import {
+  hardShadow,
+  INK,
+  INK_SCRIM_HEAVY,
+  LINE_FRAME,
+  LINE_STRONG,
+  MONO,
+  PAPER,
+  STAGE_Z,
+  VERMILION,
+} from '@/theme/theme'
 import { AiSubtitleOverlay } from '@/ui/AiSubtitleOverlay'
 import { CompareDivider } from '@/ui/CompareDivider'
 import { Controls } from '@/ui/Controls'
 import { DanmakuSourceDialog } from '@/ui/DanmakuSourceDialog'
 import { DropOverlay } from '@/ui/DropOverlay'
 import { EmptyState } from '@/ui/EmptyState'
+import { InkLoadingTicks } from '@/ui/ink'
 import { MiniControls } from '@/ui/MiniControls'
 import { Osd } from '@/ui/Osd'
 import { PlaylistDrawer } from '@/ui/PlaylistDrawer'
@@ -85,7 +112,7 @@ import { SubtitleController } from './subtitle/SubtitleController'
 import { SubtitleRenderer } from './subtitle/SubtitleRenderer'
 import { UpscaleController } from './upscale/UpscaleController'
 import { useKeyboardControls } from './useKeyboardControls'
-import { useOpEdMarks } from './useOpEdMarks'
+import { shouldAutoSkipOp, useOpEdMarks } from './useOpEdMarks'
 import { useVideoElement } from './useVideoElement'
 
 const DANMAKU_EXTENSIONS = new Set(['xml', 'json', 'txt'])
@@ -98,12 +125,25 @@ const SINGLE_CLICK_DELAY_MS = 250
 
 const basename = (p: string): string => p.split(/[\\/]/).pop() || p
 
+const formatClock = (input: number): string => {
+  const sec = Number.isFinite(input) && input > 0 ? input : 0
+  const s = Math.floor(sec % 60)
+  const m = Math.floor((sec / 60) % 60)
+  const h = Math.floor(sec / 3600)
+  const pad = (n: number) => n.toString().padStart(2, '0')
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`
+}
+
 /**
  * Headless OP auto-skipper mounted at stage level so it works in Mini Player
  * too, runs inside `useEffect` (never during render), and only auto-skips once
  * per loaded media key so manually seeking back into the OP never loops.
  */
-const AutoSkipOp = () => {
+const AutoSkipOp = ({
+  resumedFromRef,
+}: {
+  resumedFromRef: RefObject<{ key: string; time: number } | null>
+}) => {
   const commands = usePlayerCommands()
   const skipOpEd = usePlayerStore((s) => s.playbackSettings.skipOpEd)
   const mediaKey = usePlayerStore((s) =>
@@ -111,9 +151,6 @@ const AutoSkipOp = () => {
   )
   const comments = usePlayerStore((s) => s.comments)
   const duration = usePlayerStore((s) => s.playback.duration)
-  const currentTime = usePlayerStore((s) =>
-    s.playbackSettings.skipOpEd === 'auto' ? s.playback.currentTime : 0
-  )
   const { opEnd } = useOpEdMarks(comments, duration)
   const skippedMediaRef = useRef<string | null>(null)
 
@@ -123,16 +160,55 @@ const AutoSkipOp = () => {
       return
     }
     if (
-      skipOpEd === 'auto' &&
-      opEnd !== null &&
-      currentTime > 1 &&
-      currentTime < opEnd &&
-      skippedMediaRef.current !== mediaKey
+      skipOpEd !== 'auto' ||
+      opEnd === null ||
+      skippedMediaRef.current === mediaKey
     ) {
-      skippedMediaRef.current = mediaKey
-      commands.seekTo(opEnd)
+      return
     }
-  }, [skipOpEd, mediaKey, opEnd, currentTime, commands])
+
+    const evaluate = (currentTime: number): boolean => {
+      const resumed =
+        resumedFromRef.current?.key === mediaKey
+          ? resumedFromRef.current.time
+          : null
+      const decision = shouldAutoSkipOp({
+        skipOpEd,
+        opEnd,
+        currentTime,
+        alreadySkipped: skippedMediaRef.current === mediaKey,
+        resumedTime: resumed,
+      })
+      if (decision === 'suppress') {
+        skippedMediaRef.current = mediaKey
+        return true
+      }
+      if (decision === 'skip') {
+        skippedMediaRef.current = mediaKey
+        commands.seekTo(opEnd)
+        usePlayerStore
+          .getState()
+          .showOsd(`已跳过 OP → ${formatClock(opEnd)}`, '⏭')
+        return true
+      }
+      return false
+    }
+
+    if (evaluate(usePlayerStore.getState().playback.currentTime)) return
+
+    let unsub: (() => void) | null = null
+    unsub = usePlayerStore.subscribe((state, prev) => {
+      if (state.playback.currentTime === prev.playback.currentTime) return
+      if (evaluate(state.playback.currentTime)) {
+        unsub?.()
+        unsub = null
+      }
+    })
+    return () => {
+      unsub?.()
+      unsub = null
+    }
+  }, [skipOpEd, mediaKey, opEnd, commands, resumedFromRef])
 
   return null
 }
@@ -171,15 +247,6 @@ const waitForSettle = (
       resolve(false)
     }
   })
-
-const formatClock = (input: number): string => {
-  const sec = Number.isFinite(input) && input > 0 ? input : 0
-  const s = Math.floor(sec % 60)
-  const m = Math.floor((sec / 60) % 60)
-  const h = Math.floor(sec / 3600)
-  const pad = (n: number) => n.toString().padStart(2, '0')
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`
-}
 
 interface PlayerHostProps {
   platform: Platform
@@ -238,12 +305,16 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
   // folder scans) behind the first frame keeps cold-launch video decode from
   // colliding with shader compilation and child process spawns.
   const [firstFrameKey, setFirstFrameKey] = useState<string | null>(null)
+  const [preparingRemux, setPreparingRemux] = useState(false)
+  const [showBuffering, setShowBuffering] = useState(false)
+  const resumedFromRef = useRef<{ key: string; time: number } | null>(null)
 
   const media = usePlayerStore((s) => s.media)
   const mediaKey = media ? (media.path ?? media.url) : null
   const sourceReady = mediaKey !== null && sourceKey === mediaKey
   const firstFrameReady = sourceReady && firstFrameKey === mediaKey
   const mediaError = usePlayerStore((s) => s.mediaError)
+  const buffering = usePlayerStore((s) => s.playback.buffering)
   const comments = usePlayerStore((s) => s.comments)
   const danmakuSettings = usePlayerStore((s) => s.danmakuSettings)
   const subtitleCues = usePlayerStore((s) => s.subtitleCues)
@@ -337,6 +408,8 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
   useEffect(() => {
     if (!video) return
     if (!media) {
+      resumedFromRef.current = null
+      setPreparingRemux(false)
       setSourceKey(null)
       setFirstFrameKey(null)
       video.removeAttribute('src')
@@ -346,6 +419,8 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
     }
     const key = media.path ?? media.url
     let stale = false
+    resumedFromRef.current = null
+    setPreparingRemux(REMUX_EXTENSIONS.has(extOf(key)))
     setSourceKey(null)
     setFirstFrameKey(null)
     upscaleCtrlRef.current?.reset()
@@ -353,6 +428,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       .prepareMediaUrl(media)
       .then((prepared) => {
         if (stale) return
+        setPreparingRemux(false)
         video.src = prepared.url
         video.load()
         // Keep the user's session playback rate across episode switches.
@@ -372,6 +448,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       })
       .catch((error: unknown) => {
         if (stale) return
+        setPreparingRemux(false)
         usePlayerStore
           .getState()
           .setMediaError(
@@ -382,8 +459,18 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       })
     return () => {
       stale = true
+      setPreparingRemux(false)
     }
   }, [media, video, platform])
+
+  useEffect(() => {
+    if (!buffering || !playing || !sourceReady || mediaError) {
+      setShowBuffering(false)
+      return
+    }
+    const timer = window.setTimeout(() => setShowBuffering(true), 250)
+    return () => window.clearTimeout(timer)
+  }, [buffering, playing, sourceReady, mediaError])
 
   // --- detect HDR from the first decoded frame (drives the upscale decision) ---
   useEffect(() => {
@@ -1032,6 +1119,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         : entry.duration
       // Don't resume if we were essentially at the end (let it replay).
       if (dur && entry.time >= dur * 0.95) return
+      resumedFromRef.current = { key: path, time: entry.time }
       video.currentTime = entry.time
       store().showOsd(`已恢复到 ${formatClock(entry.time)}`, '⏱')
     }
@@ -1126,6 +1214,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
     const loadDanmakuFromText = async (text: string, name: string) => {
       const { comments: parsed } = await parseDanmakuText(text, name)
       store().setComments(parsed, { label: name, count: parsed.length })
+      store().showOsd(`已加载弹幕 · ${parsed.length} 条`, '💬')
     }
 
     const loadSubtitleFromText = async (text: string, name: string) => {
@@ -1138,6 +1227,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         count: cues.length,
         kind: 'file',
       })
+      store().showOsd(`已加载字幕 · ${cues.length} 条`, '🎬')
     }
 
     const itemFromPath = (path: string): PlaylistItem => ({
@@ -1458,8 +1548,16 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       const danmaku = paths.filter((p) => DANMAKU_EXTENSIONS.has(extOf(p)))
       const subtitles = paths.filter((p) => SUBTITLE_EXTENSIONS.has(extOf(p)))
       if (videos.length) commands.openVideosFromPaths(videos)
-      for (const path of danmaku) void commands.loadDanmakuFromPath(path)
-      for (const path of subtitles) void commands.loadSubtitleFromPath(path)
+      const reportLoadErr = (err: unknown) =>
+        usePlayerStore
+          .getState()
+          .showOsd(err instanceof Error ? err.message : String(err), '⚠️')
+      for (const path of danmaku) {
+        void commands.loadDanmakuFromPath(path).catch(reportLoadErr)
+      }
+      for (const path of subtitles) {
+        void commands.loadSubtitleFromPath(path).catch(reportLoadErr)
+      }
     }
     const offDrop = platform.onFileDrop(openPaths)
     const offOpen = platform.onOpenFiles(openPaths)
@@ -1494,15 +1592,19 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         SUBTITLE_EXTENSIONS.has(extOf(f.name))
       )
       if (videos.length) commands.openVideosFromFiles(videos)
+      const reportLoadErr = (err: unknown) =>
+        usePlayerStore
+          .getState()
+          .showOsd(err instanceof Error ? err.message : String(err), '⚠️')
       for (const file of danmaku) {
-        void readFileText(file).then((text) =>
-          commands.loadDanmakuFromText(text, file.name)
-        )
+        void readFileText(file)
+          .then((text) => commands.loadDanmakuFromText(text, file.name))
+          .catch(reportLoadErr)
       }
       for (const file of subtitles) {
         void readFileText(file)
           .then((text) => commands.loadSubtitleFromText(text, file.name))
-          .catch(() => undefined)
+          .catch(reportLoadErr)
       }
     },
     [commands]
@@ -1760,6 +1862,48 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
 
             {!miniPlayer && <DropOverlay visible={dragActive} />}
 
+            {(preparingRemux || showBuffering) &&
+              !mediaError &&
+              !miniPlayer && (
+                <Stack
+                  direction="row"
+                  alignItems="center"
+                  spacing={1.25}
+                  role="status"
+                  aria-live="polite"
+                  data-stage-loading
+                  sx={{
+                    position: 'absolute',
+                    top: '50%',
+                    left: '50%',
+                    transform: 'translate(-50%, -50%)',
+                    zIndex: STAGE_Z.OSD - 1,
+                    pointerEvents: 'none',
+                    background: INK_SCRIM_HEAVY,
+                    border: LINE_STRONG,
+                    boxShadow: hardShadow(4, VERMILION),
+                    px: 2,
+                    py: 1.1,
+                  }}
+                >
+                  <InkLoadingTicks
+                    size={4}
+                    label={preparingRemux ? '容器转换中' : '缓冲中'}
+                  />
+                  <Typography
+                    sx={{
+                      fontFamily: MONO,
+                      fontSize: 12,
+                      fontWeight: 700,
+                      color: PAPER,
+                      letterSpacing: '0.08em',
+                    }}
+                  >
+                    {preparingRemux ? '正在转换容器…' : '正在缓冲…'}
+                  </Typography>
+                </Stack>
+              )}
+
             {mediaError && (
               <Alert
                 severity="error"
@@ -1772,6 +1916,12 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
                   transform: 'translate(-50%, -50%)',
                   zIndex: STAGE_Z.MEDIA_ERROR,
                   maxWidth: 'min(560px, 88%)',
+                  borderRadius: 0,
+                  border: LINE_FRAME,
+                  backgroundColor: INK,
+                  color: PAPER,
+                  boxShadow: hardShadow(6, VERMILION),
+                  '& .MuiAlert-icon': { color: VERMILION },
                 }}
               >
                 {mediaError}
@@ -1780,6 +1930,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
                     component="div"
                     sx={{
                       mt: 0.5,
+                      fontFamily: MONO,
                       fontSize: 12,
                       opacity: 0.85,
                       wordBreak: 'break-all',
@@ -1788,10 +1939,78 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
                     {media.path}
                   </Box>
                 ) : null}
+                <Stack
+                  direction="row"
+                  spacing={1}
+                  sx={{ mt: 1.5, flexWrap: 'wrap' }}
+                >
+                  <Box
+                    component="button"
+                    type="button"
+                    onClick={() => void commands.openVideo()}
+                    sx={{
+                      appearance: 'none',
+                      cursor: 'pointer',
+                      padding: '5px 12px',
+                      border: LINE_STRONG,
+                      background: PAPER,
+                      color: INK,
+                      fontSize: 12,
+                      fontWeight: 700,
+                      transition:
+                        'background-color 0ms, color 0ms, border-color 0ms',
+                      '&:hover': {
+                        background: VERMILION,
+                        color: PAPER,
+                        borderColor: VERMILION,
+                      },
+                    }}
+                  >
+                    打开其他文件
+                  </Box>
+                  <Box
+                    component="button"
+                    type="button"
+                    onClick={() => {
+                      const s = usePlayerStore.getState()
+                      const failedPath = s.media?.path
+                      if (failedPath) {
+                        const idx = s.playlist.findIndex(
+                          (item) => item.path === failedPath
+                        )
+                        if (idx >= 0) s.removePlaylistIndex(idx)
+                        s.clearProgress(failedPath)
+                        void platform
+                          .deleteResumeThumb(failedPath)
+                          .catch(() => undefined)
+                      }
+                      s.setMedia(null)
+                    }}
+                    sx={{
+                      appearance: 'none',
+                      cursor: 'pointer',
+                      padding: '5px 12px',
+                      border: LINE_STRONG,
+                      background: 'transparent',
+                      color: PAPER,
+                      fontSize: 12,
+                      fontWeight: 700,
+                      transition:
+                        'background-color 0ms, color 0ms, border-color 0ms',
+                      '&:hover': {
+                        background: VERMILION,
+                        color: PAPER,
+                        borderColor: VERMILION,
+                      },
+                    }}
+                  >
+                    {media?.path ? '移出记录并关闭' : '返回首页'}
+                  </Box>
+                </Stack>
               </Alert>
             )}
 
-            <AutoSkipOp />
+            <AutoSkipOp resumedFromRef={resumedFromRef} />
             <Osd />
             <AiSubtitleOverlay />
             {miniPlayer ? (

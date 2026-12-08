@@ -1,4 +1,5 @@
 import { alpha, Box, Typography } from '@mui/material'
+import { useRef } from 'react'
 import { usePlayerStore } from '@/store/playerStore'
 import { MONO, PAPER } from '@/theme/theme'
 
@@ -19,10 +20,19 @@ export const formatTime = (seconds: number): string => {
   return `${m}:${ss}`
 }
 
+interface TimeDisplayProps {
+  /** When false (bar hidden), stops subscribing to 4Hz currentTime updates. */
+  active?: boolean
+}
+
 /** `current / duration` readout, monospaced tabular figures. */
-export const TimeDisplay = () => {
-  const currentTime = usePlayerStore((s) => s.playback.currentTime)
+export const TimeDisplay = ({ active = true }: TimeDisplayProps) => {
+  const liveTime = usePlayerStore((s) => (active ? s.playback.currentTime : -1))
   const duration = usePlayerStore((s) => s.playback.duration)
+  const lastTimeRef = useRef(0)
+  if (duration <= 0) lastTimeRef.current = 0
+  if (liveTime >= 0) lastTimeRef.current = liveTime
+  const currentTime = liveTime >= 0 ? liveTime : lastTimeRef.current
 
   return (
     <Box

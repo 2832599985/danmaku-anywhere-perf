@@ -115,6 +115,7 @@ const OnlineTab = ({ onDone }: { onDone: () => void }) => {
   const [fetchingId, setFetchingId] = useState<string | null>(null)
 
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const targetEpisodeRef = useRef<HTMLButtonElement | null>(null)
   const searchingRef = useRef(false)
   // The prefill we have already acted on — the dialog stays mounted between
   // opens, so this is what stops a re-search storm on every re-render.
@@ -276,6 +277,20 @@ const OnlineTab = ({ onDone }: { onDone: () => void }) => {
   }, [results, keyword, prefill])
 
   const target = prefill?.targetEpisode ?? 0
+
+  // When a long season expands (or finishes loading), scroll the predicted
+  // target episode into view so the user doesn't have to hunt down a 100+ grid.
+  useEffect(() => {
+    if (!dialogOpen || !expanded || loadingSeason === expanded || target <= 0) {
+      return
+    }
+    const list = episodes[expanded]
+    if (!list?.length) return
+    const raf = window.requestAnimationFrame(() => {
+      targetEpisodeRef.current?.scrollIntoView({ block: 'nearest' })
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [dialogOpen, expanded, loadingSeason, episodes, target])
 
   const episodeLabel = (ep: SourceEpisode): string =>
     typeof ep.episodeNumber === 'number'
@@ -550,6 +565,7 @@ const OnlineTab = ({ onDone }: { onDone: () => void }) => {
                           return (
                             <Box
                               key={`${ep.source}:${ep.id}`}
+                              ref={isTarget ? targetEpisodeRef : undefined}
                               component="button"
                               type="button"
                               onClick={() => void handlePickEpisode(season, ep)}

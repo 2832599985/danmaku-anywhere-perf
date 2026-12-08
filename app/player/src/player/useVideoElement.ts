@@ -24,20 +24,26 @@ export const useVideoElement = (video: HTMLVideoElement | null): void => {
     const onDurationChange = () =>
       patch({ duration: finiteOrZero(video.duration) })
     const onPlay = () => patch({ playing: true })
-    const onPlaying = () => patch({ playing: true })
-    const onPause = () => patch({ playing: false })
-    const onEnded = () => patch({ playing: false })
+    const onPlaying = () => patch({ playing: true, buffering: false })
+    const onWaiting = () => {
+      if (!video.paused && !video.ended) patch({ buffering: true })
+    }
+    const onCanPlay = () => patch({ buffering: false })
+    const onPause = () => patch({ playing: false, buffering: false })
+    const onEnded = () => patch({ playing: false, buffering: false })
     const onVolumeChange = () =>
       patch({ volume: video.volume, muted: video.muted })
     const onRateChange = () => patch({ playbackRate: video.playbackRate })
     const onLoadedMetadata = () =>
       patch({
         ready: true,
+        buffering: false,
         duration: finiteOrZero(video.duration),
         videoWidth: video.videoWidth,
         videoHeight: video.videoHeight,
       })
-    const onSeeked = () => patch({ currentTime: video.currentTime })
+    const onSeeked = () =>
+      patch({ currentTime: video.currentTime, buffering: false })
 
     // A persistent history means entries routinely outlive the files they point
     // at, so a failed load must say so instead of leaving a black screen.
@@ -59,14 +65,19 @@ export const useVideoElement = (video: HTMLVideoElement | null): void => {
                 ? `${extOf(path).toUpperCase()} 容器转换失败：需要 ffmpeg，或文件内编码不受支持`
                 : '无法播放：文件可能已被移动、删除，或格式不受支持'
       usePlayerStore.getState().setMediaError(message)
-      patch({ playing: false, ready: false })
+      patch({ playing: false, ready: false, buffering: false })
     }
-    const onLoadedData = () => usePlayerStore.getState().setMediaError(null)
+    const onLoadedData = () => {
+      patch({ buffering: false })
+      usePlayerStore.getState().setMediaError(null)
+    }
 
     video.addEventListener('timeupdate', onTimeUpdate)
     video.addEventListener('durationchange', onDurationChange)
     video.addEventListener('play', onPlay)
     video.addEventListener('playing', onPlaying)
+    video.addEventListener('waiting', onWaiting)
+    video.addEventListener('canplay', onCanPlay)
     video.addEventListener('pause', onPause)
     video.addEventListener('ended', onEnded)
     video.addEventListener('volumechange', onVolumeChange)
@@ -86,6 +97,7 @@ export const useVideoElement = (video: HTMLVideoElement | null): void => {
     // Prime the store with the element's current values.
     patch({
       playing: !video.paused && !video.ended,
+      buffering: false,
       currentTime: video.currentTime,
       duration: finiteOrZero(video.duration),
       volume: video.volume,
@@ -100,6 +112,8 @@ export const useVideoElement = (video: HTMLVideoElement | null): void => {
       video.removeEventListener('durationchange', onDurationChange)
       video.removeEventListener('play', onPlay)
       video.removeEventListener('playing', onPlaying)
+      video.removeEventListener('waiting', onWaiting)
+      video.removeEventListener('canplay', onCanPlay)
       video.removeEventListener('pause', onPause)
       video.removeEventListener('ended', onEnded)
       video.removeEventListener('volumechange', onVolumeChange)
