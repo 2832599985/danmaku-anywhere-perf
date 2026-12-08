@@ -129,10 +129,37 @@ const run = async () => {
       { xml: SAMPLE_XML, srt: SAMPLE_SRT }
     )
 
-    // Verify Controls + Danmaku density strip + Subtitle rendered
+    // Verify Controls + Danmaku density strip + Subtitle rendered + transparent webview layers
     await page.locator('[data-controls-bar]').waitFor({ state: 'visible' })
     await page.locator('[data-density-strip]').waitFor({ state: 'visible' })
     await page.locator('[data-subtitle-layer] .sub-line').first().waitFor()
+    const layerBgs = await page.evaluate(() => ({
+      html: getComputedStyle(document.documentElement).backgroundColor,
+      body: getComputedStyle(document.body).backgroundColor,
+      root: getComputedStyle(document.getElementById('root')).backgroundColor,
+      stage: getComputedStyle(document.querySelector('[data-player-stage]'))
+        .backgroundColor,
+    }))
+    assert.equal(
+      layerBgs.html,
+      'rgba(0, 0, 0, 0)',
+      'html must stay transparent'
+    )
+    assert.equal(
+      layerBgs.body,
+      'rgba(0, 0, 0, 0)',
+      'body must stay transparent (CssBaseline guard)'
+    )
+    assert.equal(
+      layerBgs.root,
+      'rgba(0, 0, 0, 0)',
+      '#root must stay transparent'
+    )
+    assert.equal(
+      layerBgs.stage,
+      'rgba(0, 0, 0, 0)',
+      'playing stage must stay transparent'
+    )
 
     // 3. Test Upscale quick panel (4 quality tiers, target resolutions, independent RIFE, A/B compare, HUD)
     await page.getByRole('button', { name: '画质快捷设置' }).click()

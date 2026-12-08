@@ -234,6 +234,14 @@ export const theme = createTheme({
     },
   },
   components: {
+    // Keep html/body transparent so the Z-locked D3D11 DirectComposition CUDA
+    // video backdrop window shines through behind WebView2 during playback.
+    MuiCssBaseline: {
+      styleOverrides: {
+        html: { backgroundColor: 'transparent' },
+        body: { backgroundColor: 'transparent' },
+      },
+    },
     MuiButton: {
       defaultProps: { disableElevation: true, disableRipple: true },
       styleOverrides: {
