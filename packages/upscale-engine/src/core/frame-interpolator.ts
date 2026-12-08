@@ -543,6 +543,7 @@ export class FrameInterpolator {
   private sourceIndex = 0
   private midIndex = 0
   private pairTail: Promise<void> = Promise.resolve()
+  private pendingPairs = 0
   private generation = 0
   private destroyed = false
   private overload: InterpolationOverloadState
@@ -981,6 +982,7 @@ export class FrameInterpolator {
       this.retain(currentTexture)
       const generation = this.generation
       const capturedAt = performance.now()
+      this.pendingPairs += 1
       this.pairTail = this.pairTail
         .then(() =>
           this.processPair(
@@ -998,6 +1000,7 @@ export class FrameInterpolator {
           this.onWarning?.('Frame interpolation pair failed', error)
         })
         .finally(() => {
+          this.pendingPairs = Math.max(0, this.pendingPairs - 1)
           this.release(previousTexture)
           this.release(currentTexture)
         })
@@ -1279,6 +1282,10 @@ export class FrameInterpolator {
         this.release(selected.texture)
       },
     }
+  }
+
+  public hasPendingWork(): boolean {
+    return this.queue.length > 0 || this.pendingPairs > 0
   }
 
   public destroy(): void {

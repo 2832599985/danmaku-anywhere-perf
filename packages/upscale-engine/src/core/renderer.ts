@@ -8,6 +8,7 @@ import {
   chainUpscaleFactor,
   pruneRedundantUpscalers,
 } from '../utils/effect-chain-prune'
+import { shouldContinuePresentationLoop } from '../utils/presentation-loop'
 import { waitForVideoReady } from '../utils/video-ready'
 import {
   type FrameInterpolationStats,
@@ -239,6 +240,7 @@ export class Renderer {
   private renderLoopGeneration = 0
   /** 当前 rVFC 回调注册在哪个 video 上——切源后可能不是 this.video */
   private renderLoopVideo: HTMLVideoElement | null = null
+  private listenedVideo: HTMLVideoElement | null = null
   private presentationAnimationFrameId: number | null = null
   /** 是否使用 ImageBitmap 作为回退方案来复制视频帧 */
   private useImageBitmapFallback = false
@@ -421,6 +423,7 @@ export class Renderer {
       this.createRenderBindGroup()
 
       // 启动渲染循环，尝试渲染第一帧并启动持续渲染
+      this.attachVideoListeners()
       this.renderFirstFrameAndStartLoop()
     } catch (error) {
       if (error instanceof RendererInitializationError) {
@@ -1556,17 +1559,55 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
     // turns, preserving the media/compositor pacing fix.
     this.processDueInterpolatedFrame(now)
 
-    if (!this.destroyed && this.shouldRunPresentationLoop()) {
+    if (!this.destroyed && this.shouldContinuePresentationLoop()) {
       this.presentationAnimationFrameId = requestAnimationFrame(
         this.presentationLoop
       )
     }
   }
 
+  private readonly handleVideoWake = (): void => {
+    if (this.shouldRunPresentationLoop()) this.startPresentationLoop()
+  }
+
+  private attachVideoListeners(): void {
+    if (this.listenedVideo === this.video) return
+    this.detachVideoListeners()
+    const video = this.video
+    this.listenedVideo = video
+    video.addEventListener('play', this.handleVideoWake)
+    video.addEventListener('playing', this.handleVideoWake)
+    video.addEventListener('seeked', this.handleVideoWake)
+  }
+
+  private detachVideoListeners(): void {
+    const video = this.listenedVideo
+    if (!video) return
+    video.removeEventListener('play', this.handleVideoWake)
+    video.removeEventListener('playing', this.handleVideoWake)
+    video.removeEventListener('seeked', this.handleVideoWake)
+    this.listenedVideo = null
+  }
+
   private shouldRunPresentationLoop(): boolean {
     return (
       this.presentationMode === 'raf' || this.frameInterpolator !== undefined
     )
+  }
+
+  private shouldContinuePresentationLoop(): boolean {
+    return shouldContinuePresentationLoop({
+      destroyed: this.destroyed,
+      presentationMode: this.presentationMode,
+      hasInterpolator: this.frameInterpolator !== undefined,
+      videoPaused: this.video.paused,
+      videoEnded: this.video.ended,
+      hasUnpresentedFrame:
+        this.hasProcessedFrame &&
+        this.presentedFrameGeneration !== this.processedFrameGeneration,
+      hasPendingInterpolatedWork:
+        this.frameInterpolator?.hasPendingWork() ?? false,
+    })
   }
 
   private startPresentationLoop(): void {
@@ -1708,6 +1749,9 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     if (await this.processFrame(now, metadata)) {
+      if (this.shouldRunPresentationLoop()) {
+        this.startPresentationLoop()
+      }
       // 帧渲染成功
       this.fixAttempted = false
       this.lastError = null
@@ -2022,7 +2066,9 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
     // rVFC 订阅挂在旧元素上，不迁移的话循环会停在一个可能已经暂停或
     // 脱离文档的元素上——那样它永远不再触发，画面直接冻死。
     this.cancelRenderLoop()
+    this.detachVideoListeners()
     this.video = newVideo
+    this.attachVideoListeners()
     if (dimensionsChanged || this.frameInterpolator) {
       console.log(
         '[Anime4KWebExt] Video dimensions changed on reattach. Updating renderer.'
@@ -2120,6 +2166,7 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
 
     // 停止渲染循环（在真正注册回调的那个元素上取消）
     this.cancelRenderLoop()
+    this.detachVideoListeners()
     this.stopPresentationLoop()
 
     // 安全地销毁所有 GPU 资源
