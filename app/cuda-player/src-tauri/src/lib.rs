@@ -1,5 +1,10 @@
 pub mod engine;
+mod launch;
 pub mod pipeline;
+mod screenshot;
+mod source_bridge;
+pub mod subtitle;
+mod thumbs;
 pub mod types;
 
 use cuda_core::CudaContext;
@@ -7,6 +12,12 @@ use cuda_types::{AiMode, EnhanceConfig, PipelineTelemetry, PlaybackStateSnapshot
 use d3d11_present::CudaD3D11Presenter;
 use engine::PlaybackEngine;
 use std::sync::Arc;
+use subtitle::commands::{
+    subtitle_asset_download, subtitle_assets, subtitle_cache_load, subtitle_cache_save,
+    subtitle_cancel, subtitle_gpu_info, subtitle_log, subtitle_release, subtitle_save_srt,
+    subtitle_set_data_dir, subtitle_transcribe, subtitle_translate, TaskRegistry,
+};
+use subtitle::tracks::{subtitle_extract_focus, subtitle_extract_track, subtitle_list_tracks};
 use tauri::{Manager, State, WebviewWindow, WindowEvent};
 use types::{
     check_runtime, env_flag_enabled, parse_launch_args, LaunchArgs, LaunchArgsState,
@@ -24,6 +35,14 @@ async fn engine_open(
     tauri::async_runtime::spawn_blocking(move || eng.open(path))
         .await
         .map_err(|e| format!("open task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn engine_close(engine: State<'_, SharedEngine>) -> Result<PlaybackStateSnapshot, String> {
+    let eng = Arc::clone(&engine);
+    tauri::async_runtime::spawn_blocking(move || eng.close())
+        .await
+        .map_err(|e| format!("close task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -110,6 +129,27 @@ async fn engine_screenshot(
     tauri::async_runtime::spawn_blocking(move || eng.screenshot(save_path))
         .await
         .map_err(|e| format!("screenshot task failed: {e}"))?
+}
+
+/// Captures the current CUDA video frame (enhanced or original) as a compact raw binary payload:
+/// `[width: u32 LE][height: u32 LE][upscaled: u32 LE][RGBA8 pixels...]`.
+#[tauri::command]
+async fn engine_capture_rgba(
+    engine: State<'_, SharedEngine>,
+    want_original: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
+    let eng = Arc::clone(&engine);
+    let orig = want_original.unwrap_or(false);
+    let (width, height, upscaled, rgba) =
+        tauri::async_runtime::spawn_blocking(move || eng.capture_rgba(orig))
+            .await
+            .map_err(|e| format!("capture_rgba task failed: {e}"))??;
+    let mut payload = Vec::with_capacity(12 + rgba.len());
+    payload.extend_from_slice(&width.to_le_bytes());
+    payload.extend_from_slice(&height.to_le_bytes());
+    payload.extend_from_slice(&(u32::from(upscaled)).to_le_bytes());
+    payload.extend_from_slice(&rgba);
+    Ok(tauri::ipc::Response::new(payload))
 }
 
 #[tauri::command]
@@ -217,20 +257,31 @@ pub fn run() {
         launch_args.muted = true;
     }
     let initial_muted = launch_args.muted;
+    let launch_files = launch::files_from_args(std::env::args().skip(1), &cwd);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            launch::forward(app, argv, cwd);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_http::init())
         .manage(LaunchArgsState::new(launch_args))
+        .manage(launch::LaunchFiles::new(launch_files))
+        .manage(TaskRegistry::default())
+        .manage(subtitle::sidecar::Engines::default())
+        .manage(Arc::new(source_bridge::SourceBridge::new()))
         .setup(move |app| {
+            subtitle::logging::init(app.handle());
+
             let builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
-            .title("Danmaku CUDA Player · Zero-Copy")
-            .inner_size(1280.0, 760.0)
-            .min_inner_size(880.0, 540.0)
+            .title("弹幕播放器 · Danmaku CUDA Player")
+            .inner_size(1280.0, 800.0)
+            .min_inner_size(880.0, 560.0)
             .resizable(true)
             .decorations(false)
             .shadow(false)
@@ -266,6 +317,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             engine_open,
+            engine_close,
             engine_play,
             engine_pause,
             engine_toggle_play,
@@ -277,6 +329,7 @@ pub fn run() {
             engine_set_enhance,
             engine_set_compare,
             engine_screenshot,
+            engine_capture_rgba,
             engine_get_state,
             engine_get_telemetry,
             engine_check_runtime,
@@ -287,6 +340,29 @@ pub fn run() {
             engine_window_start_dragging,
             engine_window_set_fullscreen,
             engine_read_file_bytes,
+            subtitle_transcribe,
+            subtitle_cancel,
+            subtitle_translate,
+            subtitle_release,
+            subtitle_gpu_info,
+            subtitle_assets,
+            subtitle_set_data_dir,
+            subtitle_asset_download,
+            subtitle_cache_load,
+            subtitle_cache_save,
+            subtitle_save_srt,
+            subtitle_log,
+            subtitle_list_tracks,
+            subtitle_extract_track,
+            subtitle_extract_focus,
+            source_bridge::source_fetch,
+            source_bridge::source_login,
+            thumbs::thumb_save,
+            thumbs::thumb_load,
+            thumbs::thumb_delete,
+            screenshot::screenshot_copy_clipboard,
+            screenshot::screenshot_save,
+            launch::launch_files_take,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -301,11 +377,6 @@ pub fn run() {
                 WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
                     if let Some(engine) = window.try_state::<SharedEngine>() {
                         engine.resize(new_inner_size.width, new_inner_size.height);
-                    }
-                }
-                WindowEvent::CloseRequested { .. } => {
-                    if let Some(engine) = window.try_state::<SharedEngine>() {
-                        engine.shutdown();
                     }
                 }
                 WindowEvent::Destroyed => {

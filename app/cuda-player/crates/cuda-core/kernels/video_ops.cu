@@ -637,7 +637,7 @@ extern "C" __global__ void compare_split_nchw_f32_rgba8(
     }
 
     float r, g, b;
-    if (dx < split_x) {
+    if (dx >= split_x) {
         if (is_p016) {
             sample_p016_rgb(
                 y_plane, uv_plane, y_pitch, uv_pitch,
@@ -694,7 +694,7 @@ extern "C" __global__ void compare_split_nchw_f16_rgba8(
     }
 
     float r, g, b;
-    if (dx < split_x) {
+    if (dx >= split_x) {
         if (is_p016) {
             sample_p016_rgb(
                 y_plane, uv_plane, y_pitch, uv_pitch,

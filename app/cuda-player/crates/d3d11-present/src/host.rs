@@ -31,13 +31,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, RegisterClassExW, SetWindowPos, CS_HREDRAW, CS_VREDRAW,
-    HTTRANSPARENT, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_ACTIVATE, WM_APP, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, RegisterClassExW, SetWindowPos, CS_HREDRAW,
+    CS_VREDRAW, GWL_EXSTYLE, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, WM_ACTIVATE, WM_APP, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_MOVE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
@@ -608,6 +609,26 @@ unsafe fn sync_backdrop_to_owner(owner_hwnd: HWND, backdrop_hwnd: HWND) {
         );
         BACKDROP_SYNC_ACTIVE.store(false, Ordering::Release);
         return;
+    }
+
+    let owner_topmost = (GetWindowLongPtrW(owner_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+    let backdrop_topmost =
+        (GetWindowLongPtrW(backdrop_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+    if owner_topmost != backdrop_topmost {
+        let band = if owner_topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            backdrop_hwnd,
+            Some(band),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 
     let mut client_rect = RECT::default();

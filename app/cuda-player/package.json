@@ -2,14 +2,15 @@
   "name": "@danmaku-anywhere/cuda-player",
   "version": "0.0.1",
   "private": true,
-  "description": "Zero-Copy CUDA + NVDEC + TensorRT/ORT + D3D11 experimental desktop anime player",
+  "description": "Zero-Copy CUDA + NVDEC + TensorRT/ORT + D3D11 desktop anime player with full Danmaku Player UI parity",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview --port 3061 --strictPort",
     "tauri": "tauri",
-    "test": "node ./e2e/ui-smoke.mjs",
+    "test": "vitest run",
+    "test:smoke": "node ./e2e/ui-smoke.mjs",
     "type-check": "tsc --noEmit",
     "lint": "biome check --write",
     "lint:ci": "biome ci"
@@ -17,12 +18,21 @@
   "dependencies": {
     "@danmaku-anywhere/danmaku-converter": "workspace:*",
     "@danmaku-anywhere/danmaku-engine": "workspace:*",
+    "@danmaku-anywhere/danmaku-provider": "workspace:*",
+    "@danmaku-anywhere/media-parser": "workspace:*",
     "@danmaku-anywhere/result": "workspace:*",
+    "@emotion/react": "^11.14.0",
+    "@emotion/styled": "^11.14.1",
+    "@mui/icons-material": "^7.3.5",
+    "@mui/material": "^7.3.5",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-fs": "^2.8.0",
+    "@tauri-apps/plugin-http": "^2.5.2",
+    "immer": "^10.2.0",
     "react": "19.2.0",
-    "react-dom": "19.2.0"
+    "react-dom": "19.2.0",
+    "zustand": "5.0.8"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.9.2",
@@ -30,6 +40,7 @@
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.1.1",
     "typescript": "^5.9.3",
-    "vite": "^7.2.4"
+    "vite": "^7.2.4",
+    "vitest": "^4.0.13"
   }
 }

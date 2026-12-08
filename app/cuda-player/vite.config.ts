@@ -29,12 +29,36 @@ export default defineConfig({
   resolve: {
     alias: [
       {
+        find: '@danmaku-anywhere/danmaku-provider/ddp',
+        replacement: pkg('danmaku-provider/src/providers/ddp/index.ts'),
+      },
+      {
+        find: '@danmaku-anywhere/danmaku-provider/bilibili',
+        replacement: pkg('danmaku-provider/src/providers/bilibili/index.ts'),
+      },
+      {
+        find: '@danmaku-anywhere/danmaku-provider/tencent',
+        replacement: pkg('danmaku-provider/src/providers/tencent/index.ts'),
+      },
+      {
+        find: '@danmaku-anywhere/danmaku-provider/genAi',
+        replacement: pkg('danmaku-provider/src/providers/genAi/index.ts'),
+      },
+      {
+        find: '@danmaku-anywhere/danmaku-provider',
+        replacement: pkg('danmaku-provider/src/index.ts'),
+      },
+      {
         find: '@danmaku-anywhere/danmaku-converter',
         replacement: pkg('danmaku-converter/src/index.ts'),
       },
       {
         find: '@danmaku-anywhere/danmaku-engine',
         replacement: pkg('danmaku-engine/src/index.ts'),
+      },
+      {
+        find: '@danmaku-anywhere/media-parser',
+        replacement: pkg('media-parser/src/index.ts'),
       },
       {
         find: '@danmaku-anywhere/result',
@@ -47,6 +71,8 @@ export default defineConfig({
     exclude: [
       '@danmaku-anywhere/danmaku-converter',
       '@danmaku-anywhere/danmaku-engine',
+      '@danmaku-anywhere/danmaku-provider',
+      '@danmaku-anywhere/media-parser',
       '@danmaku-anywhere/result',
     ],
   },

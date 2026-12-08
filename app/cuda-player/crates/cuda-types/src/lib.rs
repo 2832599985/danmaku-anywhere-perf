@@ -100,9 +100,27 @@ pub enum AiMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SrMode {
+    #[default]
+    #[serde(rename = "builtin-mode-a")]
+    A,
+    #[serde(rename = "builtin-mode-b")]
+    B,
+    #[serde(rename = "builtin-mode-c")]
+    C,
+    #[serde(rename = "builtin-mode-aa")]
+    Aa,
+    #[serde(rename = "builtin-mode-bb")]
+    Bb,
+    #[serde(rename = "builtin-mode-ca")]
+    Ca,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SrQuality {
     /// NVRTC CUDA Catmull-Rom + light anime edge sharpen.
+    #[serde(alias = "performance")]
     Fast,
     /// NVRTC CUDA Catmull-Rom + strong anime line restoration & sharpen.
     Balanced,
@@ -120,12 +138,26 @@ pub enum TargetScale {
     #[default]
     X2,
     X4,
+    X8,
+    #[serde(rename = "720p")]
+    P720,
     #[serde(rename = "1080p")]
     P1080,
     #[serde(rename = "2k")]
     P1440,
     #[serde(rename = "4k")]
     P2160,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FiResolution {
+    #[serde(rename = "480p")]
+    P480,
+    #[default]
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "1080p")]
+    P1080,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -141,13 +173,17 @@ pub enum FiMode {
 #[serde(rename_all = "camelCase")]
 pub struct EnhanceConfig {
     pub sr_enabled: bool,
+    #[serde(default)]
+    pub sr_mode: SrMode,
     pub sr_quality: SrQuality,
     pub target_scale: TargetScale,
     pub fi_enabled: bool,
+    #[serde(default)]
+    pub fi_resolution: FiResolution,
     pub fi_mode: FiMode,
     /// Fixed multiplier when `fi_mode == FiMode::Multiplier` (`2`, `3`, or `4`).
     pub fi_multiplier: u8,
-    /// Target output FPS when `fi_mode == FiMode::TargetFps` (`60`, `90`, `120`, or `144`).
+    /// Target output FPS when `fi_mode == FiMode::TargetFps` (`60`, `90`, `120`, `144`, or `170`).
     pub fi_target_fps: u16,
 }
 
@@ -155,9 +191,11 @@ impl Default for EnhanceConfig {
     fn default() -> Self {
         Self {
             sr_enabled: false,
-            sr_quality: SrQuality::Quality,
+            sr_mode: SrMode::A,
+            sr_quality: SrQuality::Balanced,
             target_scale: TargetScale::X2,
             fi_enabled: false,
+            fi_resolution: FiResolution::P720,
             fi_mode: FiMode::Multiplier,
             fi_multiplier: 2,
             fi_target_fps: 60,
@@ -172,7 +210,8 @@ impl EnhanceConfig {
             0..=75 => 60,
             76..=105 => 90,
             106..=132 => 120,
-            _ => 144,
+            133..=156 => 144,
+            _ => 170,
         };
         self
     }
@@ -192,6 +231,12 @@ impl EnhanceConfig {
             TargetScale::Native => (sw, sh),
             TargetScale::X2 => (sw.saturating_mul(2), sh.saturating_mul(2)),
             TargetScale::X4 => (sw.saturating_mul(4), sh.saturating_mul(4)),
+            TargetScale::X8 => (sw.saturating_mul(8), sh.saturating_mul(8)),
+            TargetScale::P720 => {
+                let h = 720u32;
+                let w = ((sw as f64) * (h as f64) / (sh as f64)).round() as u32;
+                (w, h)
+            }
             TargetScale::P1080 => {
                 let h = 1080u32;
                 let w = ((sw as f64) * (h as f64) / (sh as f64)).round() as u32;
@@ -327,6 +372,7 @@ pub struct PipelineTelemetry {
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackStateSnapshot {
     pub playing: bool,
+    pub ended: bool,
     pub current_time: f64,
     pub duration: f64,
     pub volume: f32,
@@ -334,6 +380,8 @@ pub struct PlaybackStateSnapshot {
     pub rate: f32,
     pub video_width: u32,
     pub video_height: u32,
+    pub is_hdr: bool,
+    pub hdr_transfer: Option<String>,
     pub file_path: Option<String>,
     pub file_name: Option<String>,
     pub ai_mode: AiMode,
@@ -383,15 +431,21 @@ mod tests {
     fn resolve_target_dims_and_fi_multiplier() {
         let mut cfg = EnhanceConfig {
             sr_enabled: true,
+            sr_mode: SrMode::Ca,
             sr_quality: SrQuality::Quality,
             target_scale: TargetScale::X4,
             fi_enabled: true,
+            fi_resolution: FiResolution::P720,
             fi_mode: FiMode::Multiplier,
             fi_multiplier: 4,
             fi_target_fps: 120,
         };
         assert_eq!(cfg.resolve_output_dims(640, 360), (2560, 1440));
         assert_eq!(cfg.resolve_output_dims(1920, 1080), (3840, 2160));
+        cfg.target_scale = TargetScale::X8;
+        assert_eq!(cfg.resolve_output_dims(480, 270), (3840, 2160));
+        cfg.target_scale = TargetScale::P720;
+        assert_eq!(cfg.resolve_output_dims(640, 360), (1280, 720));
         cfg.target_scale = TargetScale::P1080;
         assert_eq!(cfg.resolve_output_dims(640, 360), (1920, 1080));
         cfg.target_scale = TargetScale::P1440;
@@ -405,5 +459,7 @@ mod tests {
         assert_eq!(cfg.resolve_fi_multiplier(30.0), 2);
         cfg.fi_target_fps = 120;
         assert_eq!(cfg.resolve_fi_multiplier(30.0), 4);
+        cfg.fi_target_fps = 170;
+        assert_eq!(cfg.sanitized().fi_target_fps, 170);
     }
 }

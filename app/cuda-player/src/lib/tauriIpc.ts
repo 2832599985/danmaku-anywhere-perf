@@ -1,5 +1,6 @@
 import type {
   AiMode,
+  CapturedRgbaFrame,
   EnhanceConfig,
   LaunchArgs,
   PipelineTelemetry,
@@ -12,308 +13,210 @@ import {
   INITIAL_RUNTIME_STATUS,
   INITIAL_TELEMETRY,
 } from '@/types/ipc'
-import { decodeTextBytes } from '@/utils/decodeText'
-
-interface TauriWindow extends Window {
-  __TAURI_INTERNALS__?: unknown
-}
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== 'undefined' &&
-  Boolean((window as TauriWindow).__TAURI_INTERNALS__)
+  Boolean(
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ ||
+      (window as unknown as Record<string, unknown>).__TAURI__
+  )
 
-export type DragDropEventPayload =
-  | { type: 'enter'; paths: string[] }
-  | { type: 'over' }
-  | { type: 'drop'; paths: string[] }
-  | { type: 'leave' }
-
-let cachedLaunchArgsPromise: Promise<LaunchArgs> | null = null
-
-const invokeCmd = async <T>(
+async function invokeTauri<T>(
   cmd: string,
   args?: Record<string, unknown>
-): Promise<T> => {
+): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core')
   return invoke<T>(cmd, args)
 }
 
-export const engineOpen = async (
+export async function engineOpen(
   path: string
-): Promise<PlaybackStateSnapshot | null> => {
+): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_open', { path })
+  return invokeTauri<PlaybackStateSnapshot>('engine_open', { path })
 }
 
-export const enginePlay = async (): Promise<PlaybackStateSnapshot | null> => {
+export async function engineClose(): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_play')
+  return invokeTauri<PlaybackStateSnapshot>('engine_close')
 }
 
-export const enginePause = async (): Promise<PlaybackStateSnapshot | null> => {
+export async function enginePlay(): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_pause')
+  return invokeTauri<PlaybackStateSnapshot>('engine_play')
 }
 
-export const engineTogglePlay =
-  async (): Promise<PlaybackStateSnapshot | null> => {
-    if (!isTauriRuntime()) return null
-    return invokeCmd<PlaybackStateSnapshot>('engine_toggle_play')
-  }
+export async function enginePause(): Promise<PlaybackStateSnapshot | null> {
+  if (!isTauriRuntime()) return null
+  return invokeTauri<PlaybackStateSnapshot>('engine_pause')
+}
 
-export const engineSeek = async (
+export async function engineTogglePlay(): Promise<PlaybackStateSnapshot | null> {
+  if (!isTauriRuntime()) return null
+  return invokeTauri<PlaybackStateSnapshot>('engine_toggle_play')
+}
+
+export async function engineSeek(
   seconds: number
-): Promise<PlaybackStateSnapshot | null> => {
+): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_seek', { seconds })
+  return invokeTauri<PlaybackStateSnapshot>('engine_seek', { seconds })
 }
 
-export const engineSetVolume = async (
+export async function engineSetVolume(
   volume: number
-): Promise<PlaybackStateSnapshot | null> => {
+): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_set_volume', { volume })
+  return invokeTauri<PlaybackStateSnapshot>('engine_set_volume', { volume })
 }
 
-export const engineSetMuted = async (
+export async function engineSetMuted(
   muted: boolean
-): Promise<PlaybackStateSnapshot | null> => {
+): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_set_muted', { muted })
+  return invokeTauri<PlaybackStateSnapshot>('engine_set_muted', { muted })
 }
 
-export const engineSetRate = async (
+export async function engineSetRate(
   rate: number
-): Promise<PlaybackStateSnapshot | null> => {
+): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_set_rate', { rate })
+  return invokeTauri<PlaybackStateSnapshot>('engine_set_rate', { rate })
 }
 
-export const engineSetAiMode = async (
+export async function engineSetAiMode(
   mode: AiMode
-): Promise<PlaybackStateSnapshot | null> => {
+): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_set_ai_mode', { mode })
+  return invokeTauri<PlaybackStateSnapshot>('engine_set_ai_mode', { mode })
 }
 
-export const engineSetEnhance = async (
+export async function engineSetEnhance(
   enhance: EnhanceConfig
-): Promise<PlaybackStateSnapshot | null> => {
+): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_set_enhance', { enhance })
+  return invokeTauri<PlaybackStateSnapshot>('engine_set_enhance', { enhance })
 }
 
-export const engineSetCompare = async (
+export async function engineSetCompare(
   enabled: boolean,
   splitRatio: number
-): Promise<PlaybackStateSnapshot | null> => {
+): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
-  return invokeCmd<PlaybackStateSnapshot>('engine_set_compare', {
+  return invokeTauri<PlaybackStateSnapshot>('engine_set_compare', {
     enabled,
     splitRatio,
   })
 }
 
-export const engineScreenshot = async (
+export async function engineScreenshot(
   savePath: string | null = null
-): Promise<ScreenshotResult> => {
+): Promise<ScreenshotResult> {
   if (!isTauriRuntime()) {
-    return {
-      width: 0,
-      height: 0,
-      savedPath: null,
-      copiedToClipboard: false,
-    }
+    return { width: 0, height: 0, savedPath: null, copiedToClipboard: false }
   }
-  return invokeCmd<ScreenshotResult>('engine_screenshot', { savePath })
+  return invokeTauri<ScreenshotResult>('engine_screenshot', { savePath })
 }
 
-export const engineGetState = async (): Promise<PlaybackStateSnapshot> => {
+export async function engineCaptureRgba(
+  wantOriginal = false
+): Promise<CapturedRgbaFrame | null> {
+  if (!isTauriRuntime()) return null
+  const raw = await invokeTauri<ArrayBuffer | Uint8Array | number[]>(
+    'engine_capture_rgba',
+    { wantOriginal }
+  )
+  let bytes: Uint8Array
+  if (raw instanceof ArrayBuffer) {
+    bytes = new Uint8Array(raw)
+  } else if (raw instanceof Uint8Array) {
+    bytes = raw
+  } else if (Array.isArray(raw)) {
+    bytes = new Uint8Array(raw)
+  } else {
+    return null
+  }
+  if (bytes.byteLength < 12) return null
+  const view = new DataView(bytes.buffer, bytes.byteOffset, 12)
+  const width = view.getUint32(0, true)
+  const height = view.getUint32(4, true)
+  const upscaled = view.getUint32(8, true) !== 0
+  const expected = width * height * 4
+  if (width === 0 || height === 0 || bytes.byteLength < 12 + expected) {
+    return null
+  }
+  const rgba = new Uint8Array(bytes.buffer, bytes.byteOffset + 12, expected)
+  return { width, height, upscaled, rgba }
+}
+
+export async function engineGetState(): Promise<PlaybackStateSnapshot> {
   if (!isTauriRuntime()) return INITIAL_PLAYBACK_STATE
-  return invokeCmd<PlaybackStateSnapshot>('engine_get_state')
+  return invokeTauri<PlaybackStateSnapshot>('engine_get_state')
 }
 
-export const engineGetTelemetry = async (): Promise<PipelineTelemetry> => {
+export async function engineGetTelemetry(): Promise<PipelineTelemetry> {
   if (!isTauriRuntime()) return INITIAL_TELEMETRY
-  return invokeCmd<PipelineTelemetry>('engine_get_telemetry')
+  return invokeTauri<PipelineTelemetry>('engine_get_telemetry')
 }
 
-export const engineCheckRuntime = async (): Promise<RuntimeCheckResult> => {
+export async function engineCheckRuntime(): Promise<RuntimeCheckResult> {
   if (!isTauriRuntime()) return INITIAL_RUNTIME_STATUS
-  return invokeCmd<RuntimeCheckResult>('engine_check_runtime')
+  return invokeTauri<RuntimeCheckResult>('engine_check_runtime')
 }
 
-export const engineTakeLaunchArgsOnce = (): Promise<LaunchArgs> => {
+export async function engineTakeLaunchArgs(): Promise<LaunchArgs> {
   if (!isTauriRuntime()) {
-    return Promise.resolve({ videoPath: null, danmakuPath: null, muted: false })
+    return { videoPath: null, danmakuPath: null, muted: false }
   }
-  if (!cachedLaunchArgsPromise) {
-    cachedLaunchArgsPromise = invokeCmd<LaunchArgs>(
-      'engine_take_launch_args'
-    ).catch(() => ({ videoPath: null, danmakuPath: null, muted: false }))
-  }
-  return cachedLaunchArgsPromise
+  return invokeTauri<LaunchArgs>('engine_take_launch_args')
 }
 
-export const engineWindowMinimize = async (): Promise<void> => {
-  if (!isTauriRuntime()) return
-  await invokeCmd('engine_window_minimize')
-}
-
-export const engineWindowToggleMaximize = async (): Promise<void> => {
-  if (!isTauriRuntime()) return
-  await invokeCmd('engine_window_toggle_maximize')
-}
-
-export const engineWindowClose = async (): Promise<void> => {
-  if (!isTauriRuntime()) return
-  await invokeCmd('engine_window_close')
-}
-
-export const engineWindowStartDragging = async (): Promise<void> => {
-  if (!isTauriRuntime()) return
-  await invokeCmd('engine_window_start_dragging')
-}
-
-export const engineWindowSetFullscreen = async (
+export async function engineWindowSetFullscreen(
   fullscreen: boolean
-): Promise<void> => {
+): Promise<void> {
   if (!isTauriRuntime()) return
-  await invokeCmd('engine_window_set_fullscreen', { fullscreen })
+  await invokeTauri('engine_window_set_fullscreen', { fullscreen })
 }
 
-export const listenPlaybackState = (
-  cb: (state: PlaybackStateSnapshot) => void
-): (() => void) => {
+export async function engineReadFileBytes(path: string): Promise<Uint8Array> {
+  const raw = await invokeTauri<number[]>('engine_read_file_bytes', { path })
+  return new Uint8Array(raw)
+}
+
+export function listenPlaybackState(
+  handler: (snapshot: PlaybackStateSnapshot) => void
+): () => void {
   if (!isTauriRuntime()) return () => undefined
+  let active = true
   let unlisten: (() => void) | null = null
-  let cancelled = false
-  void import('@tauri-apps/api/event')
-    .then(async ({ listen }) => {
-      const fn = await listen<PlaybackStateSnapshot>('playback-state', (e) => {
-        cb(e.payload)
-      })
-      if (cancelled) fn()
-      else unlisten = fn
+  void import('@tauri-apps/api/event').then(async ({ listen }) => {
+    const fn = await listen<PlaybackStateSnapshot>('playback-state', (ev) => {
+      if (active) handler(ev.payload)
     })
-    .catch(() => undefined)
+    if (active) unlisten = fn
+    else fn()
+  })
   return () => {
-    cancelled = true
+    active = false
     unlisten?.()
   }
 }
 
-export const listenGpuTelemetry = (
-  cb: (telemetry: PipelineTelemetry) => void
-): (() => void) => {
+export function listenGpuTelemetry(
+  handler: (telemetry: PipelineTelemetry) => void
+): () => void {
   if (!isTauriRuntime()) return () => undefined
+  let active = true
   let unlisten: (() => void) | null = null
-  let cancelled = false
-  void import('@tauri-apps/api/event')
-    .then(async ({ listen }) => {
-      const fn = await listen<PipelineTelemetry>('gpu-telemetry', (e) => {
-        cb(e.payload)
-      })
-      if (cancelled) fn()
-      else unlisten = fn
+  void import('@tauri-apps/api/event').then(async ({ listen }) => {
+    const fn = await listen<PipelineTelemetry>('gpu-telemetry', (ev) => {
+      if (active) handler(ev.payload)
     })
-    .catch(() => undefined)
+    if (active) unlisten = fn
+    else fn()
+  })
   return () => {
-    cancelled = true
+    active = false
     unlisten?.()
-  }
-}
-
-export const listenDragDrop = (
-  cb: (payload: DragDropEventPayload) => void
-): (() => void) => {
-  if (!isTauriRuntime()) return () => undefined
-  let unlisten: (() => void) | null = null
-  let cancelled = false
-  void import('@tauri-apps/api/webview')
-    .then(async ({ getCurrentWebview }) => {
-      const fn = await getCurrentWebview().onDragDropEvent((event) => {
-        const p = event.payload
-        if (p.type === 'enter') cb({ type: 'enter', paths: p.paths })
-        else if (p.type === 'drop') cb({ type: 'drop', paths: p.paths })
-        else if (p.type === 'leave') cb({ type: 'leave' })
-        else cb({ type: 'over' })
-      })
-      if (cancelled) fn()
-      else unlisten = fn
-    })
-    .catch(() => undefined)
-  return () => {
-    cancelled = true
-    unlisten?.()
-  }
-}
-
-export const pickVideoFile = async (): Promise<string | null> => {
-  if (!isTauriRuntime()) return null
-  const { open } = await import('@tauri-apps/plugin-dialog')
-  const selected = await open({
-    title: '选择视频文件 · Open Video',
-    multiple: false,
-    filters: [
-      {
-        name: '视频文件 / Video',
-        extensions: ['mp4', 'mkv', 'webm', 'mov', 'm4v', 'avi', 'flv', 'ts'],
-      },
-      { name: '所有文件', extensions: ['*'] },
-    ],
-  })
-  return typeof selected === 'string' ? selected : null
-}
-
-export const pickDanmakuFile = async (): Promise<string | null> => {
-  if (!isTauriRuntime()) return null
-  const { open } = await import('@tauri-apps/plugin-dialog')
-  const selected = await open({
-    title: '加载弹幕文件 · Load Danmaku',
-    multiple: false,
-    filters: [
-      {
-        name: '弹幕文件 / Danmaku',
-        extensions: ['xml', 'json'],
-      },
-      { name: '所有文件', extensions: ['*'] },
-    ],
-  })
-  return typeof selected === 'string' ? selected : null
-}
-
-export const pickScreenshotSavePath = async (
-  defaultName = 'cuda-screenshot.png'
-): Promise<string | null> => {
-  if (!isTauriRuntime()) return null
-  const { save } = await import('@tauri-apps/plugin-dialog')
-  const selected = await save({
-    title: '保存截图 · Save Screenshot',
-    defaultPath: defaultName,
-    filters: [{ name: 'PNG Image', extensions: ['png'] }],
-  })
-  return typeof selected === 'string' ? selected : null
-}
-
-export const readLocalTextFile = async (path: string): Promise<string> => {
-  if (!isTauriRuntime()) {
-    throw new Error('Not running inside Tauri runtime')
-  }
-  const { readFile, readTextFile } = await import('@tauri-apps/plugin-fs')
-  try {
-    const bytes = await readFile(path)
-    return decodeTextBytes(bytes)
-  } catch {
-    try {
-      const text = await readTextFile(path)
-      if (typeof text === 'string' && text.length > 0) return text
-    } catch {
-      // fall through to Rust IPC fallback
-    }
-    const bytes = await invokeCmd<number[]>('engine_read_file_bytes', {
-      path,
-    })
-    return decodeTextBytes(new Uint8Array(bytes))
   }
 }

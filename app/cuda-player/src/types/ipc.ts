@@ -5,21 +5,38 @@ export type AiMode =
   | 'rife2x'
   | 'rifePlusSpan2x'
 
+export type SrMode =
+  | 'builtin-mode-a'
+  | 'builtin-mode-b'
+  | 'builtin-mode-c'
+  | 'builtin-mode-aa'
+  | 'builtin-mode-bb'
+  | 'builtin-mode-ca'
+
 export type SrQuality = 'fast' | 'balanced' | 'quality' | 'ultra'
 
-export type TargetScale = 'native' | 'x2' | 'x4' | '1080p' | '2k' | '4k'
+export type TargetScale =
+  | 'native'
+  | 'x2'
+  | 'x4'
+  | 'x8'
+  | '720p'
+  | '1080p'
+  | '2k'
+  | '4k'
 
+export type FiResolution = '480p' | '720p' | '1080p'
 export type FiMode = 'multiplier' | 'targetFps'
-
 export type FiMultiplier = 2 | 3 | 4
-
-export type FiTargetFps = 60 | 90 | 120 | 144
+export type FiTargetFps = 60 | 90 | 120 | 144 | 170
 
 export interface EnhanceConfig {
   srEnabled: boolean
+  srMode: SrMode
   srQuality: SrQuality
   targetScale: TargetScale
   fiEnabled: boolean
+  fiResolution: FiResolution
   fiMode: FiMode
   fiMultiplier: FiMultiplier
   fiTargetFps: FiTargetFps
@@ -32,6 +49,7 @@ export interface CompareConfig {
 
 export interface PlaybackStateSnapshot {
   playing: boolean
+  ended: boolean
   currentTime: number
   duration: number
   volume: number
@@ -39,6 +57,8 @@ export interface PlaybackStateSnapshot {
   rate: number
   videoWidth: number
   videoHeight: number
+  isHdr: boolean
+  hdrTransfer: string | null
   filePath: string | null
   fileName: string | null
   aiMode: AiMode
@@ -82,12 +102,6 @@ export interface RuntimeCheckResult {
   missing: string[]
 }
 
-export interface LaunchArgs {
-  videoPath: string | null
-  danmakuPath: string | null
-  muted: boolean
-}
-
 export interface ScreenshotResult {
   width: number
   height: number
@@ -95,80 +109,26 @@ export interface ScreenshotResult {
   copiedToClipboard: boolean
 }
 
-export interface SrQualityMeta {
-  id: SrQuality
-  label: string
-  hint: string
-  usesAi: boolean
+export interface LaunchArgs {
+  videoPath: string | null
+  danmakuPath: string | null
+  muted: boolean
 }
 
-export const SR_QUALITY_OPTIONS: readonly SrQualityMeta[] = [
-  {
-    id: 'fast',
-    label: '快速',
-    hint: 'CUDA Catmull-Rom 缩放 + 轻度边缘锐化 (<0.3ms)',
-    usesAi: false,
-  },
-  {
-    id: 'balanced',
-    label: '均衡',
-    hint: 'CUDA 动漫线条修复 + 强锐化（高帧率/4K 推荐）',
-    usesAi: false,
-  },
-  {
-    id: 'quality',
-    label: '高质',
-    hint: 'TensorRT FP16 AI 超分辨率 (sr_2x.onnx) + CUDA 缩放',
-    usesAi: true,
-  },
-  {
-    id: 'ultra',
-    label: '极致',
-    hint: 'TensorRT FP16 AI 超分 + 动漫线稿二次精锐化',
-    usesAi: true,
-  },
-] as const
-
-export interface TargetScaleMeta {
-  id: TargetScale
-  label: string
+export interface CapturedRgbaFrame {
+  width: number
+  height: number
+  upscaled: boolean
+  rgba: Uint8Array
 }
-
-export const TARGET_SCALE_OPTIONS: readonly TargetScaleMeta[] = [
-  { id: 'x2', label: '2×' },
-  { id: 'x4', label: '4×' },
-  { id: '1080p', label: '1080p' },
-  { id: '2k', label: '2K' },
-  { id: '4k', label: '4K' },
-  { id: 'native', label: '原生' },
-] as const
-
-export const FI_MULTIPLIER_OPTIONS: readonly FiMultiplier[] = [2, 3, 4] as const
-
-export const FI_TARGET_FPS_OPTIONS: readonly FiTargetFps[] = [
-  60, 90, 120, 144,
-] as const
-
-export const RATE_OPTIONS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] as const
-
-export const VIDEO_EXTENSIONS = new Set([
-  'mp4',
-  'mkv',
-  'webm',
-  'mov',
-  'm4v',
-  'avi',
-  'flv',
-  'ts',
-])
-
-export const DANMAKU_EXTENSIONS = new Set(['xml', 'json'])
 
 export const DEFAULT_ENHANCE_CONFIG: EnhanceConfig = {
   srEnabled: false,
-  srQuality: 'quality',
+  srMode: 'builtin-mode-a',
+  srQuality: 'balanced',
   targetScale: 'x2',
   fiEnabled: false,
+  fiResolution: '720p',
   fiMode: 'multiplier',
   fiMultiplier: 2,
   fiTargetFps: 60,
@@ -176,6 +136,7 @@ export const DEFAULT_ENHANCE_CONFIG: EnhanceConfig = {
 
 export const INITIAL_PLAYBACK_STATE: PlaybackStateSnapshot = {
   playing: false,
+  ended: false,
   currentTime: 0,
   duration: 0,
   volume: 1,
@@ -183,14 +144,13 @@ export const INITIAL_PLAYBACK_STATE: PlaybackStateSnapshot = {
   rate: 1,
   videoWidth: 0,
   videoHeight: 0,
+  isHdr: false,
+  hdrTransfer: null,
   filePath: null,
   fileName: null,
   aiMode: 'off',
   enhance: DEFAULT_ENHANCE_CONFIG,
-  compare: {
-    enabled: false,
-    splitRatio: 0.5,
-  },
+  compare: { enabled: false, splitRatio: 0.5 },
   error: null,
 }
 
@@ -205,7 +165,7 @@ export const INITIAL_TELEMETRY: PipelineTelemetry = {
   dupSkipPct: 0,
   vramUsedMb: 0,
   vramTotalMb: 0,
-  gpuName: 'NVIDIA CUDA GPU',
+  gpuName: 'NVIDIA CUDA',
   activeEp: 'CUDA Native',
   zeroCopy: true,
   outputWidth: 0,
@@ -213,13 +173,13 @@ export const INITIAL_TELEMETRY: PipelineTelemetry = {
 }
 
 export const INITIAL_RUNTIME_STATUS: RuntimeCheckResult = {
-  cudaReady: false,
-  nvdecReady: false,
-  nvrtcReady: false,
-  ortReady: false,
-  tensorrtReady: false,
-  srModelReady: false,
-  rifeModelReady: false,
+  cudaReady: true,
+  nvdecReady: true,
+  nvrtcReady: true,
+  ortReady: true,
+  tensorrtReady: true,
+  srModelReady: true,
+  rifeModelReady: true,
   gpuName: null,
   ortVersion: null,
   availableEps: [],
@@ -227,51 +187,4 @@ export const INITIAL_RUNTIME_STATUS: RuntimeCheckResult = {
   runtimeDir: '',
   modelsDir: '',
   missing: [],
-}
-
-export const qualityLabel = (q: SrQuality): string =>
-  SR_QUALITY_OPTIONS.find((item) => item.id === q)?.label ?? '高质'
-
-export const scaleLabel = (s: TargetScale): string =>
-  TARGET_SCALE_OPTIONS.find((item) => item.id === s)?.label ?? '2×'
-
-export const formatSrStatus = (cfg: EnhanceConfig): string => {
-  if (!cfg.srEnabled) return '关'
-  return `${scaleLabel(cfg.targetScale)} · ${qualityLabel(cfg.srQuality)}`
-}
-
-export const formatFiStatus = (cfg: EnhanceConfig): string => {
-  if (!cfg.fiEnabled) return '关'
-  return cfg.fiMode === 'multiplier'
-    ? `${cfg.fiMultiplier}×`
-    : `${cfg.fiTargetFps}fps`
-}
-
-export const isSrQualitySupported = (
-  quality: SrQuality,
-  runtime: RuntimeCheckResult,
-  checked: boolean
-): boolean => {
-  if (!checked) return true
-  if (quality === 'fast' || quality === 'balanced') return runtime.nvrtcReady
-  return runtime.nvrtcReady && runtime.ortReady && runtime.srModelReady
-}
-
-export const isRifeSupported = (
-  runtime: RuntimeCheckResult,
-  checked: boolean
-): boolean => {
-  if (!checked) return true
-  return runtime.nvrtcReady && runtime.ortReady && runtime.rifeModelReady
-}
-
-export const deriveLegacyAiMode = (cfg: EnhanceConfig): AiMode => {
-  const usesAiSr =
-    cfg.srEnabled && (cfg.srQuality === 'quality' || cfg.srQuality === 'ultra')
-  if (!cfg.srEnabled && !cfg.fiEnabled) return 'off'
-  if (!cfg.srEnabled && cfg.fiEnabled) return 'rife2x'
-  if (cfg.srEnabled && !cfg.fiEnabled) {
-    return usesAiSr ? 'span2x' : 'cudaSharpen2x'
-  }
-  return 'rifePlusSpan2x'
 }

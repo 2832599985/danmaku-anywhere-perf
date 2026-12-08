@@ -721,11 +721,11 @@ fn test_compare_split_nchw_f16_and_f32_divider() {
     stream.synchronize().expect("sync");
     let out = rgba_buf.download_to_vec().expect("download");
 
-    // Left = original decoded NV12, divider [319, 320] = white, right = enhanced NCHW (F16)
-    assert_rgba_near(&out, out_w, 100, 180, orig_color, 2);
+    // Left = enhanced NCHW (F16), divider [319, 320] = white, right = original decoded NV12
+    assert_rgba_near(&out, out_w, 100, 180, enh_color, 2);
     assert_rgba_near(&out, out_w, 319, 180, (255, 255, 255), 0);
     assert_rgba_near(&out, out_w, 320, 180, (255, 255, 255), 0);
-    assert_rgba_near(&out, out_w, 500, 180, enh_color, 2);
+    assert_rgba_near(&out, out_w, 500, 180, orig_color, 2);
 
     // Also verify F32 compare_split path
     let mut f32_host = vec![0.0f32; 3 * plane_elems];
@@ -754,10 +754,10 @@ fn test_compare_split_nchw_f16_and_f32_divider() {
         .expect("compare_split_f32");
     stream.synchronize().expect("sync f32");
     let out_f32 = rgba_buf.download_to_vec().expect("download f32");
-    assert_rgba_near(&out_f32, out_w, 100, 180, orig_color, 2);
+    assert_rgba_near(&out_f32, out_w, 100, 180, enh_color, 2);
     assert_rgba_near(&out_f32, out_w, 319, 180, (255, 255, 255), 0);
     assert_rgba_near(&out_f32, out_w, 320, 180, (255, 255, 255), 0);
-    assert_rgba_near(&out_f32, out_w, 500, 180, enh_color, 2);
+    assert_rgba_near(&out_f32, out_w, 500, 180, orig_color, 2);
 
     // Also verify P016 original with compare_split F16
     let orig_p016 = upload_p016_quadrants(
@@ -788,10 +788,10 @@ fn test_compare_split_nchw_f16_and_f32_divider() {
         .expect("compare_split_p016_f16");
     stream.synchronize().expect("sync p016");
     let out_p016 = rgba_buf.download_to_vec().expect("download p016");
-    assert_rgba_near(&out_p016, out_w, 100, 180, orig_color, 2);
+    assert_rgba_near(&out_p016, out_w, 100, 180, enh_color, 2);
     assert_rgba_near(&out_p016, out_w, 319, 180, (255, 255, 255), 0);
     assert_rgba_near(&out_p016, out_w, 320, 180, (255, 255, 255), 0);
-    assert_rgba_near(&out_p016, out_w, 500, 180, enh_color, 2);
+    assert_rgba_near(&out_p016, out_w, 500, 180, orig_color, 2);
 }
 
 #[test]

@@ -2,7 +2,7 @@ use crate::pipeline::{FrameStepMetrics, GpuVideoPipeline};
 use crate::types::ScreenshotResult;
 use cuda_core::CudaContext;
 use cuda_types::{
-    AiMode, CompareConfig, EnhanceConfig, PipelineTelemetry, PlaybackStateSnapshot,
+    AiMode, CompareConfig, EnhanceConfig, PipelineTelemetry, PixelFormat, PlaybackStateSnapshot,
 };
 use d3d11_present::{CapturedFrame, CudaD3D11Presenter};
 use nvdec::{AudioPacketDecoder, AudioPlayer, Demuxer, GpuFrame, MasterClock, NvdecConfig, NvdecDecoder};
@@ -22,6 +22,9 @@ enum EngineCmd {
     Open {
         path: String,
         reply: mpsc::SyncSender<Result<PlaybackStateSnapshot, String>>,
+    },
+    Close {
+        reply: mpsc::SyncSender<PlaybackStateSnapshot>,
     },
     Play {
         reply: mpsc::SyncSender<Result<PlaybackStateSnapshot, String>>,
@@ -43,6 +46,10 @@ enum EngineCmd {
     Wake,
     Screenshot {
         reply: mpsc::SyncSender<Result<CapturedFrame, String>>,
+    },
+    CaptureRgba {
+        want_original: bool,
+        reply: mpsc::SyncSender<Result<(u32, u32, bool, Vec<u8>), String>>,
     },
     Shutdown {
         reply: mpsc::SyncSender<()>,
@@ -99,6 +106,7 @@ impl PlaybackEngine {
 
         let state = Arc::new(RwLock::new(PlaybackStateSnapshot {
             playing: false,
+            ended: false,
             current_time: 0.0,
             duration: 0.0,
             volume: 1.0,
@@ -106,6 +114,8 @@ impl PlaybackEngine {
             rate: 1.0,
             video_width: 0,
             video_height: 0,
+            is_hdr: false,
+            hdr_transfer: None,
             file_path: None,
             file_name: None,
             ai_mode: AiMode::Off,
@@ -205,6 +215,29 @@ impl PlaybackEngine {
         reply_rx
             .recv()
             .map_err(|_| "playback engine aborted open".to_string())?
+    }
+
+    pub fn close(&self) -> Result<PlaybackStateSnapshot, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::Close { reply: reply_tx })
+            .map_err(|_| "playback engine shut down".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "playback engine aborted close".to_string())
+    }
+
+    pub fn capture_rgba(&self, want_original: bool) -> Result<(u32, u32, bool, Vec<u8>), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::CaptureRgba {
+                want_original,
+                reply: reply_tx,
+            })
+            .map_err(|_| "playback engine shut down".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "playback engine aborted capture_rgba".to_string())?
     }
 
     pub fn play(&self) -> Result<PlaybackStateSnapshot, String> {
@@ -765,6 +798,7 @@ fn playback_thread_main(
                 let snap = {
                     let mut st = state.write();
                     st.playing = false;
+                    st.ended = true;
                     st.current_time = st.duration;
                     st.clone()
                 };
@@ -929,6 +963,35 @@ fn handle_command(
             true
         }
 
+        EngineCmd::Close { reply } => {
+            if let Some(mut old) = media.take() {
+                old.drop_frames();
+            }
+            audio_player.pause();
+            audio_player.seek(0.0);
+            pipeline.reset_temporal();
+            pipeline.clear_black();
+            tracker.reset_counters();
+            let snap = {
+                let mut st = state.write();
+                st.playing = false;
+                st.ended = false;
+                st.current_time = 0.0;
+                st.duration = 0.0;
+                st.video_width = 0;
+                st.video_height = 0;
+                st.is_hdr = false;
+                st.hdr_transfer = None;
+                st.file_path = None;
+                st.file_name = None;
+                st.error = None;
+                st.clone()
+            };
+            let _ = app.emit(PLAYBACK_STATE_EVENT, &snap);
+            let _ = reply.send(snap);
+            true
+        }
+
         EngineCmd::Play { reply } => {
             let res = handle_play_pause(
                 true,
@@ -1044,6 +1107,16 @@ fn handle_command(
             false
         }
 
+        EngineCmd::CaptureRgba {
+            want_original,
+            reply,
+        } => {
+            let sr_enabled = shared.enhance.lock().sr_enabled;
+            let frame_ref = media.as_ref().and_then(|m| m.current_frame.as_deref());
+            let _ = reply.send(pipeline.capture_frame_rgba(want_original, frame_ref, sr_enabled));
+            false
+        }
+
         EngineCmd::Shutdown { reply } => {
             *exit_requested = true;
             let _ = reply.send(());
@@ -1141,11 +1214,22 @@ fn open_media_file(
     shared.clock.seek(0.0);
     audio_player.play();
 
+    let is_hdr = active
+        .current_frame
+        .as_ref()
+        .is_some_and(|f| f.format == PixelFormat::P016);
+    let hdr_transfer = if is_hdr {
+        Some("pq".to_string())
+    } else {
+        None
+    };
+
     *media_slot = Some(active);
 
     let snap = {
         let mut st = state.write();
         st.playing = true;
+        st.ended = false;
         st.current_time = 0.0;
         st.duration = duration;
         st.volume = shared.clock.volume();
@@ -1153,6 +1237,8 @@ fn open_media_file(
         st.rate = shared.clock.rate();
         st.video_width = info.width;
         st.video_height = info.height;
+        st.is_hdr = is_hdr;
+        st.hdr_transfer = hdr_transfer;
         st.file_path = Some(path.to_string());
         st.file_name = file_name;
         st.ai_mode = mode;
@@ -1340,6 +1426,7 @@ fn sync_state_snapshot(
 ) -> PlaybackStateSnapshot {
     let mut st = state.write();
     st.playing = shared.clock.is_playing();
+    st.ended = media.is_some_and(|m| m.at_eof);
     st.volume = shared.clock.volume();
     st.muted = shared.clock.is_muted();
     st.rate = shared.clock.rate();

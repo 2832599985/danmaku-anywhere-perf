@@ -4,8 +4,8 @@ use cuda_core::{
     CudaEvent, CudaFunction, CudaModule, CudaStream, FrameDiffThresholds, VideoCudaKernels,
 };
 use cuda_types::{
-    AiMode, CompareConfig, CuDevicePtr, DecodedGpuFrame, EnhanceConfig, FrameDiffStats, SrQuality,
-    TensorDtype,
+    AiMode, CompareConfig, CuDevicePtr, DecodedGpuFrame, EnhanceConfig, FiResolution,
+    FrameDiffStats, SrMode, SrQuality, TensorDtype,
 };
 use d3d11_present::{CapturedFrame, CudaD3D11Presenter};
 use std::ffi::c_void;
@@ -34,7 +34,7 @@ extern "C" __global__ void compare_split_rgba8(
         row[dx] = white;
         return;
     }
-    if (dx < split_x && orig_rgba != dst_rgba) {
+    if (dx >= split_x && orig_rgba != dst_rgba) {
         const uchar4* orig_row = (const uchar4*)(orig_rgba + (size_t)dy * pitch_bytes);
         row[dx] = orig_row[dx];
     }
@@ -51,6 +51,7 @@ enum CachedNchwBuf {
 #[derive(Debug, Clone)]
 struct CachedNchwRender {
     sr_enabled: bool,
+    sr_mode: SrMode,
     sr_quality: SrQuality,
     out_w: u32,
     out_h: u32,
@@ -81,8 +82,8 @@ pub struct FrameStepMetrics {
     pub interrupted: bool,
 }
 
-fn cuda_sharpen_for_quality(quality: SrQuality) -> AnimeSharpenConfig {
-    match quality {
+fn cuda_sharpen_for_enhance(quality: SrQuality, mode: SrMode) -> AnimeSharpenConfig {
+    let base = match quality {
         SrQuality::Fast => AnimeSharpenConfig {
             sharpen_strength: 0.38,
             line_darken: 0.14,
@@ -99,6 +100,18 @@ fn cuda_sharpen_for_quality(quality: SrQuality) -> AnimeSharpenConfig {
             sharpen_strength: 0.36,
             line_darken: 0.14,
         },
+    };
+    let (s_mul, d_mul) = match mode {
+        SrMode::A => (1.0, 1.0),
+        SrMode::B => (0.82, 0.72),
+        SrMode::C => (0.65, 0.45),
+        SrMode::Aa => (1.22, 1.25),
+        SrMode::Bb => (0.92, 0.85),
+        SrMode::Ca => (1.12, 1.18),
+    };
+    AnimeSharpenConfig {
+        sharpen_strength: (base.sharpen_strength * s_mul).clamp(0.0, 1.5),
+        line_darken: (base.line_darken * d_mul).clamp(0.0, 0.6),
     }
 }
 
@@ -286,6 +299,48 @@ impl GpuVideoPipeline {
             .map_err(|e| format!("GPU screenshot failed: {e}"))
     }
 
+    /// Captures either the currently presented (possibly upscaled) video frame or the clean
+    /// original decoded NV12/P016 frame directly from CUDA VRAM into tightly packed RGBA8 bytes.
+    pub fn capture_frame_rgba(
+        &mut self,
+        want_original: bool,
+        current_frame: Option<&DecodedGpuFrame>,
+        sr_enabled: bool,
+    ) -> Result<(u32, u32, bool, Vec<u8>), String> {
+        if want_original {
+            if let Some(decoded) = current_frame {
+                let w = decoded.width.max(1);
+                let h = decoded.height.max(1);
+                let pitch = w * 4;
+                let needed = (pitch as usize) * (h as usize);
+                self.ctx.make_current().map_err(|e| e.to_string())?;
+                self.rgba_orig_buf
+                    .ensure_size(needed)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .decoded_to_rgba8(
+                        decoded,
+                        self.rgba_orig_buf.ptr(),
+                        pitch,
+                        w,
+                        h,
+                        self.stream.handle(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.stream.synchronize().map_err(|e| e.to_string())?;
+                let bytes = self
+                    .rgba_orig_buf
+                    .download_to_vec()
+                    .map_err(|e| e.to_string())?;
+                return Ok((w, h, false, bytes[..needed].to_vec()));
+            }
+        }
+        let frame = self.capture_screenshot()?;
+        let upscaled = sr_enabled
+            || current_frame.is_some_and(|d| frame.width > d.width || frame.height > d.height);
+        Ok((frame.width, frame.height, upscaled, frame.rgba))
+    }
+
     pub fn reset_temporal(&mut self) {
         self.has_prev_rife = false;
         self.prev_rife_dims = None;
@@ -412,6 +467,7 @@ impl GpuVideoPipeline {
 
         if let Some(cached) = self.cached_render.clone() {
             if cached.sr_enabled == eff.sr_enabled
+                && cached.sr_mode == eff.sr_mode
                 && cached.sr_quality == eff.sr_quality
                 && cached.out_w == out_w
                 && cached.out_h == out_h
@@ -682,7 +738,7 @@ impl GpuVideoPipeline {
                         pitch,
                         out_w,
                         out_h,
-                        cuda_sharpen_for_quality(eff.sr_quality),
+                        cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode),
                         stream,
                     )
                     .map_err(|e| e.to_string())?;
@@ -833,7 +889,7 @@ impl GpuVideoPipeline {
                 )
                 .map_err(|e| format!("SR inference failed: {e}"))?;
             let sr_ep = sr_stats.active_ep.to_string();
-            let sharpen = cuda_sharpen_for_quality(eff.sr_quality);
+            let sharpen = cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode);
 
             self.ev2.record(stream).map_err(|e| e.to_string())?;
             self.postprocess_nchw_to_rgba_scaled(
@@ -858,6 +914,7 @@ impl GpuVideoPipeline {
 
             self.cached_render = Some(CachedNchwRender {
                 sr_enabled: eff.sr_enabled,
+                sr_mode: eff.sr_mode,
                 sr_quality: eff.sr_quality,
                 out_w,
                 out_h,
@@ -927,7 +984,7 @@ impl GpuVideoPipeline {
         // -------------------------------------------------------------------
         let use_ai_sr = eff.uses_ai_sr();
         let post_sharpen = if eff.sr_enabled {
-            cuda_sharpen_for_quality(eff.sr_quality)
+            cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode)
         } else {
             AnimeSharpenConfig {
                 sharpen_strength: 0.0,
@@ -951,8 +1008,18 @@ impl GpuVideoPipeline {
                 .rife_runner
                 .as_ref()
                 .ok_or_else(|| "RifeRunner not initialized".to_string())?;
-            // Protect 8 GB VRAM: cap RIFE optical-flow height to <=720p when chaining AI SR or >=3x on >1080p.
-            let max_rife_h = if use_ai_sr { 720u32 } else { 1080u32 };
+            // Honor user's interpolation resolution cap (480p / 720p / 1080p); when chaining
+            // TensorRT AI SR on 8 GB VRAM, keep RIFE optical flow <= 720p to prevent OOM.
+            let requested_rife_h = match eff.fi_resolution {
+                FiResolution::P480 => 480u32,
+                FiResolution::P720 => 720u32,
+                FiResolution::P1080 => 1080u32,
+            };
+            let max_rife_h = if use_ai_sr {
+                requested_rife_h.min(720)
+            } else {
+                requested_rife_h
+            };
             let (pw_content, ph_content) = if decoded.height > max_rife_h {
                 let scaled_w =
                     ((decoded.width as f64 * (max_rife_h as f64) / decoded.height as f64).round()
@@ -1569,6 +1636,7 @@ impl GpuVideoPipeline {
         );
         self.cached_render = Some(CachedNchwRender {
             sr_enabled: eff.sr_enabled,
+            sr_mode: eff.sr_mode,
             sr_quality: eff.sr_quality,
             out_w,
             out_h,
