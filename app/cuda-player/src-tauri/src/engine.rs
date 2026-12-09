@@ -1139,6 +1139,7 @@ struct TelemetryTracker {
     rife_ms: f32,
     sr_ms: f32,
     present_ms: f32,
+    frames_per_step: f32,
     rife_pairs_total: u64,
     rife_dup_skipped: u64,
     last_state_emit: Instant,
@@ -1155,6 +1156,7 @@ impl TelemetryTracker {
             rife_ms: 0.0,
             sr_ms: 0.0,
             present_ms: 0.0,
+            frames_per_step: 0.0,
             rife_pairs_total: 0,
             rife_dup_skipped: 0,
             last_state_emit: now,
@@ -1164,6 +1166,7 @@ impl TelemetryTracker {
 
     fn reset_counters(&mut self) {
         self.presented_times.clear();
+        self.frames_per_step = 0.0;
         self.rife_pairs_total = 0;
         self.rife_dup_skipped = 0;
     }
@@ -1188,13 +1191,18 @@ impl TelemetryTracker {
         } else {
             0.0
         };
-        self.sr_ms = if enhance.uses_ai_sr() {
+        self.sr_ms = if enhance.uses_ai_sr() && !m.active_ep.contains("(SR auto)") {
             smooth(self.sr_ms, m.sr_ms)
         } else {
             0.0
         };
         if m.frames_presented > 0 {
             self.present_ms = smooth(self.present_ms, m.present_ms / (m.frames_presented as f32));
+            if enhance.fi_enabled {
+                self.frames_per_step = smooth(self.frames_per_step, m.frames_presented as f32);
+            } else {
+                self.frames_per_step = 0.0;
+            }
             let now = Instant::now();
             for _ in 0..m.frames_presented {
                 self.presented_times.push_back(now);
@@ -1211,6 +1219,7 @@ impl TelemetryTracker {
 
     fn record_paused_redraw(&mut self, m: &FrameStepMetrics, enhance: EnhanceConfig) {
         self.cuda_pre_ms = smooth(self.cuda_pre_ms, m.cuda_pre_ms);
+        self.frames_per_step = 0.0;
         if !enhance.uses_ai_sr() {
             self.sr_ms = 0.0;
         } else if m.sr_ms > 0.0 {
@@ -1269,18 +1278,24 @@ impl TelemetryTracker {
             0.0
         };
 
+        let frame_div = if playing && enhance.fi_enabled {
+            self.frames_per_step.max(1.0)
+        } else {
+            1.0
+        };
+
         let mut tel = telemetry_lock.write();
         tel.fps = fps;
         tel.source_fps = source_fps;
-        tel.nvdec_ms = self.nvdec_ms;
-        tel.cuda_pre_ms = self.cuda_pre_ms;
+        tel.nvdec_ms = self.nvdec_ms / frame_div;
+        tel.cuda_pre_ms = self.cuda_pre_ms / frame_div;
         tel.rife_ms = if enhance.fi_enabled {
-            self.rife_ms
+            self.rife_ms / frame_div
         } else {
             0.0
         };
         tel.sr_ms = if enhance.uses_ai_sr() {
-            self.sr_ms
+            self.sr_ms / frame_div
         } else {
             0.0
         };
@@ -1552,19 +1567,22 @@ fn playback_thread_main(
             should_allow_rife_at_pts(next_frame.pts_us, clock_pos_us, dropped_frames, rate_f64);
         let mut interrupt_cmd: Option<EngineCmd> = None;
         let src_fps = m.media_info.fps as f32;
+        let frame_budget_us =
+            ((next_frame.duration_us.max(16_667) as f64) / rate_f64).round() as i64;
 
         let fence_pair = m.take_fence_pair(&pipeline);
         if let Ok((ref start_ev, _)) = fence_pair {
             let _ = pipeline.record_stream_event(start_ev);
         }
 
-        let step_res = pipeline.process_and_present_enhance_paced(
+        let step_res = pipeline.process_and_present_enhance_budgeted(
             &next_frame,
             enhance,
             src_fps,
             compare,
             0,
             allow_rife,
+            Some(frame_budget_us),
             |target_pts_us, is_subframe, wait_until_due| {
                 pace_frame_or_subframe(
                     &shared,
@@ -2844,6 +2862,70 @@ mod tests {
 
         let seek_eof = worker.seek(info.duration_us.saturating_add(5_000_000)).expect("seek eof");
         assert!(seek_eof.chosen.is_some());
+    }
+
+    #[test]
+    fn telemetry_tracker_normalizes_fi_per_frame_and_clears_sr_auto() {
+        let mut tracker = TelemetryTracker::new();
+        let mut enhance = EnhanceConfig::default();
+        enhance.sr_enabled = true;
+        enhance.sr_quality = cuda_types::SrQuality::Quality;
+        enhance.fi_enabled = true;
+        enhance.fi_multiplier = 3;
+
+        tracker.record_nvdec(4.2);
+        tracker.record_step(
+            &FrameStepMetrics {
+                cuda_pre_ms: 9.0,
+                rife_ms: 6.0,
+                sr_ms: 21.0,
+                present_ms: 1.2,
+                total_gpu_ms: 36.0,
+                output_width: 3840,
+                output_height: 2160,
+                active_ep: "TensorRT FP16 · 3× FI".into(),
+                frames_presented: 3,
+                dup_skipped: false,
+                scene_cut_bypassed: false,
+                interrupted: false,
+            },
+            enhance,
+        );
+        assert!((tracker.frames_per_step - 3.0).abs() < 1e-5);
+        assert!((tracker.sr_ms - 21.0).abs() < 1e-5);
+
+        if let Ok(pipeline) = GpuVideoPipeline::new_offscreen(640, 360) {
+            let tel_lock = RwLock::new(PipelineTelemetry::default());
+            let snap_playing = tracker.sync_snapshot(&tel_lock, &pipeline, 24.0, true, enhance);
+            assert!((snap_playing.nvdec_ms - 1.4).abs() < 1e-4);
+            assert!((snap_playing.cuda_pre_ms - 3.0).abs() < 1e-4);
+            assert!((snap_playing.rife_ms - 2.0).abs() < 1e-4);
+            assert!((snap_playing.sr_ms - 7.0).abs() < 1e-4);
+            assert!((snap_playing.present_ms - 0.4).abs() < 1e-4);
+
+            let snap_paused = tracker.sync_snapshot(&tel_lock, &pipeline, 24.0, false, enhance);
+            assert!((snap_paused.sr_ms - 21.0).abs() < 1e-4);
+        }
+
+        // Switching into (SR auto) overload adaptation must clear stale sr_ms immediately.
+        tracker.record_step(
+            &FrameStepMetrics {
+                cuda_pre_ms: 12.0,
+                rife_ms: 6.0,
+                sr_ms: 0.0,
+                present_ms: 1.2,
+                total_gpu_ms: 18.0,
+                output_width: 3840,
+                output_height: 2160,
+                active_ep: "TensorRT FP16 · Anime4K Mode A · 3× FI (SR auto)".into(),
+                frames_presented: 3,
+                dup_skipped: false,
+                scene_cut_bypassed: false,
+                interrupted: false,
+            },
+            enhance,
+        );
+        assert_eq!(tracker.sr_ms, 0.0);
     }
 }
 

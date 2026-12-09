@@ -1442,9 +1442,14 @@ extern "C" __global__ void nchw_resize_sharpen_rgba8(
     unsigned int out_w, unsigned int out_h,
     float sharpen_strength, float line_darken
 ) {
-    unsigned int dx = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int dy = blockIdx.y * blockDim.y + threadIdx.y;
-    if (dx >= out_w || dy >= out_h) return;
+    // Coalesced [32, 8, 1] shared tile eliminates 48 redundant global NCHW reads per pixel.
+    __shared__ float s_r[14][52];
+    __shared__ float s_g[14][52];
+    __shared__ float s_b[14][52];
+
+    unsigned int dx = blockIdx.x * 32u + threadIdx.x;
+    unsigned int dy = blockIdx.y * 8u + threadIdx.y;
+    int tid = (int)threadIdx.y * 32 + (int)threadIdx.x;
 
     unsigned int plane_stride = tensor_w * tensor_h;
     int r_ch = is_bgr ? 2 : 0;
@@ -1454,6 +1459,7 @@ extern "C" __global__ void nchw_resize_sharpen_rgba8(
     int ch = (int)content_h;
 
     if (content_w == out_w && content_h == out_h && sharpen_strength <= 1e-5f && line_darken <= 1e-5f) {
+        if (dx >= out_w || dy >= out_h) return;
         float r = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, r_ch, (int)dx, (int)dy, cw, ch);
         float g = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, g_ch, (int)dx, (int)dy, cw, ch);
         float b = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, b_ch, (int)dx, (int)dy, cw, ch);
@@ -1464,6 +1470,7 @@ extern "C" __global__ void nchw_resize_sharpen_rgba8(
     float scale_x = (float)content_w / (float)out_w;
     float scale_y = (float)content_h / (float)out_h;
     if (scale_x > 1.05f || scale_y > 1.05f) {
+        if (dx >= out_w || dy >= out_h) return;
         int taps_x = (int)(scale_x + 0.99f);
         int taps_y = (int)(scale_y + 0.99f);
         if (taps_x < 1) taps_x = 1;
@@ -1500,6 +1507,38 @@ extern "C" __global__ void nchw_resize_sharpen_rgba8(
         return;
     }
 
+    int ix_min = dev_floor_i(((float)(blockIdx.x * 32u) + 0.5f) * scale_x - 0.5f) - 1;
+    int iy_min = dev_floor_i(((float)(blockIdx.y * 8u) + 0.5f) * scale_y - 0.5f) - 1;
+    int ix_max = dev_floor_i(((float)((blockIdx.x + 1u) * 32u - 1u) + 0.5f) * scale_x - 0.5f) + 2;
+    int iy_max = dev_floor_i(((float)((blockIdx.y + 1u) * 8u - 1u) + 0.5f) * scale_y - 0.5f) + 2;
+    int span_w = ix_max - ix_min + 1;
+    int span_h = iy_max - iy_min + 1;
+    bool use_shared = (span_w > 0 && span_w <= 52 && span_h > 0 && span_h <= 14);
+    if (use_shared) {
+        int total = span_w * span_h;
+        for (int i = tid; i < total; i += 256) {
+            int ly = i / span_w;
+            int lx = i % span_w;
+            int sx_i = dev_clamp_i(ix_min + lx, 0, cw - 1);
+            int sy_i = dev_clamp_i(iy_min + ly, 0, ch - 1);
+            size_t off_base = (size_t)sy_i * tensor_w + (unsigned int)sx_i;
+            if (is_f16) {
+                const unsigned short* src16 = (const unsigned short*)src_nchw;
+                s_r[ly][lx] = f16_to_f32(src16[(size_t)r_ch * plane_stride + off_base]);
+                s_g[ly][lx] = f16_to_f32(src16[(size_t)plane_stride + off_base]);
+                s_b[ly][lx] = f16_to_f32(src16[(size_t)b_ch * plane_stride + off_base]);
+            } else {
+                const float* src32 = (const float*)src_nchw;
+                s_r[ly][lx] = src32[(size_t)r_ch * plane_stride + off_base];
+                s_g[ly][lx] = src32[(size_t)plane_stride + off_base];
+                s_b[ly][lx] = src32[(size_t)b_ch * plane_stride + off_base];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (dx >= out_w || dy >= out_h) return;
+
     float sx = ((float)dx + 0.5f) * scale_x - 0.5f;
     float sy = ((float)dy + 0.5f) * scale_y - 0.5f;
     int ix = dev_floor_i(sx);
@@ -1507,34 +1546,73 @@ extern "C" __global__ void nchw_resize_sharpen_rgba8(
     float tx = sx - (float)ix;
     float ty = sy - (float)iy;
 
-    float rgb[3];
-    float y_patch[4][4];
-    int channels[3] = { r_ch, g_ch, b_ch };
+    float t2x = tx * tx, t3x = t2x * tx;
+    float wx[4] = {
+        -0.5f * tx + t2x - 0.5f * t3x,
+        1.0f - 2.5f * t2x + 1.5f * t3x,
+        0.5f * tx + 2.0f * t2x - 1.5f * t3x,
+        -0.5f * t2x + 0.5f * t3x
+    };
+    float t2y = ty * ty, t3y = t2y * ty;
+    float wy[4] = {
+        -0.5f * ty + t2y - 0.5f * t3y,
+        1.0f - 2.5f * t2y + 1.5f * t3y,
+        0.5f * ty + 2.0f * t2y - 1.5f * t3y,
+        -0.5f * t2y + 0.5f * t3y
+    };
 
-    for (int ch_i = 0; ch_i < 3; ++ch_i) {
-        float p[4][4];
-        for (int r = 0; r < 4; ++r) {
-            int py = iy - 1 + r;
-            for (int c = 0; c < 4; ++c) {
+    float vr = 0.0f, vg = 0.0f, vb = 0.0f;
+    float min_r = 1e9f, max_r = -1e9f;
+    float min_g = 1e9f, max_g = -1e9f;
+    float min_b = 1e9f, max_b = -1e9f;
+    float y_patch[4][4];
+    int lx0 = ix - 1 - ix_min;
+    int ly0 = iy - 1 - iy_min;
+    bool need_y = (sharpen_strength > 1e-5f || line_darken > 1e-5f);
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float rr = 0.0f, gg = 0.0f, bb = 0.0f;
+        int py = iy - 1 + r;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float pr, pg, pb;
+            if (use_shared) {
+                pr = s_r[ly0 + r][lx0 + c];
+                pg = s_g[ly0 + r][lx0 + c];
+                pb = s_b[ly0 + r][lx0 + c];
+            } else {
                 int px = ix - 1 + c;
-                float val = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, channels[ch_i], px, py, cw, ch);
-                p[r][c] = val;
-                if (ch_i == 0) y_patch[r][c] = 0.2126f * val;
-                else if (ch_i == 1) y_patch[r][c] += 0.7152f * val;
-                else y_patch[r][c] += 0.0722f * val;
+                pr = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, r_ch, px, py, cw, ch);
+                pg = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, g_ch, px, py, cw, ch);
+                pb = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, b_ch, px, py, cw, ch);
+            }
+            if (need_y) {
+                y_patch[r][c] = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb;
+            }
+            float w = wx[c];
+            rr += w * pr;
+            gg += w * pg;
+            bb += w * pb;
+            if ((r == 1 || r == 2) && (c == 1 || c == 2)) {
+                min_r = dev_minf(min_r, pr); max_r = dev_maxf(max_r, pr);
+                min_g = dev_minf(min_g, pg); max_g = dev_maxf(max_g, pg);
+                min_b = dev_minf(min_b, pb); max_b = dev_maxf(max_b, pb);
             }
         }
-        float row0 = catmull_rom_4(p[0][0], p[0][1], p[0][2], p[0][3], tx);
-        float row1 = catmull_rom_4(p[1][0], p[1][1], p[1][2], p[1][3], tx);
-        float row2 = catmull_rom_4(p[2][0], p[2][1], p[2][2], p[2][3], tx);
-        float row3 = catmull_rom_4(p[3][0], p[3][1], p[3][2], p[3][3], tx);
-        float v = catmull_rom_4(row0, row1, row2, row3, ty);
-        float lmin = dev_minf(dev_minf(p[1][1], p[1][2]), dev_minf(p[2][1], p[2][2]));
-        float lmax = dev_maxf(dev_maxf(p[1][1], p[1][2]), dev_maxf(p[2][1], p[2][2]));
-        rgb[ch_i] = dev_clamp01(dev_clamp(v, lmin - 0.02f, lmax + 0.02f));
+        float wrow = wy[r];
+        vr += wrow * rr;
+        vg += wrow * gg;
+        vb += wrow * bb;
     }
 
-    if (sharpen_strength > 1e-5f || line_darken > 1e-5f) {
+    float rgb[3] = {
+        dev_clamp01(dev_clamp(vr, min_r - 0.02f, max_r + 0.02f)),
+        dev_clamp01(dev_clamp(vg, min_g - 0.02f, max_g + 0.02f)),
+        dev_clamp01(dev_clamp(vb, min_b - 0.02f, max_b + 0.02f))
+    };
+
+    if (need_y) {
         int cx = (tx >= 0.5f) ? 2 : 1;
         int cy = (ty >= 0.5f) ? 2 : 1;
         float yc = y_patch[cy][cx];

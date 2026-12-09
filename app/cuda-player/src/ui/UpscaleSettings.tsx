@@ -134,13 +134,15 @@ export const UpscaleSettings = () => {
       upscale.performanceTier === 'ultra')
   const srFallbackCaption = !wantsAiSr
     ? null
-    : cudaTelemetry?.activeEp.includes('SR fallback')
-      ? 'TensorRT / ORT 超分已回退到 CUDA Anime4K · SR Fallback'
-      : cudaRuntime && !cudaRuntime.ortReady
-        ? 'ONNX Runtime 未就绪，高画质档位将回退到 CUDA Anime4K · ORT Missing'
-        : cudaRuntime && !cudaRuntime.srModelReady
-          ? 'AI 超分模型未就绪，高画质档位将回退到 CUDA Anime4K · Model Missing'
-          : null
+    : cudaTelemetry?.activeEp.includes('(SR auto)')
+      ? 'TensorRT AI 超分超出当前补帧帧率预算，已自动切换为 CUDA Anime4K CNN 保流畅 · Auto Balanced'
+      : cudaTelemetry?.activeEp.includes('SR fallback')
+        ? 'TensorRT / ORT 超分已回退到 CUDA Anime4K · SR Fallback'
+        : cudaRuntime && !cudaRuntime.ortReady
+          ? 'ONNX Runtime 未就绪，高画质档位将回退到 CUDA Anime4K · ORT Missing'
+          : cudaRuntime && !cudaRuntime.srModelReady
+            ? 'AI 超分模型未就绪，高画质档位将回退到 CUDA Anime4K · Model Missing'
+            : null
 
   // Preset detection
   const presets: {

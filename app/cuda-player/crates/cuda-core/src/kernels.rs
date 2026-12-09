@@ -1234,8 +1234,8 @@ impl VideoCudaKernels {
 
         unsafe {
             self.fn_nchw_resize_sharpen.launch(
-                grid_2d(out_w, out_h),
-                [BLOCK_X, BLOCK_Y, 1],
+                grid_vec_px(out_w, out_h, 1),
+                [VEC_BLOCK_X, VEC_BLOCK_Y, 1],
                 0,
                 stream,
                 &mut params,
