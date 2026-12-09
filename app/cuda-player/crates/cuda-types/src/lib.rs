@@ -206,11 +206,15 @@ pub enum TargetScale {
 pub enum FiResolution {
     #[serde(rename = "480p")]
     P480,
-    #[default]
     #[serde(rename = "720p")]
     P720,
+    #[default]
     #[serde(rename = "1080p")]
     P1080,
+    #[serde(rename = "2k", alias = "1440p")]
+    P1440,
+    #[serde(rename = "4k", alias = "2160p")]
+    P2160,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -248,7 +252,7 @@ impl Default for EnhanceConfig {
             sr_quality: SrQuality::Balanced,
             target_scale: TargetScale::X2,
             fi_enabled: false,
-            fi_resolution: FiResolution::P720,
+            fi_resolution: FiResolution::P1080,
             fi_mode: FiMode::Multiplier,
             fi_multiplier: 2,
             fi_target_fps: 60,
@@ -353,6 +357,7 @@ impl EnhanceConfig {
             AiMode::Rife2x => Self {
                 sr_enabled: false,
                 fi_enabled: true,
+                fi_resolution: FiResolution::P720,
                 fi_mode: FiMode::Multiplier,
                 fi_multiplier: 2,
                 ..Self::default()
@@ -362,6 +367,7 @@ impl EnhanceConfig {
                 sr_quality: SrQuality::Quality,
                 target_scale: TargetScale::X2,
                 fi_enabled: true,
+                fi_resolution: FiResolution::P720,
                 fi_mode: FiMode::Multiplier,
                 fi_multiplier: 2,
                 ..Self::default()
@@ -622,6 +628,8 @@ mod tests {
         assert_eq!(cfg.resolve_output_dims(640, 360), (2560, 1440));
         cfg.target_scale = TargetScale::P2160;
         assert_eq!(cfg.resolve_output_dims(640, 360), (3840, 2160));
+        cfg.fi_resolution = FiResolution::P1440;
+        assert_ne!(cfg.fi_resolution, FiResolution::P2160);
         assert_eq!(cfg.resolve_fi_multiplier(24.0), 4);
         cfg.fi_mode = FiMode::TargetFps;
         cfg.fi_target_fps = 60;

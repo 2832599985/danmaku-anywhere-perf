@@ -80,9 +80,27 @@ pub(crate) fn apply_default_sr_trt_profile(
     config.trt_profile_max_shapes = Some(format!("{input_name}:1x3x1088x1920"));
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RifeProfileTier {
+    /// Default TensorRT dynamic profile up to 1080p (`1920x1088`), using the primary TRT cache.
+    #[default]
+    Fhd1080,
+    /// High-resolution TensorRT dynamic profile up to 4K UHD (`3840x2176`), using `trt-cache/rife-4k`.
+    Uhd4k,
+}
+
+#[cfg(test)]
 pub(crate) fn apply_default_rife_trt_profile(
     config: &mut SessionConfig,
     manifest_entry: Option<&ModelManifestEntry>,
+) {
+    apply_default_rife_trt_profile_for_tier(config, manifest_entry, RifeProfileTier::Fhd1080);
+}
+
+pub(crate) fn apply_default_rife_trt_profile_for_tier(
+    config: &mut SessionConfig,
+    manifest_entry: Option<&ModelManifestEntry>,
+    tier: RifeProfileTier,
 ) {
     if config.ep_policy == EpPolicy::CudaOnly || has_trt_profile_config(config) {
         return;
@@ -93,25 +111,32 @@ pub(crate) fn apply_default_rife_trt_profile(
     if entry.input_names.is_empty() {
         return;
     }
+    let (opt_hw, max_hw) = match tier {
+        RifeProfileTier::Fhd1080 => ("768x1280", "1088x1920"),
+        RifeProfileTier::Uhd4k => {
+            config.trt_cache_dir = config.trt_cache_dir.take().map(|d| d.join("rife-4k"));
+            ("1088x1920", "2176x3840")
+        }
+    };
     match entry.rife_layout {
         RifeInputLayout::Packed11Ch => {
             let name = &entry.input_names[0];
             config.trt_profile_min_shapes = Some(format!("{name}:1x11x64x64"));
-            config.trt_profile_opt_shapes = Some(format!("{name}:1x11x768x1280"));
-            config.trt_profile_max_shapes = Some(format!("{name}:1x11x1088x1920"));
+            config.trt_profile_opt_shapes = Some(format!("{name}:1x11x{opt_hw}"));
+            config.trt_profile_max_shapes = Some(format!("{name}:1x11x{max_hw}"));
         }
         RifeInputLayout::Concat6Ch if entry.input_names.len() == 1 => {
             let name = &entry.input_names[0];
             config.trt_profile_min_shapes = Some(format!("{name}:1x6x64x64"));
-            config.trt_profile_opt_shapes = Some(format!("{name}:1x6x768x1280"));
-            config.trt_profile_max_shapes = Some(format!("{name}:1x6x1088x1920"));
+            config.trt_profile_opt_shapes = Some(format!("{name}:1x6x{opt_hw}"));
+            config.trt_profile_max_shapes = Some(format!("{name}:1x6x{max_hw}"));
         }
         RifeInputLayout::Two3Ch if entry.input_names.len() == 2 => {
             let a = &entry.input_names[0];
             let b = &entry.input_names[1];
             config.trt_profile_min_shapes = Some(format!("{a}:1x3x64x64,{b}:1x3x64x64"));
-            config.trt_profile_opt_shapes = Some(format!("{a}:1x3x768x1280,{b}:1x3x768x1280"));
-            config.trt_profile_max_shapes = Some(format!("{a}:1x3x1088x1920,{b}:1x3x1088x1920"));
+            config.trt_profile_opt_shapes = Some(format!("{a}:1x3x{opt_hw},{b}:1x3x{opt_hw}"));
+            config.trt_profile_max_shapes = Some(format!("{a}:1x3x{max_hw},{b}:1x3x{max_hw}"));
         }
         _ => {}
     }
@@ -557,6 +582,7 @@ pub struct RifeRunner {
     align_multiple: u32,
     static_hw: Option<(u32, u32)>,
     default_stream: CuStreamHandle,
+    profile_tier: RifeProfileTier,
     current_layout: Option<RifeFrameLayout>,
     cached_timestep_key: Option<(u32, u32, u32)>,
     cached_packed11_hw: Option<(u32, u32)>,
@@ -565,23 +591,48 @@ pub struct RifeRunner {
 
 impl RifeRunner {
     pub fn load_default(stream: CuStreamHandle) -> Result<Self> {
-        Self::load_with_config(SessionConfig::with_stream(stream))
+        Self::load_for_profile(RifeProfileTier::Fhd1080, stream)
+    }
+
+    pub fn load_for_profile(tier: RifeProfileTier, stream: CuStreamHandle) -> Result<Self> {
+        Self::load_with_config_for_profile(tier, SessionConfig::with_stream(stream))
     }
 
     pub fn load_with_config(config: SessionConfig) -> Result<Self> {
+        Self::load_with_config_for_profile(RifeProfileTier::Fhd1080, config)
+    }
+
+    pub fn load_with_config_for_profile(
+        tier: RifeProfileTier,
+        config: SessionConfig,
+    ) -> Result<Self> {
         let manifest = ModelsManifest::load_default()?;
         let path = manifest.resolve_rife_path();
-        Self::from_path(&path, manifest.rife.as_ref(), config)
+        Self::from_path_for_profile(&path, manifest.rife.as_ref(), tier, config)
     }
 
     pub fn from_path(
         model_path: &Path,
         manifest_entry: Option<&ModelManifestEntry>,
+        config: SessionConfig,
+    ) -> Result<Self> {
+        Self::from_path_for_profile(
+            model_path,
+            manifest_entry,
+            RifeProfileTier::Fhd1080,
+            config,
+        )
+    }
+
+    pub fn from_path_for_profile(
+        model_path: &Path,
+        manifest_entry: Option<&ModelManifestEntry>,
+        tier: RifeProfileTier,
         mut config: SessionConfig,
     ) -> Result<Self> {
         let default_stream = config.stream;
         let driver = CudaDriver::global()?;
-        apply_default_rife_trt_profile(&mut config, manifest_entry);
+        apply_default_rife_trt_profile_for_tier(&mut config, manifest_entry, tier);
         let session = AdaptiveOrtSession::load(model_path, config)?;
         let model_label = model_path.display().to_string();
         let insp = session.inspection();
@@ -745,6 +796,7 @@ impl RifeRunner {
             align_multiple,
             static_hw,
             default_stream,
+            profile_tier: tier,
             current_layout: None,
             cached_timestep_key: None,
             cached_packed11_hw: None,
@@ -774,6 +826,16 @@ impl RifeRunner {
 
     pub fn align_multiple(&self) -> u32 {
         self.align_multiple
+    }
+
+    pub fn profile_tier(&self) -> RifeProfileTier {
+        self.profile_tier
+    }
+
+    /// True when the loaded RIFE model natively accepts arbitrary continuous `timestep` values
+    /// (e.g. `1/3`, `2/3`, `0.25`, `0.75`) without external frame-blend cross-dissolve ghosting.
+    pub fn supports_continuous_timestep(&self) -> bool {
+        matches!(self.schema, RifeSchemaKind::Packed11Ch) || self.timestep_spec.is_some()
     }
 
     pub fn last_gpu_ms(&self) -> f32 {
@@ -1068,15 +1130,22 @@ impl RifeRunner {
                     let ts_ptr = CuDevicePtr(base.0 + (6 * plane_bytes) as u64);
                     match self.input_dtype {
                         TensorDtype::Fp16 => {
-                            let data = vec![f32_to_f16(timestep); plane_elems];
-                            self.driver.memcpy_htod_async(ts_ptr, &data, stream)?;
+                            self.driver.memset_d16_async(
+                                ts_ptr,
+                                f32_to_f16(timestep),
+                                plane_elems,
+                                stream,
+                            )?;
                         }
                         TensorDtype::Fp32 => {
-                            let data = vec![timestep; plane_elems];
-                            self.driver.memcpy_htod_async(ts_ptr, &data, stream)?;
+                            self.driver.memset_d32_async(
+                                ts_ptr,
+                                timestep.to_bits(),
+                                plane_elems,
+                                stream,
+                            )?;
                         }
                     }
-                    self.driver.synchronize_stream(stream)?;
                     self.cached_timestep_key = Some(ts_key);
                 }
 

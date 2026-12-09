@@ -25,6 +25,10 @@ type FnCuMemAlloc = unsafe extern "system" fn(dptr: *mut u64, bytesize: usize) -
 type FnCuMemFree = unsafe extern "system" fn(dptr: u64) -> CuResult;
 type FnCuMemsetD8Async =
     unsafe extern "system" fn(dst: u64, uc: u8, n: usize, stream: CuStream) -> CuResult;
+type FnCuMemsetD16Async =
+    unsafe extern "system" fn(dst: u64, us: u16, n: usize, stream: CuStream) -> CuResult;
+type FnCuMemsetD32Async =
+    unsafe extern "system" fn(dst: u64, ui: u32, n: usize, stream: CuStream) -> CuResult;
 type FnCuMemcpyHtoDAsync = unsafe extern "system" fn(
     dst_device: u64,
     src_host: *const c_void,
@@ -74,6 +78,8 @@ pub struct CudaDriver {
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
     cu_memset_d8_async: FnCuMemsetD8Async,
+    cu_memset_d16_async: FnCuMemsetD16Async,
+    cu_memset_d32_async: FnCuMemsetD32Async,
     cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
     cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
     cu_memcpy_dtod_async: FnCuMemcpyDtoDAsync,
@@ -159,6 +165,10 @@ impl CudaDriver {
             let cu_mem_free: FnCuMemFree = load_sym(&lib, b"cuMemFree_v2\0", "cuMemFree_v2")?;
             let cu_memset_d8_async: FnCuMemsetD8Async =
                 load_sym(&lib, b"cuMemsetD8Async\0", "cuMemsetD8Async")?;
+            let cu_memset_d16_async: FnCuMemsetD16Async =
+                load_sym(&lib, b"cuMemsetD16Async\0", "cuMemsetD16Async")?;
+            let cu_memset_d32_async: FnCuMemsetD32Async =
+                load_sym(&lib, b"cuMemsetD32Async\0", "cuMemsetD32Async")?;
             let cu_memcpy_htod_async: FnCuMemcpyHtoDAsync =
                 load_sym(&lib, b"cuMemcpyHtoDAsync_v2\0", "cuMemcpyHtoDAsync_v2")?;
             let cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync =
@@ -197,6 +207,8 @@ impl CudaDriver {
                 cu_mem_alloc,
                 cu_mem_free,
                 cu_memset_d8_async,
+                cu_memset_d16_async,
+                cu_memset_d32_async,
                 cu_memcpy_htod_async,
                 cu_memcpy_dtoh_async,
                 cu_memcpy_dtod_async,
@@ -337,6 +349,44 @@ impl CudaDriver {
             self.check(
                 "cuMemsetD8Async",
                 (self.cu_memset_d8_async)(dst.0, value, bytes, stream.as_ptr()),
+            )
+        }
+    }
+
+    pub fn memset_d16_async(
+        &self,
+        dst: CuDevicePtr,
+        value: u16,
+        count: usize,
+        stream: CuStreamHandle,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.ensure_current()?;
+        unsafe {
+            self.check(
+                "cuMemsetD16Async",
+                (self.cu_memset_d16_async)(dst.0, value, count, stream.as_ptr()),
+            )
+        }
+    }
+
+    pub fn memset_d32_async(
+        &self,
+        dst: CuDevicePtr,
+        value: u32,
+        count: usize,
+        stream: CuStreamHandle,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.ensure_current()?;
+        unsafe {
+            self.check(
+                "cuMemsetD32Async",
+                (self.cu_memset_d32_async)(dst.0, value, count, stream.as_ptr()),
             )
         }
     }

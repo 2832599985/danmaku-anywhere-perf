@@ -25,7 +25,7 @@ export type TargetScale =
   | '2k'
   | '4k'
 
-export type FiResolution = '480p' | '720p' | '1080p'
+export type FiResolution = '480p' | '720p' | '1080p' | '2k' | '4k'
 export type FiMode = 'multiplier' | 'targetFps'
 export type FiMultiplier = 2 | 3 | 4
 export type FiTargetFps = 60 | 90 | 120 | 144 | 170
@@ -128,7 +128,7 @@ export const DEFAULT_ENHANCE_CONFIG: EnhanceConfig = {
   srQuality: 'balanced',
   targetScale: 'x2',
   fiEnabled: false,
-  fiResolution: '720p',
+  fiResolution: '1080p',
   fiMode: 'multiplier',
   fiMultiplier: 2,
   fiTargetFps: 60,

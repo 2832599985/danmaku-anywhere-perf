@@ -27,7 +27,7 @@ export type TargetResolution =
   | '4k'
   | 'native'
 
-export type InterpolationResolution = '480p' | '720p' | '1080p'
+export type InterpolationResolution = '480p' | '720p' | '1080p' | '2k' | '4k'
 
 /** How the interpolation factor is chosen. */
 export type InterpolationMode = 'multiplier' | 'targetFps'
@@ -205,7 +205,7 @@ export const DEFAULT_UPSCALE: UpscaleSettings = {
   targetResolution: 'x2',
   frameInterpolation: {
     enabled: false,
-    resolution: '720p',
+    resolution: '1080p',
     mode: 'multiplier',
     multiplier: 2,
     targetFps: 60,

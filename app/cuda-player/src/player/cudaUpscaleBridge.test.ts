@@ -72,6 +72,23 @@ describe('CudaUpscaleBridge & upscaleSettingsToEnhanceConfig', () => {
       fiMultiplier: 3,
       fiTargetFps: 144,
     })
+
+    for (const fiResolution of ['2k', '4k'] as const) {
+      const uhdCfg = upscaleSettingsToEnhanceConfig({
+        enabled: true,
+        modeId: 'builtin-mode-a',
+        performanceTier: 'quality',
+        targetResolution: '4k',
+        frameInterpolation: {
+          enabled: true,
+          resolution: fiResolution,
+          mode: 'multiplier',
+          multiplier: 2,
+          targetFps: 60,
+        },
+      })
+      expect(uhdCfg.fiResolution).toBe(fiResolution)
+    }
   })
 
   it('detects RIFE fallback from RuntimeCheckResult even when SR activeEp masks fallback text', async () => {

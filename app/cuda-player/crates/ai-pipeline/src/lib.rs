@@ -17,8 +17,8 @@ pub use ort_ffi::{
     TrtEpOptions, DEFAULT_TRT_MAX_WORKSPACE_BYTES,
 };
 pub use runners::{
-    default_ep_policy, InferenceStats, RifeFrameLayout, RifeRunner, RifeSchemaKind, SrFrameLayout,
-    SrRunner,
+    default_ep_policy, InferenceStats, RifeFrameLayout, RifeProfileTier, RifeRunner,
+    RifeSchemaKind, SrFrameLayout, SrRunner,
 };
 pub use session::{
     align_up, ActiveEp, AdaptiveOrtSession, BoundTensorSpec, EpPolicy, ModelIoInspection,
@@ -261,6 +261,21 @@ mod tests {
         assert_eq!(
             r2_cfg.trt_profile_max_shapes.as_deref(),
             Some("img0:1x3x1088x1920,img1:1x3x1088x1920")
+        );
+
+        let mut uhd_cfg = SessionConfig::with_stream(cuda_types::CuStreamHandle(0));
+        runners::apply_default_rife_trt_profile_for_tier(
+            &mut uhd_cfg,
+            Some(&rife_packed),
+            RifeProfileTier::Uhd4k,
+        );
+        assert_eq!(
+            uhd_cfg.trt_profile_opt_shapes.as_deref(),
+            Some("input:1x11x1088x1920")
+        );
+        assert_eq!(
+            uhd_cfg.trt_profile_max_shapes.as_deref(),
+            Some("input:1x11x2176x3840")
         );
     }
 
@@ -734,6 +749,118 @@ mod tests {
             rife.session().io_binding_hits() >= 15,
             "expected CachedIoBinding hits on repeated RIFE frames"
         );
+    }
+
+    #[test]
+    fn ort_rife_uhd_2k_and_4k_with_continuous_timestep() {
+        let manifest = ModelsManifest::load_default().expect("load manifest");
+        let rife_path = manifest.resolve_rife_path();
+        if !rife_path.exists() {
+            return;
+        }
+        let Ok(driver) = CudaDriver::global() else {
+            return;
+        };
+        let stream = driver.create_stream().expect("CUDA stream");
+
+        let mut rife = RifeRunner::load_for_profile(RifeProfileTier::Uhd4k, stream.handle())
+            .expect("init RifeRunner Uhd4k");
+        assert_eq!(rife.profile_tier(), RifeProfileTier::Uhd4k);
+        assert!(rife.supports_continuous_timestep());
+
+        // Continuous timestep test at 1080p (t = 1/3 vs t = 2/3 must produce distinct interpolated frames).
+        {
+            let layout = rife.prepare(1920, 1080).expect("prepare 1080p UHD RIFE");
+            upload_nchw_pattern(
+                &driver,
+                layout.frame0_ptr,
+                layout.padded_width,
+                layout.padded_height,
+                layout.input_dtype,
+                400.0,
+                stream.handle(),
+            );
+            upload_nchw_pattern(
+                &driver,
+                layout.frame1_ptr,
+                layout.padded_width,
+                layout.padded_height,
+                layout.input_dtype,
+                760.0,
+                stream.handle(),
+            );
+            let _ = rife
+                .run(1.0 / 3.0, stream.handle(), true)
+                .expect("run t=1/3");
+            let (_, _, _, nz_t1, t1_host) = download_nchw_stats(
+                &driver,
+                layout.output_ptr,
+                layout.padded_width,
+                layout.padded_height,
+                layout.output_dtype,
+                stream.handle(),
+            );
+            let _ = rife
+                .run(2.0 / 3.0, stream.handle(), true)
+                .expect("run t=2/3");
+            let (_, _, _, nz_t2, t2_host) = download_nchw_stats(
+                &driver,
+                layout.output_ptr,
+                layout.padded_width,
+                layout.padded_height,
+                layout.output_dtype,
+                stream.handle(),
+            );
+            assert!(nz_t1 > 1000 && nz_t2 > 1000);
+            let diff_t1_t2: f32 = t1_host
+                .iter()
+                .zip(&t2_host)
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / t1_host.len() as f32;
+            assert!(
+                diff_t1_t2 > 0.002,
+                "expected distinct outputs for t=1/3 and t=2/3, diff={diff_t1_t2}"
+            );
+        }
+
+        // 2K (2560x1440) and 4K (3840x2160) RIFE zero-copy execution under Uhd4k profile.
+        for (w, h) in [(2560u32, 1440u32), (3840u32, 2160u32)] {
+            let layout = rife.prepare(w, h).expect("prepare 2K/4K RIFE buffers");
+            upload_nchw_pattern(
+                &driver,
+                layout.frame0_ptr,
+                layout.padded_width,
+                layout.padded_height,
+                layout.input_dtype,
+                w as f32 * 0.25,
+                stream.handle(),
+            );
+            upload_nchw_pattern(
+                &driver,
+                layout.frame1_ptr,
+                layout.padded_width,
+                layout.padded_height,
+                layout.input_dtype,
+                w as f32 * 0.45,
+                stream.handle(),
+            );
+            let st = rife.run(0.5, stream.handle(), true).expect("UHD RIFE run");
+            let (min_v, max_v, _, nonzero, _) = download_nchw_stats(
+                &driver,
+                layout.output_ptr,
+                layout.padded_width,
+                layout.padded_height,
+                layout.output_dtype,
+                stream.handle(),
+            );
+            println!(
+                "[RIFE-UHD {w}x{h} pad {}x{}] ep={} gpu_ms={:.2} nonzero={nonzero}",
+                layout.padded_width, layout.padded_height, st.active_ep, st.gpu_ms
+            );
+            assert_eq!(st.active_ep, "TensorRT FP16");
+            assert!(nonzero > 1000 && max_v > min_v + 0.05);
+        }
     }
 
     #[test]

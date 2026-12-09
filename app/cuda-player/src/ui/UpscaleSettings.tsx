@@ -135,7 +135,7 @@ export const UpscaleSettings = () => {
   const srFallbackCaption = !wantsAiSr
     ? null
     : cudaTelemetry?.activeEp.includes('(SR auto)')
-      ? 'TensorRT AI 超分超出当前补帧帧率预算，已自动切换为 CUDA Anime4K CNN 保流畅 · Auto Balanced'
+      ? 'TensorRT AI 超分超出当前补帧帧率预算，已自动切换为 CUDA Anime4K CNN 保流畅'
       : cudaTelemetry?.activeEp.includes('SR fallback')
         ? 'TensorRT / ORT 超分已回退到 CUDA Anime4K · SR Fallback'
         : cudaRuntime && !cudaRuntime.ortReady
@@ -224,6 +224,10 @@ export const UpscaleSettings = () => {
                       targetResolution: 'x2',
                       frameInterpolation: {
                         enabled: true,
+                        resolution:
+                          fi.resolution === '2k' || fi.resolution === '4k'
+                            ? fi.resolution
+                            : '1080p',
                         mode: 'targetFps',
                         targetFps: 60,
                       },
@@ -236,6 +240,10 @@ export const UpscaleSettings = () => {
                       performanceTier: 'ultra',
                       frameInterpolation: {
                         enabled: true,
+                        resolution:
+                          fi.resolution === '2k' || fi.resolution === '4k'
+                            ? fi.resolution
+                            : '1080p',
                         mode: 'targetFps',
                         targetFps: 120,
                       },
@@ -555,12 +563,22 @@ export const UpscaleSettings = () => {
                       label: '1080p',
                       mono: true,
                     },
+                    {
+                      value: '2k' as InterpolationResolution,
+                      label: '2K',
+                      mono: true,
+                    },
+                    {
+                      value: '4k' as InterpolationResolution,
+                      label: '4K',
+                      mono: true,
+                    },
                   ]}
                   value={fi.resolution}
                   onChange={(v) =>
                     updateUpscale({ frameInterpolation: { resolution: v } })
                   }
-                  columns={3}
+                  columns={5}
                 />
               </Box>
 
@@ -620,8 +638,15 @@ export const UpscaleSettings = () => {
                 {fi.mode === 'targetFps'
                   ? '实际倍率随片源帧率自动调整；输出帧率不会超过显示器刷新率。'
                   : '输出帧率 = 片源帧率 × 倍率，且不会超过显示器刷新率。'}
+                {
+                  ' 补帧仅做分辨率上限限制（不超过片源原生高度），1080p 视频选 1080p/2K/4K 均保持 1080p 原生精度；2K/4K 片源最高可开到原生 2K/4K。'
+                }
                 {fi.resolution === '1080p' &&
-                  ' 1080p 下补帧开销约为 720p 的 2 倍，倍率上限自动压到 4×。'}
+                  ' 1080p 补帧单次耗时约 7.7ms（RTX 4060），推荐 1080p 番剧使用。'}
+                {fi.resolution === '2k' &&
+                  ' 2K(1440p) 补帧单次耗时约 16ms（首次需约数十秒编译 TensorRT 引擎缓存），2K/4K 片源 2× 可流畅运行。'}
+                {fi.resolution === '4k' &&
+                  ' 4K(2160p) 补帧单次耗时约 38ms（仅 ~26fps 上限，首次需编译缓存），仅建议在原生 4K 片源 2× 测试，3×/4× 将触发实时保护。'}
               </Typography>
             </>
           )}
