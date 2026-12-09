@@ -33,6 +33,18 @@ pub enum RifeInputLayout {
     Auto,
     Concat6Ch,
     Two3Ch,
+    Packed11Ch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SrModelTier {
+    /// Fastest AI 2x SR tier (`models.sr_fast` -> `sr_fast_2x.onnx` -> fallback `sr`).
+    Fast,
+    /// Default AI 2x SR tier (`models.sr` -> `sr_2x.onnx`).
+    #[default]
+    Default,
+    /// Highest quality AI 2x SR tier (`models.sr_ultra` -> `sr_ultra_2x.onnx` -> fallback `sr`).
+    Ultra,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -52,6 +64,8 @@ pub struct ModelManifestEntry {
 #[derive(Debug, Clone, Default)]
 pub struct ModelsManifest {
     pub sr: Option<ModelManifestEntry>,
+    pub sr_fast: Option<ModelManifestEntry>,
+    pub sr_ultra: Option<ModelManifestEntry>,
     pub rife: Option<ModelManifestEntry>,
     pub raw: Option<Value>,
     pub base_dir: Option<PathBuf>,
@@ -94,6 +108,8 @@ impl ModelsManifest {
     pub fn from_json(val: Value) -> Self {
         let mut manifest = Self {
             sr: None,
+            sr_fast: None,
+            sr_ultra: None,
             rife: None,
             raw: Some(val.clone()),
             base_dir: None,
@@ -102,6 +118,16 @@ impl ModelsManifest {
         if let Some(sr_val) = find_model_section(&val, &["sr", "sr_2x", "super_resolution", "span"])
         {
             manifest.sr = Some(parse_entry(sr_val));
+        }
+        if let Some(sr_fast_val) =
+            find_model_section(&val, &["sr_fast", "sr_performance", "sr_lite"])
+        {
+            manifest.sr_fast = Some(parse_entry(sr_fast_val));
+        }
+        if let Some(sr_ultra_val) =
+            find_model_section(&val, &["sr_ultra", "sr_quality", "sr_balanced"])
+        {
+            manifest.sr_ultra = Some(parse_entry(sr_ultra_val));
         }
         if let Some(rife_val) =
             find_model_section(&val, &["rife", "rife_2x", "interpolation", "framegen"])
@@ -117,7 +143,16 @@ impl ModelsManifest {
                         str_field(item, &["role", "kind", "task", "name", "filename", "file"])
                             .unwrap_or_default()
                             .to_ascii_lowercase();
-                    if manifest.sr.is_none() && (tag.contains("sr") || tag.contains("span")) {
+                    if manifest.sr_fast.is_none()
+                        && (tag.contains("sr_fast") || tag.contains("sr_perf"))
+                    {
+                        manifest.sr_fast = Some(parse_entry(item));
+                    } else if manifest.sr_ultra.is_none()
+                        && (tag.contains("sr_ultra") || tag.contains("sr_quality"))
+                    {
+                        manifest.sr_ultra = Some(parse_entry(item));
+                    } else if manifest.sr.is_none() && (tag.contains("sr") || tag.contains("span"))
+                    {
                         manifest.sr = Some(parse_entry(item));
                     } else if manifest.rife.is_none() && tag.contains("rife") {
                         manifest.rife = Some(parse_entry(item));
@@ -126,7 +161,23 @@ impl ModelsManifest {
             } else if let Some(obj) = models.as_object() {
                 for (k, v) in obj {
                     let kl = k.to_ascii_lowercase();
-                    if manifest.sr.is_none() && (kl.contains("sr") || kl.contains("span")) {
+                    if manifest.sr_fast.is_none()
+                        && (kl.contains("sr_fast") || kl.contains("sr_perf"))
+                    {
+                        let mut entry = parse_entry(v);
+                        if entry.file.is_none() && k.ends_with(".onnx") {
+                            entry.file = Some(k.clone());
+                        }
+                        manifest.sr_fast = Some(entry);
+                    } else if manifest.sr_ultra.is_none()
+                        && (kl.contains("sr_ultra") || kl.contains("sr_quality"))
+                    {
+                        let mut entry = parse_entry(v);
+                        if entry.file.is_none() && k.ends_with(".onnx") {
+                            entry.file = Some(k.clone());
+                        }
+                        manifest.sr_ultra = Some(entry);
+                    } else if manifest.sr.is_none() && (kl.contains("sr") || kl.contains("span")) {
                         let mut entry = parse_entry(v);
                         if entry.file.is_none() && k.ends_with(".onnx") {
                             entry.file = Some(k.clone());
@@ -146,8 +197,57 @@ impl ModelsManifest {
         manifest
     }
 
+    pub fn sr_entry_for_tier(&self, tier: SrModelTier) -> Option<&ModelManifestEntry> {
+        match tier {
+            SrModelTier::Fast => self.sr_fast.as_ref().or(self.sr.as_ref()),
+            SrModelTier::Default => self.sr.as_ref(),
+            SrModelTier::Ultra => self.sr_ultra.as_ref().or(self.sr.as_ref()),
+        }
+    }
+
     pub fn resolve_sr_path(&self) -> PathBuf {
         resolve_model_path(self.base_dir.as_deref(), self.sr.as_ref(), "sr_2x.onnx")
+    }
+
+    pub fn resolve_sr_path_for_tier(&self, tier: SrModelTier) -> PathBuf {
+        match tier {
+            SrModelTier::Default => self.resolve_sr_path(),
+            SrModelTier::Fast => {
+                if self.sr_fast.is_some() {
+                    let p = resolve_model_path(
+                        self.base_dir.as_deref(),
+                        self.sr_fast.as_ref(),
+                        "sr_fast_2x.onnx",
+                    );
+                    if p.is_file() {
+                        return p;
+                    }
+                }
+                let fast_alias = resolve_model_path(self.base_dir.as_deref(), None, "sr_fast_2x.onnx");
+                if fast_alias.is_file() {
+                    return fast_alias;
+                }
+                self.resolve_sr_path()
+            }
+            SrModelTier::Ultra => {
+                if self.sr_ultra.is_some() {
+                    let p = resolve_model_path(
+                        self.base_dir.as_deref(),
+                        self.sr_ultra.as_ref(),
+                        "sr_ultra_2x.onnx",
+                    );
+                    if p.is_file() {
+                        return p;
+                    }
+                }
+                let ultra_alias =
+                    resolve_model_path(self.base_dir.as_deref(), None, "sr_ultra_2x.onnx");
+                if ultra_alias.is_file() {
+                    return ultra_alias;
+                }
+                self.resolve_sr_path()
+            }
+        }
     }
 
     pub fn resolve_rife_path(&self) -> PathBuf {
@@ -303,7 +403,9 @@ fn parse_entry(val: &Value) -> ModelManifestEntry {
     )
     .map(|s| {
         let l = s.to_ascii_lowercase();
-        if l.contains("6") || l.contains("concat") || l.contains("single") {
+        if l.contains("11") || l.contains("packed") || l.contains("vsmlrt") {
+            RifeInputLayout::Packed11Ch
+        } else if l.contains("6") || l.contains("concat") || l.contains("single") {
             RifeInputLayout::Concat6Ch
         } else if l.contains("two") || l.contains("pair") || l.contains("3ch") {
             RifeInputLayout::Two3Ch

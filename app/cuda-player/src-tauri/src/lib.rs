@@ -140,15 +140,9 @@ async fn engine_capture_rgba(
 ) -> Result<tauri::ipc::Response, String> {
     let eng = Arc::clone(&engine);
     let orig = want_original.unwrap_or(false);
-    let (width, height, upscaled, rgba) =
-        tauri::async_runtime::spawn_blocking(move || eng.capture_rgba(orig))
-            .await
-            .map_err(|e| format!("capture_rgba task failed: {e}"))??;
-    let mut payload = Vec::with_capacity(12 + rgba.len());
-    payload.extend_from_slice(&width.to_le_bytes());
-    payload.extend_from_slice(&height.to_le_bytes());
-    payload.extend_from_slice(&(u32::from(upscaled)).to_le_bytes());
-    payload.extend_from_slice(&rgba);
+    let payload = tauri::async_runtime::spawn_blocking(move || eng.capture_rgba_ipc(orig))
+        .await
+        .map_err(|e| format!("capture_rgba task failed: {e}"))??;
     Ok(tauri::ipc::Response::new(payload))
 }
 

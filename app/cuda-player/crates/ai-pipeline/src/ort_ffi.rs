@@ -967,6 +967,93 @@ pub struct OrtSessionOptionsGuard {
     ptr: *mut OrtSessionOptions,
 }
 
+/// Default TensorRT workspace cap (512 MiB) — balances tactic selection against RTX 4060 RAM/VRAM overhead.
+pub const DEFAULT_TRT_MAX_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CudaEpOptions<'a> {
+    pub device_id: u32,
+    pub stream: CuStreamHandle,
+    pub cudnn_conv_algo_search: Option<&'a str>,
+    pub cudnn_conv_use_max_workspace: bool,
+    pub arena_extend_strategy: Option<&'a str>,
+    pub extra_options: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> CudaEpOptions<'a> {
+    pub fn with_stream(device_id: u32, stream: CuStreamHandle) -> Self {
+        Self {
+            device_id,
+            stream,
+            cudnn_conv_algo_search: Some("HEURISTIC"),
+            cudnn_conv_use_max_workspace: true,
+            arena_extend_strategy: Some("kSameAsRequested"),
+            extra_options: &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrtEpOptions<'a> {
+    pub device_id: u32,
+    pub fp16_enable: bool,
+    pub max_workspace_bytes: u64,
+    pub builder_optimization_level: Option<u32>,
+    pub engine_cache_dir: Option<&'a Path>,
+    pub timing_cache_enable: bool,
+    pub profile_min_shapes: Option<&'a str>,
+    pub profile_opt_shapes: Option<&'a str>,
+    pub profile_max_shapes: Option<&'a str>,
+    pub auxiliary_streams: Option<i32>,
+    pub cuda_graph_enable: bool,
+    pub stream: CuStreamHandle,
+    pub extra_options: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> TrtEpOptions<'a> {
+    pub fn with_stream(device_id: u32, fp16_enable: bool, stream: CuStreamHandle) -> Self {
+        Self {
+            device_id,
+            fp16_enable,
+            max_workspace_bytes: DEFAULT_TRT_MAX_WORKSPACE_BYTES,
+            builder_optimization_level: Some(3),
+            engine_cache_dir: None,
+            timing_cache_enable: true,
+            profile_min_shapes: None,
+            profile_opt_shapes: None,
+            profile_max_shapes: None,
+            auxiliary_streams: None,
+            cuda_graph_enable: false,
+            stream,
+            extra_options: &[],
+        }
+    }
+}
+
+fn upsert_cstr_pair(
+    pairs: &mut Vec<(CString, CString)>,
+    op: &'static str,
+    key: &str,
+    val: &str,
+) -> Result<()> {
+    let ck = CString::new(key).map_err(|_| AiError::Ort {
+        op,
+        code: -1,
+        message: format!("interior NUL in provider option key `{key}`"),
+    })?;
+    let cv = CString::new(val).map_err(|_| AiError::Ort {
+        op,
+        code: -1,
+        message: format!("interior NUL in provider option value `{val}`"),
+    })?;
+    if let Some((_, existing_val)) = pairs.iter_mut().find(|(k, _)| *k == ck) {
+        *existing_val = cv;
+    } else {
+        pairs.push((ck, cv));
+    }
+    Ok(())
+}
+
 impl OrtSessionOptionsGuard {
     pub fn set_graph_optimization_level(&mut self, level: GraphOptimizationLevel) -> Result<()> {
         let f: FnSetSessionGraphOptimizationLevel =
@@ -1034,8 +1121,13 @@ impl OrtSessionOptionsGuard {
         }
     }
 
-    /// Appends CUDA Execution Provider V2 configured on `device_id` and `user_compute_stream`.
+    /// Appends CUDA Execution Provider V2 with default efficiency options on `device_id` and `stream`.
     pub fn append_cuda_ep(&mut self, device_id: u32, stream: CuStreamHandle) -> Result<()> {
+        self.append_cuda_ep_with_options(&CudaEpOptions::with_stream(device_id, stream))
+    }
+
+    /// Appends CUDA Execution Provider V2 with explicit workspace, cuDNN search, and stream options.
+    pub fn append_cuda_ep_with_options(&mut self, cfg: &CudaEpOptions<'_>) -> Result<()> {
         let create: FnCreateCudaOptions =
             unsafe { self.rt.slot(slots::CREATE_CUDA_PROVIDER_OPTIONS) };
         let update: FnUpdateCudaOptions =
@@ -1054,25 +1146,54 @@ impl OrtSessionOptionsGuard {
             release,
         };
 
-        let mut pairs: Vec<(CString, CString)> = vec![
-            (
-                CString::new("device_id").unwrap(),
-                CString::new(device_id.to_string()).unwrap(),
-            ),
-            (
-                CString::new("do_copy_in_default_stream").unwrap(),
-                CString::new("0").unwrap(),
-            ),
-        ];
-        if stream.0 != 0 {
-            pairs.push((
-                CString::new("has_user_compute_stream").unwrap(),
-                CString::new("1").unwrap(),
-            ));
-            pairs.push((
-                CString::new("user_compute_stream").unwrap(),
-                CString::new(stream.0.to_string()).unwrap(),
-            ));
+        let mut pairs: Vec<(CString, CString)> = Vec::with_capacity(8 + cfg.extra_options.len());
+        let dev_s = cfg.device_id.to_string();
+        upsert_cstr_pair(&mut pairs, "UpdateCUDAProviderOptions", "device_id", &dev_s)?;
+        upsert_cstr_pair(
+            &mut pairs,
+            "UpdateCUDAProviderOptions",
+            "do_copy_in_default_stream",
+            "0",
+        )?;
+        upsert_cstr_pair(
+            &mut pairs,
+            "UpdateCUDAProviderOptions",
+            "cudnn_conv_use_max_workspace",
+            if cfg.cudnn_conv_use_max_workspace { "1" } else { "0" },
+        )?;
+        if let Some(search) = cfg.cudnn_conv_algo_search.filter(|s| !s.is_empty()) {
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateCUDAProviderOptions",
+                "cudnn_conv_algo_search",
+                search,
+            )?;
+        }
+        if let Some(arena) = cfg.arena_extend_strategy.filter(|s| !s.is_empty()) {
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateCUDAProviderOptions",
+                "arena_extend_strategy",
+                arena,
+            )?;
+        }
+        if cfg.stream.0 != 0 {
+            let stream_s = cfg.stream.0.to_string();
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateCUDAProviderOptions",
+                "has_user_compute_stream",
+                "1",
+            )?;
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateCUDAProviderOptions",
+                "user_compute_stream",
+                &stream_s,
+            )?;
+        }
+        for (k, v) in cfg.extra_options {
+            upsert_cstr_pair(&mut pairs, "UpdateCUDAProviderOptions", k, v)?;
         }
 
         let keys: Vec<*const c_char> = pairs.iter().map(|(k, _)| k.as_ptr()).collect();
@@ -1084,7 +1205,7 @@ impl OrtSessionOptionsGuard {
             )?;
         }
 
-        if stream.0 != 0 {
+        if cfg.stream.0 != 0 {
             unsafe {
                 if let Some(update_val) = self.rt.optional_slot::<FnUpdateCudaOptionsWithValue>(
                     slots::UPDATE_CUDA_PROVIDER_OPTIONS_WITH_VALUE,
@@ -1092,7 +1213,7 @@ impl OrtSessionOptionsGuard {
                     let k = CString::new("user_compute_stream").unwrap();
                     self.rt.check_status(
                         "UpdateCUDAProviderOptionsWithValue",
-                        update_val(opts, k.as_ptr(), stream.as_ptr()),
+                        update_val(opts, k.as_ptr(), cfg.stream.as_ptr()),
                     )?;
                 }
             }
@@ -1115,6 +1236,15 @@ impl OrtSessionOptionsGuard {
         stream: CuStreamHandle,
         extra_options: &[(&str, &str)],
     ) -> Result<()> {
+        let mut opts = TrtEpOptions::with_stream(device_id, fp16_enable, stream);
+        opts.engine_cache_dir = engine_cache_dir;
+        opts.extra_options = extra_options;
+        self.append_tensorrt_ep_with_options(&opts)
+    }
+
+    /// Appends TensorRT Execution Provider V2 with full profile, optimization level, timing cache,
+    /// workspace, and stream options.
+    pub fn append_tensorrt_ep_with_options(&mut self, cfg: &TrtEpOptions<'_>) -> Result<()> {
         let create: FnCreateTrtOptions =
             unsafe { self.rt.slot(slots::CREATE_TENSORRT_PROVIDER_OPTIONS) };
         let update: FnUpdateTrtOptions =
@@ -1134,62 +1264,123 @@ impl OrtSessionOptionsGuard {
             release,
         };
 
-        let mut pairs: Vec<(CString, CString)> = vec![
-            (
-                CString::new("device_id").unwrap(),
-                CString::new(device_id.to_string()).unwrap(),
-            ),
-            (
-                CString::new("trt_fp16_enable").unwrap(),
-                CString::new(if fp16_enable { "1" } else { "0" }).unwrap(),
-            ),
-            (
-                CString::new("trt_max_workspace_size").unwrap(),
-                // 2 GiB workspace cap for 8 GiB RTX 4060
-                CString::new((2u64 * 1024 * 1024 * 1024).to_string()).unwrap(),
-            ),
-        ];
+        let mut pairs: Vec<(CString, CString)> = Vec::with_capacity(14 + cfg.extra_options.len());
+        let dev_s = cfg.device_id.to_string();
+        let ws_s = cfg.max_workspace_bytes.max(64 * 1024 * 1024).to_string();
+        upsert_cstr_pair(&mut pairs, "UpdateTensorRTProviderOptions", "device_id", &dev_s)?;
+        upsert_cstr_pair(
+            &mut pairs,
+            "UpdateTensorRTProviderOptions",
+            "trt_fp16_enable",
+            if cfg.fp16_enable { "1" } else { "0" },
+        )?;
+        upsert_cstr_pair(
+            &mut pairs,
+            "UpdateTensorRTProviderOptions",
+            "trt_max_workspace_size",
+            &ws_s,
+        )?;
+        if let Some(opt_lvl) = cfg.builder_optimization_level {
+            let lvl_s = opt_lvl.min(5).to_string();
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "trt_builder_optimization_level",
+                &lvl_s,
+            )?;
+        }
+        if let Some(aux) = cfg.auxiliary_streams {
+            let aux_s = aux.to_string();
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "trt_auxiliary_streams",
+                &aux_s,
+            )?;
+        }
+        if cfg.cuda_graph_enable {
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "trt_cuda_graph_enable",
+                "1",
+            )?;
+        }
 
-        if let Some(cache_dir) = engine_cache_dir {
+        if let Some(cache_dir) = cfg.engine_cache_dir {
             std::fs::create_dir_all(cache_dir)?;
             let cache_str = cache_dir.to_string_lossy();
-            pairs.push((
-                CString::new("trt_engine_cache_enable").unwrap(),
-                CString::new("1").unwrap(),
-            ));
-            pairs.push((
-                CString::new("trt_engine_cache_path").unwrap(),
-                CString::new(cache_str.as_ref()).map_err(|_| AiError::Ort {
-                    op: "UpdateTensorRTProviderOptions",
-                    code: -1,
-                    message: format!("invalid cache path `{cache_str}`"),
-                })?,
-            ));
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "trt_engine_cache_enable",
+                "1",
+            )?;
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "trt_engine_cache_path",
+                cache_str.as_ref(),
+            )?;
+            if cfg.timing_cache_enable {
+                upsert_cstr_pair(
+                    &mut pairs,
+                    "UpdateTensorRTProviderOptions",
+                    "trt_timing_cache_enable",
+                    "1",
+                )?;
+                upsert_cstr_pair(
+                    &mut pairs,
+                    "UpdateTensorRTProviderOptions",
+                    "trt_timing_cache_path",
+                    cache_str.as_ref(),
+                )?;
+            }
         }
 
-        if stream.0 != 0 {
-            pairs.push((
-                CString::new("has_user_compute_stream").unwrap(),
-                CString::new("1").unwrap(),
-            ));
-            pairs.push((
-                CString::new("user_compute_stream").unwrap(),
-                CString::new(stream.0.to_string()).unwrap(),
-            ));
+        if let Some(min_s) = cfg.profile_min_shapes.filter(|s| !s.is_empty()) {
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "trt_profile_min_shapes",
+                min_s,
+            )?;
+        }
+        if let Some(opt_s) = cfg.profile_opt_shapes.filter(|s| !s.is_empty()) {
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "trt_profile_opt_shapes",
+                opt_s,
+            )?;
+        }
+        if let Some(max_s) = cfg.profile_max_shapes.filter(|s| !s.is_empty()) {
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "trt_profile_max_shapes",
+                max_s,
+            )?;
         }
 
-        for (k, v) in extra_options {
-            let ck = CString::new(*k).map_err(|_| AiError::Ort {
-                op: "UpdateTensorRTProviderOptions",
-                code: -1,
-                message: format!("interior NUL in TRT option key `{k}`"),
-            })?;
-            let cv = CString::new(*v).map_err(|_| AiError::Ort {
-                op: "UpdateTensorRTProviderOptions",
-                code: -1,
-                message: format!("interior NUL in TRT option value `{v}`"),
-            })?;
-            pairs.push((ck, cv));
+        if cfg.stream.0 != 0 {
+            let stream_s = cfg.stream.0.to_string();
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "has_user_compute_stream",
+                "1",
+            )?;
+            upsert_cstr_pair(
+                &mut pairs,
+                "UpdateTensorRTProviderOptions",
+                "user_compute_stream",
+                &stream_s,
+            )?;
+        }
+
+        for (k, v) in cfg.extra_options {
+            upsert_cstr_pair(&mut pairs, "UpdateTensorRTProviderOptions", k, v)?;
         }
 
         let keys: Vec<*const c_char> = pairs.iter().map(|(k, _)| k.as_ptr()).collect();
@@ -1201,7 +1392,7 @@ impl OrtSessionOptionsGuard {
             )?;
         }
 
-        if stream.0 != 0 {
+        if cfg.stream.0 != 0 {
             unsafe {
                 if let Some(update_val) = self.rt.optional_slot::<FnUpdateTrtOptionsWithValue>(
                     slots::UPDATE_TENSORRT_PROVIDER_OPTIONS_WITH_VALUE,
@@ -1209,7 +1400,7 @@ impl OrtSessionOptionsGuard {
                     let k = CString::new("user_compute_stream").unwrap();
                     self.rt.check_status(
                         "UpdateTensorRTProviderOptionsWithValue",
-                        update_val(opts, k.as_ptr(), stream.as_ptr()),
+                        update_val(opts, k.as_ptr(), cfg.stream.as_ptr()),
                     )?;
                 }
             }

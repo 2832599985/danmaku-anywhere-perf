@@ -1,12 +1,15 @@
 use crate::pipeline::{FrameStepMetrics, GpuVideoPipeline, PaceAction};
 use crate::types::ScreenshotResult;
-use cuda_core::CudaContext;
+use cuda_core::{CudaContext, CudaEvent};
 use cuda_types::{
     AiMode, CompareConfig, EnhanceConfig, PipelineTelemetry, PlaybackStateSnapshot,
 };
 use d3d11_present::{CapturedFrame, CudaD3D11Presenter};
-use nvdec::{AudioPacketDecoder, AudioPlayer, Demuxer, GpuFrame, MasterClock, NvdecConfig, NvdecDecoder};
-use parking_lot::{Mutex, RwLock};
+use nvdec::{
+    AudioPacketDecoder, AudioPlayer, DemuxPacket, Demuxer, GpuFrame, MasterClock, MediaInfo,
+    NvdecConfig, NvdecDecoder,
+};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +20,9 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const PLAYBACK_STATE_EVENT: &str = "playback-state";
 const GPU_TELEMETRY_EVENT: &str = "gpu-telemetry";
+const VIDEO_PREFETCH_FRAMES: usize = 3;
+const AUDIO_PREFETCH_PACKETS: usize = 64;
+const MAX_RETIRED_GPU_FRAMES: usize = 2;
 
 enum EngineCmd {
     Open {
@@ -51,6 +57,10 @@ enum EngineCmd {
         want_original: bool,
         reply: mpsc::SyncSender<Result<(u32, u32, bool, Vec<u8>), String>>,
     },
+    CaptureRgbaIpc {
+        want_original: bool,
+        reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
+    },
     Shutdown {
         reply: mpsc::SyncSender<()>,
     },
@@ -65,27 +75,635 @@ struct SharedControls {
     shutdown_started: AtomicBool,
 }
 
+struct DecodedVideoItem {
+    frame: GpuFrame,
+    nvdec_ms: f32,
+}
+
+struct SeekOutcome {
+    chosen: Option<GpuFrame>,
+    nvdec_ms: f32,
+    landed_us: i64,
+    video_eof: bool,
+}
+
+struct SeekRequest {
+    target_us: i64,
+    reply: mpsc::SyncSender<Result<SeekOutcome, String>>,
+}
+
+struct DecodeSharedState {
+    video_queue: VecDeque<DecodedVideoItem>,
+    video_eof: bool,
+    video_error: Option<String>,
+    audio_queue: VecDeque<DemuxPacket>,
+    audio_eof: bool,
+    audio_error: Option<String>,
+    audio_urgent: bool,
+    pending_seek: Option<SeekRequest>,
+    shutdown: bool,
+}
+
+struct DecodeShared {
+    state: Mutex<DecodeSharedState>,
+    cv_worker: Condvar,
+    cv_consumer: Condvar,
+}
+
+/// Dedicated producer thread overlapping demux + NVDEC hardware decode of upcoming frames
+/// with CUDA/TensorRT/D3D11 rendering on `cuda-playback-engine`.
+struct DecodeWorker {
+    shared: Arc<DecodeShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DecodeWorker {
+    fn spawn(demuxer: Demuxer, decoder: NvdecDecoder, has_audio: bool) -> Result<Self, String> {
+        let shared = Arc::new(DecodeShared {
+            state: Mutex::new(DecodeSharedState {
+                video_queue: VecDeque::with_capacity(VIDEO_PREFETCH_FRAMES + 2),
+                video_eof: false,
+                video_error: None,
+                audio_queue: VecDeque::with_capacity(AUDIO_PREFETCH_PACKETS),
+                audio_eof: !has_audio,
+                audio_error: None,
+                audio_urgent: false,
+                pending_seek: None,
+                shutdown: false,
+            }),
+            cv_worker: Condvar::new(),
+            cv_consumer: Condvar::new(),
+        });
+
+        let shared_worker = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("cuda-nvdec-decode".to_string())
+            .spawn(move || decode_worker_main(demuxer, decoder, has_audio, shared_worker))
+            .map_err(|e| format!("failed to spawn decode worker: {e}"))?;
+
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn pop_video_frame(&self) -> Result<Option<(GpuFrame, f32)>, String> {
+        let mut st = self.shared.state.lock();
+        loop {
+            if let Some(item) = st.video_queue.pop_front() {
+                self.shared.cv_worker.notify_one();
+                return Ok(Some((item.frame, item.nvdec_ms)));
+            }
+            if let Some(err) = st.video_error.take() {
+                return Err(err);
+            }
+            if st.video_eof || st.shutdown {
+                return Ok(None);
+            }
+            self.shared.cv_worker.notify_one();
+            self.shared
+                .cv_consumer
+                .wait_for(&mut st, Duration::from_millis(50));
+        }
+    }
+
+    fn pop_audio_packet(&self, wait_if_empty: bool) -> Result<Option<DemuxPacket>, String> {
+        let mut st = self.shared.state.lock();
+        loop {
+            if let Some(pkt) = st.audio_queue.pop_front() {
+                if st.audio_queue.len() < AUDIO_PREFETCH_PACKETS / 2 {
+                    self.shared.cv_worker.notify_one();
+                }
+                return Ok(Some(pkt));
+            }
+            if let Some(err) = st.audio_error.take() {
+                return Err(err);
+            }
+            if st.audio_eof || st.shutdown {
+                st.audio_urgent = false;
+                return Ok(None);
+            }
+            st.audio_urgent = true;
+            self.shared.cv_worker.notify_one();
+            if !wait_if_empty {
+                return Ok(None);
+            }
+            self.shared
+                .cv_consumer
+                .wait_for(&mut st, Duration::from_millis(50));
+        }
+    }
+
+    fn is_audio_eof(&self) -> bool {
+        self.shared.state.lock().audio_eof
+    }
+
+    fn seek(&self, target_us: i64) -> Result<SeekOutcome, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let mut st = self.shared.state.lock();
+            st.video_queue.clear();
+            st.audio_queue.clear();
+            st.video_error = None;
+            st.audio_error = None;
+            st.audio_urgent = false;
+            st.pending_seek = Some(SeekRequest {
+                target_us,
+                reply: reply_tx,
+            });
+            self.shared.cv_worker.notify_all();
+        }
+        reply_rx
+            .recv()
+            .map_err(|_| "decode worker aborted seek".to_string())?
+    }
+
+    fn shutdown(&mut self) {
+        {
+            let mut st = self.shared.state.lock();
+            st.shutdown = true;
+            st.video_queue.clear();
+            st.audio_queue.clear();
+            self.shared.cv_worker.notify_all();
+            self.shared.cv_consumer.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DecodeWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn decode_worker_main(
+    mut demuxer: Demuxer,
+    mut decoder: NvdecDecoder,
+    has_audio: bool,
+    shared: Arc<DecodeShared>,
+) {
+    loop {
+        enum Task {
+            Seek(SeekRequest),
+            Audio,
+            Video,
+        }
+
+        let task = {
+            let mut st = shared.state.lock();
+            loop {
+                if st.shutdown {
+                    st.video_queue.clear();
+                    st.audio_queue.clear();
+                    return;
+                }
+                if let Some(req) = st.pending_seek.take() {
+                    st.video_queue.clear();
+                    st.audio_queue.clear();
+                    st.video_eof = false;
+                    st.audio_eof = !has_audio;
+                    st.video_error = None;
+                    st.audio_error = None;
+                    break Task::Seek(req);
+                }
+                let need_audio = !st.audio_eof
+                    && st.audio_error.is_none()
+                    && st.audio_queue.len() < AUDIO_PREFETCH_PACKETS;
+                let need_video = !st.video_eof
+                    && st.video_error.is_none()
+                    && st.video_queue.len() < VIDEO_PREFETCH_FRAMES;
+                if need_audio && (st.audio_urgent || st.audio_queue.len() < 12 || !need_video) {
+                    break Task::Audio;
+                }
+                if need_video {
+                    break Task::Video;
+                }
+                if need_audio {
+                    break Task::Audio;
+                }
+                shared.cv_worker.wait(&mut st);
+            }
+        };
+
+        match task {
+            Task::Seek(req) => {
+                let outcome = handle_worker_seek(&mut demuxer, &mut decoder, req.target_us);
+                let mut st = shared.state.lock();
+                if st.pending_seek.is_none() && !st.shutdown {
+                    match outcome {
+                        Ok((seek_res, extra_frames)) => {
+                            st.video_eof = seek_res.video_eof;
+                            st.audio_eof = !has_audio;
+                            for item in extra_frames {
+                                st.video_queue.push_back(item);
+                            }
+                            let _ = req.reply.send(Ok(seek_res));
+                        }
+                        Err(err) => {
+                            let _ = req.reply.send(Err(err));
+                        }
+                    }
+                } else {
+                    let _ = req.reply.send(Err("seek superseded".to_string()));
+                }
+                shared.cv_consumer.notify_all();
+            }
+
+            Task::Audio => match demuxer.next_audio_packet() {
+                Ok(Some(pkt)) => {
+                    let mut st = shared.state.lock();
+                    if st.pending_seek.is_none() && !st.shutdown {
+                        st.audio_queue.push_back(pkt);
+                        if st.audio_queue.len() >= 12 {
+                            st.audio_urgent = false;
+                        }
+                    }
+                    shared.cv_consumer.notify_all();
+                }
+                Ok(None) => {
+                    let mut st = shared.state.lock();
+                    if st.pending_seek.is_none() {
+                        st.audio_eof = true;
+                        st.audio_urgent = false;
+                    }
+                    shared.cv_consumer.notify_all();
+                }
+                Err(err) => {
+                    let mut st = shared.state.lock();
+                    if st.pending_seek.is_none() {
+                        st.audio_error = Some(format!("Audio demux error: {err}"));
+                        st.audio_eof = true;
+                        st.audio_urgent = false;
+                    }
+                    shared.cv_consumer.notify_all();
+                }
+            },
+
+            Task::Video => {
+                loop {
+                    {
+                        let st = shared.state.lock();
+                        if st.shutdown || st.pending_seek.is_some() {
+                            break;
+                        }
+                    }
+                    match demuxer.next_video_packet() {
+                        Ok(Some(pkt)) => {
+                            let t0 = Instant::now();
+                            match decoder.decode_packet(&pkt) {
+                                Ok(frames) => {
+                                    let batch_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                    if frames.is_empty() {
+                                        continue;
+                                    }
+                                    let per_frame_ms = batch_ms / (frames.len() as f32);
+                                    let mut st = shared.state.lock();
+                                    if st.pending_seek.is_none() && !st.shutdown {
+                                        for frame in frames {
+                                            st.video_queue.push_back(DecodedVideoItem {
+                                                frame,
+                                                nvdec_ms: per_frame_ms,
+                                            });
+                                        }
+                                    }
+                                    shared.cv_consumer.notify_all();
+                                    break;
+                                }
+                                Err(err) => {
+                                    let mut st = shared.state.lock();
+                                    if st.pending_seek.is_none() {
+                                        st.video_error = Some(format!("NVDEC decode failed: {err}"));
+                                    }
+                                    shared.cv_consumer.notify_all();
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            let t0 = Instant::now();
+                            let drained_res = decoder.drain();
+                            let batch_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                            let mut st = shared.state.lock();
+                            if st.pending_seek.is_none() && !st.shutdown {
+                                st.video_eof = true;
+                                match drained_res {
+                                    Ok(drained) => {
+                                        let per_frame_ms = if drained.is_empty() {
+                                            0.0
+                                        } else {
+                                            batch_ms / (drained.len() as f32)
+                                        };
+                                        for frame in drained {
+                                            st.video_queue.push_back(DecodedVideoItem {
+                                                frame,
+                                                nvdec_ms: per_frame_ms,
+                                            });
+                                        }
+                                    }
+                                    Err(err) => {
+                                        st.video_error = Some(format!("NVDEC drain failed: {err}"));
+                                    }
+                                }
+                            }
+                            shared.cv_consumer.notify_all();
+                            break;
+                        }
+                        Err(err) => {
+                            let mut st = shared.state.lock();
+                            if st.pending_seek.is_none() {
+                                st.video_error = Some(format!("video demux failed: {err}"));
+                            }
+                            shared.cv_consumer.notify_all();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_worker_seek(
+    demuxer: &mut Demuxer,
+    decoder: &mut NvdecDecoder,
+    target_us: i64,
+) -> Result<(SeekOutcome, Vec<DecodedVideoItem>), String> {
+    decoder
+        .flush()
+        .map_err(|e| format!("NVDEC flush failed: {e}"))?;
+    let landed_us = demuxer
+        .seek(target_us)
+        .map_err(|e| format!("Demuxer seek failed: {e}"))?;
+
+    let mut chosen: Option<GpuFrame> = None;
+    let mut chosen_ms = 0.0f32;
+    let mut extra_frames: Vec<DecodedVideoItem> = Vec::new();
+    let video_eof;
+
+    loop {
+        match demuxer
+            .next_video_packet()
+            .map_err(|e| format!("video demux failed: {e}"))?
+        {
+            Some(pkt) => {
+                let t0 = Instant::now();
+                let frames = decoder
+                    .decode_packet(&pkt)
+                    .map_err(|e| format!("NVDEC decode failed: {e}"))?;
+                let per_ms = if frames.is_empty() {
+                    0.0
+                } else {
+                    (t0.elapsed().as_secs_f32() * 1000.0) / (frames.len() as f32)
+                };
+                let mut iter = frames.into_iter();
+                while let Some(frame) = iter.next() {
+                    let half_dur = frame.duration_us.max(1) / 2;
+                    let found = frame.pts_us + half_dur >= target_us;
+                    chosen = Some(frame);
+                    chosen_ms = per_ms;
+                    if found {
+                        for rem in iter {
+                            extra_frames.push(DecodedVideoItem {
+                                frame: rem,
+                                nvdec_ms: per_ms,
+                            });
+                        }
+                        return Ok((
+                            SeekOutcome {
+                                chosen,
+                                nvdec_ms: chosen_ms,
+                                landed_us,
+                                video_eof: false,
+                            },
+                            extra_frames,
+                        ));
+                    }
+                }
+            }
+            None => {
+                video_eof = true;
+                let t0 = Instant::now();
+                let drained = decoder
+                    .drain()
+                    .map_err(|e| format!("NVDEC drain failed: {e}"))?;
+                let per_ms = if drained.is_empty() {
+                    0.0
+                } else {
+                    (t0.elapsed().as_secs_f32() * 1000.0) / (drained.len() as f32)
+                };
+                let mut iter = drained.into_iter();
+                while let Some(frame) = iter.next() {
+                    let half_dur = frame.duration_us.max(1) / 2;
+                    let found = frame.pts_us + half_dur >= target_us;
+                    chosen = Some(frame);
+                    chosen_ms = per_ms;
+                    if found {
+                        for rem in iter {
+                            extra_frames.push(DecodedVideoItem {
+                                frame: rem,
+                                nvdec_ms: per_ms,
+                            });
+                        }
+                        return Ok((
+                            SeekOutcome {
+                                chosen,
+                                nvdec_ms: chosen_ms,
+                                landed_us,
+                                video_eof: true,
+                            },
+                            extra_frames,
+                        ));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if chosen.is_none() && target_us > 0 {
+        let _ = decoder.flush();
+        let retry_target = target_us.saturating_sub(500_000);
+        let retry_landed = demuxer
+            .seek(retry_target)
+            .map_err(|e| format!("Demuxer seek retry failed: {e}"))?;
+        let mut retry_chosen: Option<GpuFrame> = None;
+        let mut retry_ms = 0.0f32;
+        loop {
+            match demuxer
+                .next_video_packet()
+                .map_err(|e| format!("video demux failed: {e}"))?
+            {
+                Some(pkt) => {
+                    let t0 = Instant::now();
+                    let frames = decoder
+                        .decode_packet(&pkt)
+                        .map_err(|e| format!("NVDEC decode failed: {e}"))?;
+                    let per_ms = if frames.is_empty() {
+                        0.0
+                    } else {
+                        (t0.elapsed().as_secs_f32() * 1000.0) / (frames.len() as f32)
+                    };
+                    for frame in frames {
+                        retry_chosen = Some(frame);
+                        retry_ms = per_ms;
+                    }
+                }
+                None => {
+                    let t0 = Instant::now();
+                    let drained = decoder
+                        .drain()
+                        .map_err(|e| format!("NVDEC drain failed: {e}"))?;
+                    let per_ms = if drained.is_empty() {
+                        0.0
+                    } else {
+                        (t0.elapsed().as_secs_f32() * 1000.0) / (drained.len() as f32)
+                    };
+                    for frame in drained {
+                        retry_chosen = Some(frame);
+                        retry_ms = per_ms;
+                    }
+                    break;
+                }
+            }
+        }
+        return Ok((
+            SeekOutcome {
+                chosen: retry_chosen,
+                nvdec_ms: retry_ms,
+                landed_us: retry_landed,
+                video_eof: true,
+            },
+            Vec::new(),
+        ));
+    }
+
+    Ok((
+        SeekOutcome {
+            chosen,
+            nvdec_ms: chosen_ms,
+            landed_us,
+            video_eof,
+        },
+        extra_frames,
+    ))
+}
+
+struct RetiredFrame {
+    _frame: GpuFrame,
+    start_ev: CudaEvent,
+    end_ev: CudaEvent,
+}
+
 struct ActiveMedia {
-    demuxer: Demuxer,
-    decoder: NvdecDecoder,
+    media_info: MediaInfo,
     audio_decoder: Option<AudioPacketDecoder>,
     video_eof: bool,
     audio_eof: bool,
     decoded_queue: VecDeque<GpuFrame>,
     current_frame: Option<GpuFrame>,
+    current_frame_fence: Option<(CudaEvent, CudaEvent)>,
+    retired_frames: VecDeque<RetiredFrame>,
+    free_fence_events: Vec<(CudaEvent, CudaEvent)>,
+    decode_worker: DecodeWorker,
     at_eof: bool,
 }
 
 impl ActiveMedia {
+    fn open_parts(
+        demuxer: Demuxer,
+        decoder: NvdecDecoder,
+        audio_decoder: Option<AudioPacketDecoder>,
+    ) -> Result<Self, String> {
+        let media_info = demuxer.info().clone();
+        let has_audio = media_info.has_audio;
+        let decode_worker = DecodeWorker::spawn(demuxer, decoder, has_audio)?;
+        Ok(Self {
+            media_info,
+            audio_decoder,
+            video_eof: false,
+            audio_eof: !has_audio,
+            decoded_queue: VecDeque::with_capacity(8),
+            current_frame: None,
+            current_frame_fence: None,
+            retired_frames: VecDeque::with_capacity(MAX_RETIRED_GPU_FRAMES + 1),
+            free_fence_events: Vec::with_capacity(MAX_RETIRED_GPU_FRAMES + 2),
+            decode_worker,
+            at_eof: false,
+        })
+    }
+
+    fn take_fence_pair(&mut self, pipeline: &GpuVideoPipeline) -> Result<(CudaEvent, CudaEvent), String> {
+        if let Some(pair) = self.free_fence_events.pop() {
+            return Ok(pair);
+        }
+        Ok((
+            pipeline.create_stream_event()?,
+            pipeline.create_stream_event()?,
+        ))
+    }
+
+    fn recycle_fence_pair(&mut self, pair: (CudaEvent, CudaEvent)) {
+        self.free_fence_events.push(pair);
+    }
+
+    fn retire_completed(&mut self) {
+        while let Some(front) = self.retired_frames.front() {
+            if CudaEvent::elapsed_ms(&front.start_ev, &front.end_ev).is_ok() {
+                if let Some(done) = self.retired_frames.pop_front() {
+                    drop(done._frame);
+                    self.free_fence_events.push((done.start_ev, done.end_ev));
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn retire_current_frame(&mut self, next: GpuFrame, next_fence: (CudaEvent, CudaEvent)) {
+        self.retire_completed();
+        while self.retired_frames.len() >= MAX_RETIRED_GPU_FRAMES {
+            if let Some(oldest) = self.retired_frames.pop_front() {
+                let _ = oldest.end_ev.synchronize();
+                drop(oldest._frame);
+                self.free_fence_events.push((oldest.start_ev, oldest.end_ev));
+            }
+        }
+        let prev_fence = self.current_frame_fence.replace(next_fence);
+        if let Some(prev) = self.current_frame.replace(next) {
+            if let Some((start_ev, end_ev)) = prev_fence {
+                self.retired_frames.push_back(RetiredFrame {
+                    _frame: prev,
+                    start_ev,
+                    end_ev,
+                });
+            }
+        } else if let Some(pair) = prev_fence {
+            self.free_fence_events.push(pair);
+        }
+    }
+
     fn drop_frames(&mut self) {
         self.current_frame = None;
+        if let Some(pair) = self.current_frame_fence.take() {
+            self.free_fence_events.push(pair);
+        }
         self.decoded_queue.clear();
+        while let Some(retired) = self.retired_frames.pop_front() {
+            let _ = retired.end_ev.synchronize();
+            drop(retired._frame);
+            self.free_fence_events
+                .push((retired.start_ev, retired.end_ev));
+        }
     }
 }
 
 impl Drop for ActiveMedia {
     fn drop(&mut self) {
         self.drop_frames();
+        self.decode_worker.shutdown();
     }
 }
 
@@ -255,6 +873,19 @@ impl PlaybackEngine {
         reply_rx
             .recv()
             .map_err(|_| "playback engine aborted capture_rgba".to_string())?
+    }
+
+    pub fn capture_rgba_ipc(&self, want_original: bool) -> Result<Vec<u8>, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::CaptureRgbaIpc {
+                want_original,
+                reply: reply_tx,
+            })
+            .map_err(|_| "playback engine shut down".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "playback engine aborted capture_rgba_ipc".to_string())?
     }
 
     pub fn play(&self) -> Result<PlaybackStateSnapshot, String> {
@@ -736,7 +1367,7 @@ fn playback_thread_main(
                             let tel = tracker.sync_snapshot(
                                 &telemetry,
                                 &pipeline,
-                                m.demuxer.fps() as f32,
+                                m.media_info.fps as f32,
                                 false,
                                 enhance,
                             );
@@ -757,7 +1388,7 @@ fn playback_thread_main(
             tracker.last_state_emit = now;
         }
         if now.saturating_duration_since(tracker.last_tel_emit) >= Duration::from_millis(500) {
-            let src_fps = media.as_ref().map(|m| m.demuxer.fps() as f32).unwrap_or(0.0);
+            let src_fps = media.as_ref().map(|m| m.media_info.fps as f32).unwrap_or(0.0);
             let enhance = *shared.enhance.lock();
             let tel = tracker.sync_snapshot(&telemetry, &pipeline, src_fps, is_playing, enhance);
             let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
@@ -794,6 +1425,7 @@ fn playback_thread_main(
             continue;
         };
 
+        m.retire_completed();
         let cur_rate = shared.clock.rate();
         pump_audio(m, &audio_player, None, cur_rate);
 
@@ -801,7 +1433,7 @@ fn playback_thread_main(
             Ok(Some(f)) => f,
             Ok(None) => {
                 // Reached EOF: wait briefly until audio buffer drains or clock hits duration, then pause.
-                let duration_secs = (m.demuxer.duration_us().max(0) as f64) / 1_000_000.0;
+                let duration_secs = (m.media_info.duration_us.max(0) as f64) / 1_000_000.0;
                 let pos = shared.clock.position_secs();
                 if audio_player.buffered_secs() > 0.03 && pos + 0.03 < duration_secs {
                     match cmd_rx.recv_timeout(Duration::from_millis(20)) {
@@ -919,7 +1551,12 @@ fn playback_thread_main(
         let allow_rife =
             should_allow_rife_at_pts(next_frame.pts_us, clock_pos_us, dropped_frames, rate_f64);
         let mut interrupt_cmd: Option<EngineCmd> = None;
-        let src_fps = m.demuxer.fps() as f32;
+        let src_fps = m.media_info.fps as f32;
+
+        let fence_pair = m.take_fence_pair(&pipeline);
+        if let Ok((ref start_ev, _)) = fence_pair {
+            let _ = pipeline.record_stream_event(start_ev);
+        }
 
         let step_res = pipeline.process_and_present_enhance_paced(
             &next_frame,
@@ -944,8 +1581,15 @@ fn playback_thread_main(
         match step_res {
             Ok(metrics) => {
                 if metrics.interrupted {
+                    if let Ok(pair) = fence_pair {
+                        m.recycle_fence_pair(pair);
+                    }
                     m.decoded_queue.push_front(next_frame);
+                } else if let Ok((start_ev, end_ev)) = fence_pair {
+                    let _ = pipeline.record_stream_event(&end_ev);
+                    m.retire_current_frame(next_frame, (start_ev, end_ev));
                 } else {
+                    let _ = pipeline.synchronize_stream();
                     m.current_frame = Some(next_frame);
                 }
                 if metrics.frames_presented > 0 || metrics.dup_skipped {
@@ -962,6 +1606,10 @@ fn playback_thread_main(
                 }
             }
             Err(err) => {
+                if let Ok(pair) = fence_pair {
+                    m.recycle_fence_pair(pair);
+                }
+                let _ = pipeline.synchronize_stream();
                 m.current_frame = Some(next_frame);
                 tracing::error!(error = %err, "GPU pipeline step error");
                 let mut st = state.write();
@@ -988,6 +1636,7 @@ fn playback_thread_main(
         }
     }
 
+    let _ = pipeline.synchronize_stream();
     if let Some(mut m) = media.take() {
         m.drop_frames();
     }
@@ -1146,6 +1795,10 @@ fn handle_command(
             // underrun or drift ahead of video during pipeline initialization.
             let was_playing = shared.clock.is_playing();
             audio_player.pause();
+            let _ = pipeline.synchronize_stream();
+            if let Some(m) = media.as_mut() {
+                m.retire_completed();
+            }
             pipeline.reset_temporal();
             pipeline.ensure_enhance_ready(enhance);
             if let Some(m) = media.as_ref() {
@@ -1169,7 +1822,7 @@ fn handle_command(
                 sync_snapshot_time(&mut st, &shared.clock);
                 st.clone()
             };
-            let src_fps = media.as_ref().map(|m| m.demuxer.fps() as f32).unwrap_or(0.0);
+            let src_fps = media.as_ref().map(|m| m.media_info.fps as f32).unwrap_or(0.0);
             let tel = tracker.sync_snapshot(
                 telemetry,
                 pipeline,
@@ -1185,6 +1838,7 @@ fn handle_command(
         }
 
         EngineCmd::Screenshot { reply } => {
+            let _ = pipeline.synchronize_stream();
             let res = if media.as_ref().and_then(|m| m.current_frame.as_ref()).is_some() {
                 pipeline.capture_screenshot()
             } else {
@@ -1198,9 +1852,21 @@ fn handle_command(
             want_original,
             reply,
         } => {
+            let _ = pipeline.synchronize_stream();
             let sr_enabled = shared.enhance.lock().sr_enabled;
             let frame_ref = media.as_ref().and_then(|m| m.current_frame.as_deref());
             let _ = reply.send(pipeline.capture_frame_rgba(want_original, frame_ref, sr_enabled));
+            false
+        }
+
+        EngineCmd::CaptureRgbaIpc {
+            want_original,
+            reply,
+        } => {
+            let _ = pipeline.synchronize_stream();
+            let sr_enabled = shared.enhance.lock().sr_enabled;
+            let frame_ref = media.as_ref().and_then(|m| m.current_frame.as_deref());
+            let _ = reply.send(pipeline.capture_frame_rgba_ipc(want_original, frame_ref, sr_enabled));
             false
         }
 
@@ -1223,12 +1889,14 @@ fn reset_closed_state(
     tracker: &mut TelemetryTracker,
     err: Option<String>,
 ) -> (PlaybackStateSnapshot, PipelineTelemetry) {
+    let _ = pipeline.synchronize_stream();
     if let Some(mut old) = media_slot.take() {
         old.drop_frames();
     }
     audio_player.pause();
     audio_player.seek(0.0);
     pipeline.reset_temporal();
+    pipeline.release_all_enhance_sessions();
     pipeline.clear_black();
     tracker.reset_all();
     let enhance = *shared.enhance.lock();
@@ -1262,12 +1930,14 @@ fn open_media_file(
     shared: &Arc<SharedControls>,
     tracker: &mut TelemetryTracker,
 ) -> Result<PlaybackStateSnapshot, String> {
+    let _ = pipeline.synchronize_stream();
     if let Some(mut old) = media_slot.take() {
         old.drop_frames();
     }
     audio_player.pause();
     audio_player.seek(0.0);
     pipeline.reset_temporal();
+    pipeline.release_frame_buffers();
     tracker.reset_all();
 
     let p = Path::new(path);
@@ -1296,16 +1966,7 @@ fn open_media_file(
         None => None,
     };
 
-    let mut active = ActiveMedia {
-        demuxer,
-        decoder,
-        audio_decoder,
-        video_eof: false,
-        audio_eof: info.audio.is_none(),
-        decoded_queue: VecDeque::with_capacity(8),
-        current_frame: None,
-        at_eof: false,
-    };
+    let mut active = ActiveMedia::open_parts(demuxer, decoder, audio_decoder)?;
 
     let first_frame = pump_next_video_frame(&mut active, tracker)?;
     let start_trim_us = first_frame.as_ref().map_or(0, |f| f.pts_us).max(0);
@@ -1335,8 +1996,10 @@ fn open_media_file(
             false,
             |_| true,
         )?;
+        let _ = pipeline.synchronize_stream();
         tracker.record_paused_redraw(&metrics, enhance);
         active.current_frame = Some(frame);
+        active.current_frame_fence = None;
     } else {
         pipeline.clear_black();
     }
@@ -1445,7 +2108,7 @@ fn seek_media(
         return Ok(state.read().clone());
     };
 
-    let duration = (m.demuxer.duration_us().max(0) as f64) / 1_000_000.0;
+    let duration = (m.media_info.duration_us.max(0) as f64) / 1_000_000.0;
     let clamped_secs = if seconds.is_finite() {
         if duration > 0.0 {
             seconds.clamp(0.0, duration)
@@ -1460,87 +2123,44 @@ fn seek_media(
     // Freeze clock & audio while decoding keyframe GOP and presenting the landed frame.
     audio_player.pause();
 
+    let _ = pipeline.synchronize_stream();
     m.drop_frames();
-    m.decoder
-        .flush()
-        .map_err(|e| format!("NVDEC flush failed: {e}"))?;
     pipeline.reset_temporal();
     tracker.reset_counters();
 
-    let landed_us = m
-        .demuxer
-        .seek(target_us)
-        .map_err(|e| format!("Demuxer seek failed: {e}"))?;
-    m.video_eof = false;
+    let seek_res = m.decode_worker.seek(target_us)?;
+    m.video_eof = seek_res.video_eof;
     m.audio_eof = m.audio_decoder.is_none();
     m.at_eof = false;
-
-    // Decode from keyframe forward up to target_us without running AI on skipped frames.
-    let mut chosen: Option<GpuFrame> = None;
-    while let Some(frame) = pump_next_video_frame(m, tracker)? {
-        let half_dur = frame.duration_us.max(1) / 2;
-        if frame.pts_us + half_dur >= target_us {
-            chosen = Some(frame);
-            break;
-        }
-        chosen = Some(frame);
+    if seek_res.nvdec_ms > 0.0 {
+        tracker.record_nvdec(seek_res.nvdec_ms);
     }
 
     let enhance = *shared.enhance.lock();
     let compare = *shared.compare.lock();
+    let src_fps = m.media_info.fps as f32;
 
-    let (landed_secs, sync_target_us) = if let Some(frame) = chosen {
+    let (landed_secs, sync_target_us) = if let Some(frame) = seek_res.chosen {
         let pts_us = frame.pts_us.max(0);
         let frame_secs = (pts_us as f64) / 1_000_000.0;
         let metrics = pipeline.process_and_present_enhance(
             &frame,
             enhance,
-            m.demuxer.fps() as f32,
+            src_fps,
             compare,
             0,
             false,
             |_| true,
         )?;
+        let _ = pipeline.synchronize_stream();
         tracker.record_paused_redraw(&metrics, enhance);
         m.current_frame = Some(frame);
+        m.current_frame_fence = None;
         (frame_secs, pts_us)
-    } else if target_us > 0 {
-        let _ = m.decoder.flush();
-        let retry_target = target_us.saturating_sub(500_000);
-        let retry_landed = m
-            .demuxer
-            .seek(retry_target)
-            .map_err(|e| format!("Demuxer seek retry failed: {e}"))?;
-        let mut retry_chosen: Option<GpuFrame> = None;
-        while let Some(frame) = pump_next_video_frame(m, tracker)? {
-            retry_chosen = Some(frame);
-        }
-        m.video_eof = true;
-        if let Some(frame) = retry_chosen {
-            let pts_us = frame.pts_us.max(0);
-            let frame_secs = (pts_us as f64) / 1_000_000.0;
-            let metrics = pipeline.process_and_present_enhance(
-                &frame,
-                enhance,
-                m.demuxer.fps() as f32,
-                compare,
-                0,
-                false,
-                |_| true,
-            )?;
-            tracker.record_paused_redraw(&metrics, enhance);
-            m.current_frame = Some(frame);
-            (frame_secs, pts_us)
-        } else {
-            m.at_eof = true;
-            pipeline.clear_black();
-            let fallback_us = retry_landed.max(target_us).max(0);
-            ((fallback_us as f64) / 1_000_000.0, fallback_us)
-        }
     } else {
         m.at_eof = true;
         pipeline.clear_black();
-        let fallback_us = landed_us.max(target_us).max(0);
+        let fallback_us = seek_res.landed_us.max(target_us).max(0);
         ((fallback_us as f64) / 1_000_000.0, fallback_us)
     };
 
@@ -1560,7 +2180,7 @@ fn seek_media(
     let _ = tracker.sync_snapshot(
         telemetry,
         pipeline,
-        m.demuxer.fps() as f32,
+        src_fps,
         shared.clock.is_playing(),
         enhance,
     );
@@ -1748,9 +2368,10 @@ fn pump_audio(
     let target_buf_secs = (0.90 * rate64).clamp(0.60, 3.60);
     let hw_playing_underrun_guard =
         trim_before_us.is_none() && audio_player.has_hardware_output() && audio_player.clock().is_playing();
+    let wait_for_prefill = trim_before_us.is_some();
 
     while audio_player.buffered_secs() < target_buf_secs {
-        match media.demuxer.next_audio_packet() {
+        match media.decode_worker.pop_audio_packet(wait_for_prefill) {
             Ok(Some(pkt)) => match adec.decode_packet(&pkt) {
                 Ok(Some(chunk)) => {
                     let min_pts_us = if let Some(min_us) = trim_before_us {
@@ -1778,7 +2399,9 @@ fn pump_audio(
                 }
             },
             Ok(None) => {
-                media.audio_eof = true;
+                if media.decode_worker.is_audio_eof() {
+                    media.audio_eof = true;
+                }
                 break;
             }
             Err(err) => {
@@ -1797,44 +2420,21 @@ fn pump_next_video_frame(
     if let Some(frame) = media.decoded_queue.pop_front() {
         return Ok(Some(frame));
     }
-    while !media.video_eof {
-        match media
-            .demuxer
-            .next_video_packet()
-            .map_err(|e| format!("video demux failed: {e}"))?
-        {
-            Some(pkt) => {
-                let t0 = Instant::now();
-                let frames = media
-                    .decoder
-                    .decode_packet(&pkt)
-                    .map_err(|e| format!("NVDEC decode failed: {e}"))?;
-                tracker.record_nvdec(t0.elapsed().as_secs_f32() * 1000.0);
-                for f in frames {
-                    media.decoded_queue.push_back(f);
-                }
-                if let Some(f) = media.decoded_queue.pop_front() {
-                    return Ok(Some(f));
-                }
+    if media.video_eof {
+        return Ok(None);
+    }
+    match media.decode_worker.pop_video_frame()? {
+        Some((frame, nvdec_ms)) => {
+            if nvdec_ms > 0.0 {
+                tracker.record_nvdec(nvdec_ms);
             }
-            None => {
-                media.video_eof = true;
-                let t0 = Instant::now();
-                let drained = media
-                    .decoder
-                    .drain()
-                    .map_err(|e| format!("NVDEC drain failed: {e}"))?;
-                if !drained.is_empty() {
-                    tracker.record_nvdec(t0.elapsed().as_secs_f32() * 1000.0);
-                    for f in drained {
-                        media.decoded_queue.push_back(f);
-                    }
-                }
-                return Ok(media.decoded_queue.pop_front());
-            }
+            Ok(Some(frame))
+        }
+        None => {
+            media.video_eof = true;
+            Ok(None)
         }
     }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -1931,16 +2531,8 @@ mod tests {
         let (shared, _cmd_tx, cmd_rx) = make_test_shared();
         shared.clock.set_muted(true);
         let audio_player = AudioPlayer::new_or_headless(shared.clock.clone());
-        let mut active = ActiveMedia {
-            demuxer,
-            decoder,
-            audio_decoder,
-            video_eof: false,
-            audio_eof: info.audio.is_none(),
-            decoded_queue: VecDeque::with_capacity(8),
-            current_frame: None,
-            at_eof: false,
-        };
+        let mut active = ActiveMedia::open_parts(demuxer, decoder, audio_decoder)
+            .expect("spawn decode worker");
         let mut tracker = TelemetryTracker::new();
 
         audio_player.seek(0.0);
@@ -2203,6 +2795,55 @@ mod tests {
         assert!(closed_snap.file_path.is_none());
         assert!(closed_snap.error.is_none());
         assert!(media.is_none());
+    }
+
+    #[test]
+    fn async_decode_worker_prefetch_seek_and_eof() {
+        let test_mp4 = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../player/e2e/fixtures/test.mp4");
+        if !test_mp4.is_file() {
+            return;
+        }
+        let Ok(ctx) = CudaContext::retain_primary(0) else {
+            return;
+        };
+        let demuxer = Demuxer::open(&test_mp4).expect("open test.mp4");
+        let info = demuxer.info().clone();
+        let mut cfg = NvdecConfig::new(info.codec);
+        cfg.cuda_context = Some(ctx.handle());
+        cfg.color_override = Some(info.color);
+        cfg.default_duration_us = (1_000_000.0 / info.fps.max(1.0)).round() as i64;
+        let Ok(decoder) = NvdecDecoder::new(cfg) else {
+            return;
+        };
+        let worker = DecodeWorker::spawn(demuxer, decoder, info.has_audio)
+            .expect("spawn DecodeWorker");
+
+        // Give the background producer thread a short window to prefetch frames & audio packets.
+        std::thread::sleep(Duration::from_millis(60));
+        {
+            let st = worker.shared.state.lock();
+            assert!(!st.video_queue.is_empty() || st.video_eof);
+            if info.has_audio {
+                assert!(!st.audio_queue.is_empty() || st.audio_eof);
+            }
+        }
+
+        let (f0, _) = worker.pop_video_frame().expect("pop f0").expect("frame 0");
+        let (f1, _) = worker.pop_video_frame().expect("pop f1").expect("frame 1");
+        assert!(f1.pts_us >= f0.pts_us);
+        drop((f0, f1));
+
+        // Seek near middle, then back to 0, then beyond EOF.
+        let mid_us = (info.duration_us / 2).max(0);
+        let seek_mid = worker.seek(mid_us).expect("seek mid");
+        assert!(seek_mid.chosen.is_some());
+
+        let seek_zero = worker.seek(0).expect("seek 0");
+        assert!(seek_zero.chosen.is_some());
+
+        let seek_eof = worker.seek(info.duration_us.saturating_add(5_000_000)).expect("seek eof");
+        assert!(seek_eof.chosen.is_some());
     }
 }
 

@@ -50,6 +50,7 @@ pub struct CompiledPtx {
 /// Computes SHA-256 hex digest over `(arch + "\n" + source)` for PTX cache keys.
 pub fn ptx_cache_key(source: &str, arch: &str) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"nvrtc_v2_fastmath\n");
     hasher.update(arch.as_bytes());
     hasher.update(b"\n");
     hasher.update(source.as_bytes());
@@ -390,7 +391,8 @@ impl NvrtcCompiler {
         };
 
         let arch_opt = CString::new(format!("-arch={arch}"))?;
-        let opt_ptrs = [arch_opt.as_ptr()];
+        let fast_math_opt = CString::new("--use_fast_math")?;
+        let opt_ptrs = [arch_opt.as_ptr(), fast_math_opt.as_ptr()];
         let rc_compile = unsafe {
             (self.nvrtc_compile_program)(guard.prog, opt_ptrs.len() as i32, opt_ptrs.as_ptr())
         };

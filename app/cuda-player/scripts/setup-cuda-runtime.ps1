@@ -314,27 +314,233 @@ print(f'[runtime] Extracted {count} DLLs into {runtime_dir}')
         Write-Host "[runtime] All required CUDA/cuDNN/TensorRT/ORT DLLs already present in $RuntimeDir"
     }
 
-    # Download real anime SR 2x and RIFE v4.26 2x ONNX models
-    $SrOriginalName   = "realesr_animevideov3_x2.onnx"
-    $SrUrl            = "https://huggingface.co/Gaurox/frameshift-models/resolve/main/upscale-video-onnx/realesr_animevideov3_x2.onnx"
-    $SrSha256         = "b3c1b93492c7be8ca2c7b2eeadca311bf1adc709c296aa3ad14abfa7890e4a44"
-    $SrOriginalPath   = Join-Path $ModelsDir $SrOriginalName
-    $SrAliasPath      = Join-Path $ModelsDir "sr_2x.onnx"
+    # Provision fast TensorRT FP16 anime SR (SuperUltraCompact + SPANF3) and RIFE v4.22_lite scale=0.5 11ch models
+    $SrFastOrigName  = "HD_V3_SuperUltraCompact_fp16io.onnx"
+    $SrFastOrigPath  = Join-Path $ModelsDir $SrFastOrigName
+    $SrAliasPath     = Join-Path $ModelsDir "sr_2x.onnx"
+    $SrFastAliasPath = Join-Path $ModelsDir "sr_fast_2x.onnx"
 
-    $RifeOriginalName = "rife_v426_x2.onnx"
-    $RifeUrl          = "https://huggingface.co/Gaurox/frameshift-models/resolve/main/rife/rife_v426_x2.onnx"
-    $RifeSha256       = "51dde376c8bd71baab7ffab7e436188b5493f8e5e0308b6b05b0f3c700ae2737"
-    $RifeOriginalPath = Join-Path $ModelsDir $RifeOriginalName
-    $RifeAliasPath    = Join-Path $ModelsDir "rife_2x.onnx"
+    $SrUltraOrigName  = "SPANF3_Perf_b5f48_clean_fp16.onnx"
+    $SrUltraOrigPath  = Join-Path $ModelsDir $SrUltraOrigName
+    $SrUltraAliasPath = Join-Path $ModelsDir "sr_ultra_2x.onnx"
 
-    Ensure-DownloadedFile -Url $SrUrl   -Destination $SrOriginalPath   -ExpectedSha256 $SrSha256   -FallbackProxy $ProxyUrl -Overwrite:$Force
-    Ensure-DownloadedFile -Url $RifeUrl -Destination $RifeOriginalPath -ExpectedSha256 $RifeSha256 -FallbackProxy $ProxyUrl -Overwrite:$Force
+    $RifeOrigName  = "rife_v422l_scale05_11ch_fp16.onnx"
+    $RifeOrigPath  = Join-Path $ModelsDir $RifeOrigName
+    $RifeAliasPath = Join-Path $ModelsDir "rife_2x.onnx"
 
-    if ($Force -or -not (Test-Path -LiteralPath $SrAliasPath) -or ((Get-FileSha256Lower -Path $SrAliasPath) -ne $SrSha256)) {
-        Copy-Item -LiteralPath $SrOriginalPath -Destination $SrAliasPath -Force
+    $HdV3ZipUrl       = "https://github.com/the-database/mpv-AnimeJaNai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip"
+    $HdV3SucSha256    = "f6bbfbed502b8d300ee9d678d2c277d4b56235c36d053c3a1a41be060c54c0e6"
+    $SpanRawUrl       = "https://raw.githubusercontent.com/the-database/mpv-AnimeJaNai/main/BuildMpvUpscale2xAnimeJaNai/mpv-upscale-2x_animejanai/animejanai/onnx/2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx"
+    $SpanRawSha256    = "7b804d87320f37b7269d6e27796046fbd975e95e2aa1f65d5557f52a36282716"
+    $Rife7zUrl        = "https://github.com/the-database/animejanai-inference/releases/download/models-rife-fp16-2/rife-fp16-2.7z"
+    $Rife7zSha256     = "85fa8aa7408f82636f53a3179998e021708746ff85c7468ae11a0d3157af1451"
+
+    $NeedBuildSrFast  = $Force.IsPresent -or -not (Test-Path -LiteralPath $SrFastOrigPath)  -or ((Get-Item -LiteralPath $SrFastOrigPath).Length  -lt 10240)
+    $NeedBuildSrUltra = $Force.IsPresent -or -not (Test-Path -LiteralPath $SrUltraOrigPath) -or ((Get-Item -LiteralPath $SrUltraOrigPath).Length -lt 10240)
+    $NeedBuildRife    = $Force.IsPresent -or -not (Test-Path -LiteralPath $RifeOrigPath)    -or ((Get-Item -LiteralPath $RifeOrigPath).Length    -lt 10240)
+
+    $TempPyPkgs = Join-Path $TempRoot "py_pkgs"
+    $UpstreamDir = Join-Path $TempRoot "upstream"
+    if ($NeedBuildSrFast -or $NeedBuildSrUltra -or $NeedBuildRife) {
+        New-Item -ItemType Directory -Force -Path $TempPyPkgs, $UpstreamDir | Out-Null
+        $HdZipArg = "-"
+        $SpanRawArg = "-"
+        $Rife7zArg = "-"
+        $NeededPyDeps = New-Object System.Collections.Generic.List[string]
+        $NeededPyDeps.Add("numpy")
+        $NeededPyDeps.Add("onnx")
+        if ($NeedBuildSrFast) {
+            $HdZipArg = Join-Path $UpstreamDir "2x_AnimeJaNai_HD_V3_ModelsOnly.zip"
+            Ensure-DownloadedFile -Url $HdV3ZipUrl -Destination $HdZipArg -ExpectedSha256 "" -FallbackProxy $ProxyUrl -Overwrite:$Force
+            $NeededPyDeps.Add("onnxconverter-common")
+        }
+        if ($NeedBuildSrUltra) {
+            $SpanRawArg = Join-Path $UpstreamDir "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx"
+            Ensure-DownloadedFile -Url $SpanRawUrl -Destination $SpanRawArg -ExpectedSha256 $SpanRawSha256 -FallbackProxy $ProxyUrl -Overwrite:$Force
+        }
+        if ($NeedBuildRife) {
+            $Rife7zArg = Join-Path $UpstreamDir "rife-fp16-2.7z"
+            Ensure-DownloadedFile -Url $Rife7zUrl -Destination $Rife7zArg -ExpectedSha256 $Rife7zSha256 -FallbackProxy $ProxyUrl -Overwrite:$Force
+            $NeededPyDeps.Add("py7zr")
+        }
+
+        Write-Host "[models] Installing isolated Python conversion deps into $TempPyPkgs..."
+        Invoke-WithProxyFallback -FallbackProxy $ProxyUrl -Action {
+            & $script:PythonExe -m pip install --no-user --disable-pip-version-check --quiet --target $TempPyPkgs @NeededPyDeps
+            if ($LASTEXITCODE -ne 0) {
+                throw "pip install into temp directory failed (exit $LASTEXITCODE)"
+            }
+        }
+
+        $BuildModelsPy = Join-Path $TempRoot "build_models.py"
+        @'
+import hashlib
+import os
+import sys
+import zipfile
+
+temp_py_pkgs   = sys.argv[1]
+upstream_dir   = sys.argv[2]
+hd_zip_path    = sys.argv[3]
+hd_suc_sha256  = sys.argv[4]
+sr_fast_out    = sys.argv[5]
+span_raw_path  = sys.argv[6]
+sr_ultra_out   = sys.argv[7]
+rife_7z_path   = sys.argv[8]
+rife_out       = sys.argv[9]
+
+sys.path.insert(0, temp_py_pkgs)
+import numpy as np
+import onnx
+from onnx import helper, numpy_helper, TensorProto
+
+def write_atomic(model_proto, dst_path):
+    tmp_path = dst_path + ".building"
+    onnx.save(model_proto, tmp_path)
+    os.replace(tmp_path, dst_path)
+
+if hd_zip_path != "-":
+    from onnxconverter_common import float16
+    target_member = "2x_AnimeJaNai_HD_V3_ModelsOnly/2x_AnimeJaNai_HD_V3_SuperUltraCompact.onnx"
+    with zipfile.ZipFile(hd_zip_path, "r") as z:
+        data = z.read(target_member)
+    got_sha = hashlib.sha256(data).hexdigest().lower()
+    if got_sha != hd_suc_sha256.lower():
+        raise RuntimeError(f"SHA-256 mismatch for {target_member}: expected {hd_suc_sha256}, got {got_sha}")
+    raw_path = os.path.join(upstream_dir, "2x_AnimeJaNai_HD_V3_SuperUltraCompact.onnx")
+    with open(raw_path, "wb") as f:
+        f.write(data)
+    m = onnx.load(raw_path)
+    m_fp16 = float16.convert_float_to_float16(m, keep_io_types=False)
+    write_atomic(m_fp16, sr_fast_out)
+    print(f"[models] Built FP16 SR Fast/Default: {os.path.basename(sr_fast_out)} ({os.path.getsize(sr_fast_out):,} B)")
+
+if span_raw_path != "-":
+    m = onnx.load(span_raw_path)
+    g = m.graph
+    perm_crd_from_dcr = [(i % 3) * 4 + (i // 3) for i in range(12)]
+    for init in g.initializer:
+        if init.name == "conv_1.1.eval_conv.weight":
+            arr = numpy_helper.to_array(init).copy()
+            assert arr.shape[1] == 12, arr.shape
+            arr_new = arr[:, perm_crd_from_dcr, :, :]
+            init.CopyFrom(numpy_helper.from_array(arr_new, name=init.name))
+    kept_nodes = []
+    started = False
+    for n in g.node:
+        if n.name == "/conv_1/conv_1.1/eval_conv/Conv":
+            started = True
+            nn = onnx.NodeProto()
+            nn.CopyFrom(n)
+            nn.input[0] = "s2d_out"
+            kept_nodes.append(nn)
+        elif started:
+            if n.op_type == "DepthToSpace":
+                nn = onnx.NodeProto()
+                nn.CopyFrom(n)
+                nn.output[0] = "output"
+                kept_nodes.append(nn)
+                break
+            kept_nodes.append(n)
+    s2d = helper.make_node("SpaceToDepth", inputs=["input"], outputs=["s2d_out"], blocksize=2, name="/SpaceToDepth")
+    new_nodes = [s2d] + kept_nodes
+    used_inputs = {inp for n in new_nodes for inp in n.input}
+    kept_inits = [i for i in g.initializer if i.name in used_inputs]
+    inp = helper.make_tensor_value_info("input", TensorProto.FLOAT16, [1, 3, "height", "width"])
+    out = helper.make_tensor_value_info("output", TensorProto.FLOAT16, [1, 3, "height_x2", "width_x2"])
+    ng = helper.make_graph(new_nodes, g.name, [inp], [out], initializer=kept_inits)
+    nm = helper.make_model(ng, opset_imports=[helper.make_opsetid("", 17)])
+    nm.ir_version = m.ir_version
+    onnx.checker.check_model(nm)
+    write_atomic(nm, sr_ultra_out)
+    print(f"[models] Built clean FP16 SR Ultra (SPANF3): {os.path.basename(sr_ultra_out)} ({os.path.getsize(sr_ultra_out):,} B)")
+
+if rife_7z_path != "-":
+    import py7zr
+    with py7zr.SevenZipFile(rife_7z_path, mode="r") as z:
+        targets = [n for n in z.getnames() if n.endswith("rife_v4.22_lite.onnx")]
+        if not targets:
+            raise RuntimeError("rife_v4.22_lite.onnx not found in rife-fp16-2.7z")
+        z.extract(path=upstream_dir, targets=[targets[0]])
+        rife_src_path = os.path.join(upstream_dir, targets[0])
+    m = onnx.load(rife_src_path)
+    g = m.graph
+    nodes = list(g.node)
+    full_reshape_const = numpy_helper.from_array(np.array([2, 3, 0, 0], dtype=np.int64), name="s05_reshape_2_3")
+    scales_half = numpy_helper.from_array(np.array([1.0, 1.0, 0.5, 0.5], dtype=np.float32), name="s05_scales_half")
+    scales_up2 = numpy_helper.from_array(np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float32), name="s05_scales_up2")
+    mul2_const = numpy_helper.from_array(np.array([2.0], dtype=np.float16), name="s05_mul2_f16")
+    split_9_2 = numpy_helper.from_array(np.array([9, 2], dtype=np.int64), name="s05_split_9_2")
+    split_6_1_2_2 = numpy_helper.from_array(np.array([6, 1, 2, 2], dtype=np.int64), name="s05_split_6122")
+    g.initializer.extend([full_reshape_const, scales_half, scales_up2, mul2_const, split_9_2, split_6_1_2_2])
+    pre_nodes = [
+        helper.make_node("Split", ["input", "s05_split_6122"], ["s05_f0", "s05_f1", "s05_fmesh", "s05_fdiv"], axis=1, name="/s05/FullSplit"),
+        helper.make_node("Reshape", ["s05_f0", "s05_reshape_2_3"], ["s05_full_imgs"], allowzero=0, name="/s05/FullImgReshape"),
+        helper.make_node("Cast", ["s05_full_imgs"], ["s05_full_imgs_f32"], to=TensorProto.FLOAT, name="/s05/FullImgsCast32"),
+        helper.make_node("Cast", ["s05_fmesh"], ["s05_fmesh_f32"], to=TensorProto.FLOAT, name="/s05/FullMeshCast32"),
+        helper.make_node("Cast", ["s05_fdiv"], ["s05_fdiv_f32"], to=TensorProto.FLOAT, name="/s05/FullDivCast32"),
+        helper.make_node("Resize", ["input", "", "s05_scales_half"], ["s05_in_half_raw"], mode="linear", coordinate_transformation_mode="half_pixel", name="/s05/DownInput"),
+        helper.make_node("Split", ["s05_in_half_raw", "s05_split_9_2"], ["s05_h_0_8", "s05_h_9_10"], axis=1, name="/s05/HalfSplit"),
+        helper.make_node("Mul", ["s05_h_9_10", "s05_mul2_f16"], ["s05_h_9_10_x2"], name="/s05/HalfDivX2"),
+        helper.make_node("Concat", ["s05_h_0_8", "s05_h_9_10_x2"], ["input_half"], axis=1, name="/s05/HalfConcat"),
+    ]
+    last_gs_idx = max(i for i, n in enumerate(nodes) if n.op_type == "GridSample")
+    last_gs = nodes[last_gs_idx]
+    new_nodes = list(pre_nodes)
+    sig_node = next(n for n in nodes[last_gs_idx - 10:] if n.op_type == "Sigmoid")
+    mask_in_half = sig_node.input[0]
+    trans_node = next(n for n in nodes if n.output[0] == last_gs.input[1])
+    add_grid_node = next(n for n in nodes if n.output[0] == trans_node.input[0])
+    mul_div_node = next(n for n in nodes if n.output[0] == add_grid_node.input[1])
+    cast_flow_node = next(n for n in nodes if n.output[0] == mul_div_node.input[0])
+    reshape_flow_node = next(n for n in nodes if n.output[0] == cast_flow_node.input[0])
+    flow_half_name = reshape_flow_node.input[0]
+    for n in nodes:
+        nn = onnx.NodeProto()
+        nn.CopyFrom(n)
+        if nn.op_type == "Split" and nn.input[0] == "input":
+            nn.input[0] = "input_half"
+        if nn.name == reshape_flow_node.name:
+            new_nodes.append(helper.make_node("Resize", [flow_half_name, "", "s05_scales_up2"], ["s05_flow_up2"], mode="linear", coordinate_transformation_mode="half_pixel", name="/s05/UpFlow"))
+            new_nodes.append(helper.make_node("Mul", ["s05_flow_up2", "s05_mul2_f16"], ["s05_flow_full"], name="/s05/ScaleFlow2"))
+            nn.input[0] = "s05_flow_full"
+        if nn.name == mul_div_node.name:
+            nn.input[1] = "s05_fdiv_f32"
+        if nn.name == add_grid_node.name:
+            nn.input[0] = "s05_fmesh_f32"
+        if nn.name == last_gs.name:
+            nn.input[0] = "s05_full_imgs_f32"
+        if nn.name == sig_node.name:
+            new_nodes.append(helper.make_node("Resize", [mask_in_half, "", "s05_scales_up2"], ["s05_mask_up2"], mode="linear", coordinate_transformation_mode="half_pixel", name="/s05/UpMask"))
+            nn.input[0] = "s05_mask_up2"
+        new_nodes.append(nn)
+    ng = helper.make_graph(new_nodes, g.name, list(g.input), list(g.output), initializer=list(g.initializer))
+    nm = helper.make_model(ng, opset_imports=list(m.opset_import))
+    nm.ir_version = m.ir_version
+    onnx.checker.check_model(nm)
+    write_atomic(nm, rife_out)
+    print(f"[models] Built FP16 RIFE scale=0.5 11ch: {os.path.basename(rife_out)} ({os.path.getsize(rife_out):,} B)")
+'@ | Set-Content -LiteralPath $BuildModelsPy -Encoding UTF8
+
+        & $script:PythonExe $BuildModelsPy $TempPyPkgs $UpstreamDir $HdZipArg $HdV3SucSha256 $SrFastOrigPath $SpanRawArg $SrUltraOrigPath $Rife7zArg $RifeOrigPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "ONNX model conversion failed (exit $LASTEXITCODE)"
+        }
+    } else {
+        Write-Host "[models] Up to date: $SrFastOrigName, $SrUltraOrigName, $RifeOrigName"
     }
-    if ($Force -or -not (Test-Path -LiteralPath $RifeAliasPath) -or ((Get-FileSha256Lower -Path $RifeAliasPath) -ne $RifeSha256)) {
-        Copy-Item -LiteralPath $RifeOriginalPath -Destination $RifeAliasPath -Force
+
+    foreach ($pair in @(
+        @($SrFastOrigPath, $SrAliasPath),
+        @($SrFastOrigPath, $SrFastAliasPath),
+        @($SrUltraOrigPath, $SrUltraAliasPath),
+        @($RifeOrigPath, $RifeAliasPath)
+    )) {
+        $src = $pair[0]
+        $dst = $pair[1]
+        if ($Force -or -not (Test-Path -LiteralPath $dst) -or ((Get-FileSha256Lower -Path $dst) -ne (Get-FileSha256Lower -Path $src))) {
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+        }
     }
 
     # Generate 1080p 24fps 5s cel-shaded anime-style H.264 + AAC test clip
@@ -523,12 +729,17 @@ def inspect_onnx(path):
         'outputs': outputs,
     }
 
-sr_path   = os.path.join(models_dir, 'sr_2x.onnx')
-rife_path = os.path.join(models_dir, 'rife_2x.onnx')
-sr_meta   = inspect_onnx(sr_path)
-rife_meta = inspect_onnx(rife_path)
+sr_path       = os.path.join(models_dir, 'sr_2x.onnx')
+sr_fast_path  = os.path.join(models_dir, 'sr_fast_2x.onnx')
+sr_ultra_path = os.path.join(models_dir, 'sr_ultra_2x.onnx')
+rife_path     = os.path.join(models_dir, 'rife_2x.onnx')
 
-# 3. Validate loading both models in ONNX Runtime GPU cleanly (using temp unpacked ORT wheel)
+sr_meta       = inspect_onnx(sr_path)
+sr_fast_meta  = inspect_onnx(sr_fast_path)
+sr_ultra_meta = inspect_onnx(sr_ultra_path)
+rife_meta     = inspect_onnx(rife_path)
+
+# 3. Validate loading SR Fast/Default, SR Ultra, and RIFE under TensorRT FP16 EP (with dynamic profiles & 512 MiB workspace)
 gpu_validation = None
 if not run_gpu_inf and os.path.exists(manifest_path):
     try:
@@ -538,6 +749,22 @@ if not run_gpu_inf and os.path.exists(manifest_path):
         gpu_validation = None
 
 if run_gpu_inf:
+    py_pkgs = os.path.join(temp_root, 'py_pkgs')
+    if os.path.isdir(py_pkgs) and py_pkgs not in sys.path:
+        sys.path.insert(0, py_pkgs)
+    try:
+        import numpy as np
+    except ImportError:
+        os.makedirs(py_pkgs, exist_ok=True)
+        subprocess.check_call([
+            sys.executable, '-m', 'pip', 'install',
+            '--no-user', '--disable-pip-version-check', '--quiet',
+            '--target', py_pkgs, 'numpy'
+        ])
+        if py_pkgs not in sys.path:
+            sys.path.insert(0, py_pkgs)
+        import numpy as np
+
     os.add_dll_directory(runtime_dir)
     os.environ['PATH'] = runtime_dir + ';' + os.environ.get('PATH', '')
     py_ver = f'{sys.version_info.major}.{sys.version_info.minor}'
@@ -566,51 +793,116 @@ if run_gpu_inf:
                 with z.open(member) as s, open(dst, 'wb') as o:
                     o.write(s.read())
     sys.path.insert(0, py_ort_dir)
-    import numpy as np
     import onnxruntime as ort
     avail = ort.get_available_providers()
     if 'CUDAExecutionProvider' not in avail or 'TensorrtExecutionProvider' not in avail:
         raise RuntimeError(f'Expected TensorRT and CUDA providers, got: {avail}')
 
-    sr_sess = ort.InferenceSession(sr_path, providers=[
-        ('TensorrtExecutionProvider', {
-            'device_id': 0,
-            'trt_fp16_enable': True,
-            'trt_engine_cache_enable': True,
-            'trt_engine_cache_path': trt_cache_dir,
-        }),
-        ('CUDAExecutionProvider', {'device_id': 0}),
-    ])
-    sr_in = np.full((1, 3, 360, 640), 0.5, dtype=np.float32)
-    sr_out = sr_sess.run(None, {sr_meta['inputs'][0]['name']: sr_in})[0]
-    if sr_out.shape != (1, 3, 720, 1280) or float(np.abs(sr_out).max()) == 0.0:
-        raise RuntimeError(f'SR validation unexpected output: shape={sr_out.shape}')
+    def make_trt_providers(min_s, opt_s, max_s):
+        return [
+            ('TensorrtExecutionProvider', {
+                'device_id': 0,
+                'trt_fp16_enable': True,
+                'trt_max_workspace_size': 536870912,
+                'trt_builder_optimization_level': 3,
+                'trt_engine_cache_enable': True,
+                'trt_engine_cache_path': trt_cache_dir,
+                'trt_timing_cache_enable': True,
+                'trt_timing_cache_path': trt_cache_dir,
+                'trt_profile_min_shapes': min_s,
+                'trt_profile_opt_shapes': opt_s,
+                'trt_profile_max_shapes': max_s,
+            }),
+            ('CUDAExecutionProvider', {'device_id': 0}),
+        ]
 
-    rife_sess = ort.InferenceSession(rife_path, providers=[('CUDAExecutionProvider', {'device_id': 0})])
-    r_in0 = np.full((1, 3, 64, 64), 0.25, dtype=np.float32)
-    r_in1 = np.full((1, 3, 64, 64), 0.75, dtype=np.float32)
-    r_out = rife_sess.run(None, {
-        rife_meta['inputs'][0]['name']: r_in0,
-        rife_meta['inputs'][1]['name']: r_in1,
-    })[0]
-    if r_out.shape != (1, 3, 64, 64) or float(np.abs(r_out).max()) == 0.0:
+    sr_in_name = sr_meta['inputs'][0]['name']
+    sr_providers = make_trt_providers(
+        f'{sr_in_name}:1x3x64x64',
+        f'{sr_in_name}:1x3x1088x1920',
+        f'{sr_in_name}:1x3x1088x1920',
+    )
+    sr_dtype = np.float16 if sr_meta['inputs'][0]['dtype'] == 'fp16' else np.float32
+    sr_in = np.full((1, 3, 256, 256), 0.5, dtype=sr_dtype)
+
+    sr_sess = ort.InferenceSession(sr_path, providers=sr_providers)
+    sr_out = sr_sess.run(None, {sr_in_name: sr_in})[0]
+    if sr_out.shape != (1, 3, 512, 512) or float(np.abs(sr_out).max()) == 0.0:
+        raise RuntimeError(f'SR Fast/Default validation unexpected output: shape={sr_out.shape}')
+
+    sr_ultra_in_name = sr_ultra_meta['inputs'][0]['name']
+    sr_ultra_providers = make_trt_providers(
+        f'{sr_ultra_in_name}:1x3x64x64',
+        f'{sr_ultra_in_name}:1x3x1088x1920',
+        f'{sr_ultra_in_name}:1x3x1088x1920',
+    )
+    sr_ultra_dtype = np.float16 if sr_ultra_meta['inputs'][0]['dtype'] == 'fp16' else np.float32
+    sr_ultra_in = np.full((1, 3, 256, 256), 0.5, dtype=sr_ultra_dtype)
+    sr_ultra_sess = ort.InferenceSession(sr_ultra_path, providers=sr_ultra_providers)
+    sr_ultra_out = sr_ultra_sess.run(None, {sr_ultra_in_name: sr_ultra_in})[0]
+    if sr_ultra_out.shape != (1, 3, 512, 512) or float(np.abs(sr_ultra_out).max()) == 0.0:
+        raise RuntimeError(f'SR Ultra validation unexpected output: shape={sr_ultra_out.shape}')
+
+    rife_in_name = rife_meta['inputs'][0]['name']
+    rife_providers = make_trt_providers(
+        f'{rife_in_name}:1x11x64x64',
+        f'{rife_in_name}:1x11x768x1280',
+        f'{rife_in_name}:1x11x1088x1920',
+    )
+    rife_sess = ort.InferenceSession(rife_path, providers=rife_providers)
+    r_h, r_w = 128, 128
+    r_dtype = np.float16 if rife_meta['inputs'][0]['dtype'] == 'fp16' else np.float32
+    r_in = np.zeros((1, 11, r_h, r_w), dtype=np.float32)
+    r_in[0, 0:3] = 0.25
+    r_in[0, 3:6] = 0.75
+    r_in[0, 6] = 0.5
+    xs = np.linspace(-1.0, 1.0, r_w, dtype=np.float32)[None, :]
+    ys = np.linspace(-1.0, 1.0, r_h, dtype=np.float32)[:, None]
+    r_in[0, 7] = np.broadcast_to(xs, (r_h, r_w))
+    r_in[0, 8] = np.broadcast_to(ys, (r_h, r_w))
+    r_in[0, 9] = 2.0 / (r_w - 1.0)
+    r_in[0, 10] = 2.0 / (r_h - 1.0)
+    r_out = rife_sess.run(None, {rife_in_name: r_in.astype(r_dtype)})[0]
+    if r_out.shape != (1, 3, r_h, r_w) or float(np.abs(r_out).max()) == 0.0:
         raise RuntimeError(f'RIFE validation unexpected output: shape={r_out.shape}')
 
     gpu_validation = {
         'sr_active_providers': sr_sess.get_providers(),
+        'sr_ultra_active_providers': sr_ultra_sess.get_providers(),
         'rife_active_providers': rife_sess.get_providers(),
         'available_providers': avail,
         'sr_verified': True,
+        'sr_ultra_verified': True,
         'rife_verified': True,
     }
-    print(f'[verify] ORT GPU verified: SR={sr_sess.get_providers()} {sr_out.shape}, RIFE={rife_sess.get_providers()} {r_out.shape}')
+    print(f'[verify] ORT GPU verified: SR={sr_sess.get_providers()} {sr_out.shape}, SR_ULTRA={sr_ultra_sess.get_providers()} {sr_ultra_out.shape}, RIFE={rife_sess.get_providers()} {r_out.shape}')
 elif gpu_validation is None:
-    gpu_validation = {'sr_verified': False, 'rife_verified': False, 'note': 'skipped'}
+    gpu_validation = {'sr_verified': False, 'sr_ultra_verified': False, 'rife_verified': False, 'note': 'skipped'}
 
 nvrtc_builtins = sorted(os.path.basename(p) for p in glob.glob(os.path.join(runtime_dir, 'nvrtc-builtins64_*.dll')))
 
+def make_sr_entry(alias_name, orig_name, repo, url, meta):
+    return {
+        'alias_filename': alias_name,
+        'original_filename': orig_name,
+        'source_repo': repo,
+        'source_url': url,
+        'sha256': meta['sha256'],
+        'bytes': meta['bytes'],
+        'opset': meta['opset'],
+        'scale_factor': 2,
+        'dtype': meta['inputs'][0]['dtype'],
+        'channel_order': 'RGB',
+        'value_range': [0.0, 1.0],
+        'value_range_str': '0..1',
+        'alignment_multiple': 16,
+        'recommended_ep': 'TensorRT FP16',
+        'inputs': meta['inputs'],
+        'outputs': meta['outputs'],
+    }
+
 manifest = {
-    'schema_version': 1,
+    'schema_version': 2,
     'generated_at_utc': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
     'runtime': {
         'onnxruntime_version': ort_dll_ver,
@@ -620,29 +912,32 @@ manifest = {
     },
     'gpu_validation': gpu_validation,
     'models': {
-        'sr': {
-            'alias_filename': 'sr_2x.onnx',
-            'original_filename': 'realesr_animevideov3_x2.onnx',
-            'source_repo': 'Gaurox/frameshift-models',
-            'source_url': 'https://huggingface.co/Gaurox/frameshift-models/resolve/main/upscale-video-onnx/realesr_animevideov3_x2.onnx',
-            'sha256': sr_meta['sha256'],
-            'bytes': sr_meta['bytes'],
-            'opset': sr_meta['opset'],
-            'scale_factor': 2,
-            'dtype': sr_meta['inputs'][0]['dtype'],
-            'channel_order': 'RGB',
-            'value_range': [0.0, 1.0],
-            'value_range_str': '0..1',
-            'alignment_multiple': 16,
-            'recommended_ep': 'TensorRT FP16',
-            'inputs': sr_meta['inputs'],
-            'outputs': sr_meta['outputs'],
-        },
+        'sr': make_sr_entry(
+            'sr_2x.onnx',
+            'HD_V3_SuperUltraCompact_fp16io.onnx',
+            'the-database/mpv-AnimeJaNai',
+            'https://github.com/the-database/mpv-AnimeJaNai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip',
+            sr_meta,
+        ),
+        'sr_fast': make_sr_entry(
+            'sr_fast_2x.onnx',
+            'HD_V3_SuperUltraCompact_fp16io.onnx',
+            'the-database/mpv-AnimeJaNai',
+            'https://github.com/the-database/mpv-AnimeJaNai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip',
+            sr_fast_meta,
+        ),
+        'sr_ultra': make_sr_entry(
+            'sr_ultra_2x.onnx',
+            'SPANF3_Perf_b5f48_clean_fp16.onnx',
+            'the-database/mpv-AnimeJaNai',
+            'https://raw.githubusercontent.com/the-database/mpv-AnimeJaNai/main/BuildMpvUpscale2xAnimeJaNai/mpv-upscale-2x_animejanai/animejanai/onnx/2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx',
+            sr_ultra_meta,
+        ),
         'rife': {
             'alias_filename': 'rife_2x.onnx',
-            'original_filename': 'rife_v426_x2.onnx',
-            'source_repo': 'Gaurox/frameshift-models',
-            'source_url': 'https://huggingface.co/Gaurox/frameshift-models/resolve/main/rife/rife_v426_x2.onnx',
+            'original_filename': 'rife_v422l_scale05_11ch_fp16.onnx',
+            'source_repo': 'the-database/animejanai-inference',
+            'source_url': 'https://github.com/the-database/animejanai-inference/releases/download/models-rife-fp16-2/rife-fp16-2.7z',
             'sha256': rife_meta['sha256'],
             'bytes': rife_meta['bytes'],
             'opset': rife_meta['opset'],
@@ -652,13 +947,13 @@ manifest = {
             'channel_order': 'RGB',
             'value_range': [0.0, 1.0],
             'value_range_str': '0..1',
-            'input_mode': 'two_tensors',
+            'input_mode': 'packed_11ch',
             'input_order': [x['name'] for x in rife_meta['inputs']],
             'has_timestep_input': False,
             'timestep_input_name': None,
             'alignment_multiple': 64,
-            'recommended_ep': 'CUDA EP',
-            'ep_notes': 'Dynamic Shape/Range/GridSample ops may stall or partition under TensorRT without static profiles; CUDA EP runs natively at ~12 ms/frame (640x384).',
+            'recommended_ep': 'TensorRT FP16',
+            'ep_notes': '0.5x flow-pyramid RIFE v4.22_lite packed 11ch FP16; TensorRT FP16 dynamic profile [64x64..1920x1088] runs natively at ~4.8 ms (720p) and ~10.3 ms (1080p) on RTX 4060.',
             'inputs': rife_meta['inputs'],
             'outputs': rife_meta['outputs'],
         },

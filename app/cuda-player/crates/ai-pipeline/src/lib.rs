@@ -9,8 +9,13 @@ pub mod session;
 
 pub use cuda_driver::{f16_to_f32, f32_to_f16, CudaDriver, CudaEvent, CudaStream, CudaVramBuffer};
 pub use error::{AiError, Result};
-pub use manifest::{ChannelOrder, ModelManifestEntry, ModelsManifest, RifeInputLayout};
-pub use ort_ffi::{register_runtime_dll_directory, OnnxTensorElementDataType, OrtRuntime};
+pub use manifest::{
+    ChannelOrder, ModelManifestEntry, ModelsManifest, RifeInputLayout, SrModelTier,
+};
+pub use ort_ffi::{
+    register_runtime_dll_directory, CudaEpOptions, OnnxTensorElementDataType, OrtRuntime,
+    TrtEpOptions, DEFAULT_TRT_MAX_WORKSPACE_BYTES,
+};
 pub use runners::{
     default_ep_policy, InferenceStats, RifeFrameLayout, RifeRunner, RifeSchemaKind, SrFrameLayout,
     SrRunner,
@@ -133,6 +138,130 @@ mod tests {
             runners::validate_run_inputs(640, 360, Some((1280, 720)), &[cuda_types::CuDevicePtr(1)], "RIFE"),
             Err(AiError::InvalidDimensions { .. })
         ));
+    }
+
+    #[test]
+    fn unit_sr_tiers_packed11_and_session_config_defaults() {
+        let root = std::env::temp_dir().join(format!(
+            "ai_pipeline_tier_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp tier dir");
+
+        let sr_def = root.join("sr_2x.onnx");
+        let sr_fast = root.join("span_fast_fp16.onnx");
+        let sr_ultra = root.join("span_ultra_fp16.onnx");
+        std::fs::write(&sr_def, b"def").unwrap();
+        std::fs::write(&sr_fast, b"fast").unwrap();
+        std::fs::write(&sr_ultra, b"ultra").unwrap();
+
+        let m_path = root.join("manifest.json");
+        std::fs::write(
+            &m_path,
+            serde_json::json!({
+                "models": {
+                    "sr": { "file": "sr_2x.onnx", "dtype": "fp16" },
+                    "sr_fast": { "file": "span_fast_fp16.onnx", "dtype": "fp16" },
+                    "sr_ultra": { "file": "span_ultra_fp16.onnx", "dtype": "fp16" },
+                    "rife": { "file": "rife_v4.15_lite.onnx", "dtype": "fp16", "input_mode": "packed_11ch", "align_multiple": 32 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let manifest = ModelsManifest::load_from(&m_path).expect("load tier manifest");
+        assert_eq!(manifest.resolve_sr_path_for_tier(SrModelTier::Default), sr_def);
+        assert_eq!(manifest.resolve_sr_path_for_tier(SrModelTier::Fast), sr_fast);
+        assert_eq!(manifest.resolve_sr_path_for_tier(SrModelTier::Ultra), sr_ultra);
+        let rife = manifest.rife.expect("rife");
+        assert_eq!(rife.rife_layout, RifeInputLayout::Packed11Ch);
+        assert_eq!(rife.align_multiple, Some(32));
+
+        let cfg = SessionConfig::with_stream(cuda_types::CuStreamHandle(0))
+            .with_trt_profile_shapes("input:1x3x256x256", "input:1x3x1088x1920", "input:1x3x1088x1920")
+            .with_trt_builder_optimization_level(4);
+        assert_eq!(cfg.trt_max_workspace_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.trt_builder_optimization_level, Some(4));
+        assert!(cfg.trt_timing_cache_enable);
+        assert!(!cfg.trt_append_cuda_fallback);
+        assert_eq!(cfg.trt_profile_min_shapes.as_deref(), Some("input:1x3x256x256"));
+        assert_eq!(cfg.trt_profile_opt_shapes.as_deref(), Some("input:1x3x1088x1920"));
+        assert_eq!(cfg.trt_profile_max_shapes.as_deref(), Some("input:1x3x1088x1920"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unit_trt_profile_defaults_and_overrides() {
+        let sr_entry = ModelManifestEntry {
+            input_names: vec!["input".to_string()],
+            ..Default::default()
+        };
+        let mut cfg = SessionConfig::with_stream(cuda_types::CuStreamHandle(0));
+        runners::apply_default_sr_trt_profile(&mut cfg, Some(&sr_entry));
+        assert_eq!(cfg.trt_profile_min_shapes.as_deref(), Some("input:1x3x64x64"));
+        assert_eq!(
+            cfg.trt_profile_opt_shapes.as_deref(),
+            Some("input:1x3x1088x1920")
+        );
+        assert_eq!(
+            cfg.trt_profile_max_shapes.as_deref(),
+            Some("input:1x3x1088x1920")
+        );
+
+        let mut cuda_cfg = SessionConfig::with_stream(cuda_types::CuStreamHandle(0));
+        cuda_cfg.ep_policy = EpPolicy::CudaOnly;
+        runners::apply_default_sr_trt_profile(&mut cuda_cfg, Some(&sr_entry));
+        assert!(cuda_cfg.trt_profile_min_shapes.is_none());
+
+        let mut extra_override = SessionConfig::with_stream(cuda_types::CuStreamHandle(0));
+        extra_override.trt_extra_options.push((
+            "trt_profile_min_shapes".to_string(),
+            "input:1x3x16x16".to_string(),
+        ));
+        assert!(runners::has_trt_profile_override(
+            &extra_override.trt_extra_options
+        ));
+        runners::apply_default_sr_trt_profile(&mut extra_override, Some(&sr_entry));
+        assert!(extra_override.trt_profile_min_shapes.is_none());
+
+        let rife_packed = ModelManifestEntry {
+            rife_layout: RifeInputLayout::Packed11Ch,
+            input_names: vec!["input".to_string()],
+            ..Default::default()
+        };
+        let mut r_cfg = SessionConfig::with_stream(cuda_types::CuStreamHandle(0));
+        runners::apply_default_rife_trt_profile(&mut r_cfg, Some(&rife_packed));
+        assert_eq!(
+            r_cfg.trt_profile_min_shapes.as_deref(),
+            Some("input:1x11x64x64")
+        );
+        assert_eq!(
+            r_cfg.trt_profile_opt_shapes.as_deref(),
+            Some("input:1x11x768x1280")
+        );
+        assert_eq!(
+            r_cfg.trt_profile_max_shapes.as_deref(),
+            Some("input:1x11x1088x1920")
+        );
+
+        let rife_two = ModelManifestEntry {
+            rife_layout: RifeInputLayout::Two3Ch,
+            input_names: vec!["img0".to_string(), "img1".to_string()],
+            ..Default::default()
+        };
+        let mut r2_cfg = SessionConfig::with_stream(cuda_types::CuStreamHandle(0));
+        runners::apply_default_rife_trt_profile(&mut r2_cfg, Some(&rife_two));
+        assert_eq!(
+            r2_cfg.trt_profile_min_shapes.as_deref(),
+            Some("img0:1x3x64x64,img1:1x3x64x64")
+        );
+        assert_eq!(
+            r2_cfg.trt_profile_max_shapes.as_deref(),
+            Some("img0:1x3x1088x1920,img1:1x3x1088x1920")
+        );
     }
 
     #[test]
@@ -295,6 +424,7 @@ mod tests {
         let stream = driver.create_stream().expect("CUDA stream");
 
         let mut sr = SrRunner::load_default(stream.handle()).expect("init SrRunner");
+        assert_eq!(sr.active_ep(), "TensorRT FP16");
         println!(
             "[SR] active_ep={} input_dtype={:?} output_dtype={:?} order={:?} scale={} align={}",
             sr.active_ep(),
@@ -305,7 +435,11 @@ mod tests {
             sr.align_multiple()
         );
 
-        for (w, h) in [(640u32, 360u32), (1280u32, 720u32)] {
+        for (w, h) in [
+            (640u32, 360u32),
+            (1280u32, 720u32),
+            (1920u32, 1080u32),
+        ] {
             let layout = sr.prepare(w, h).expect("prepare SR buffers");
             upload_nchw_pattern(
                 &driver,
@@ -317,10 +451,10 @@ mod tests {
                 stream.handle(),
             );
 
-            // Warmup (also triggers TensorRT engine compile + disk cache on first shape)
+            // Warmup (also triggers TensorRT engine compile + disk cache on first run)
             let warmup = sr.run(stream.handle(), true).expect("SR warmup");
             let mut sum_ms = 0.0f32;
-            const ITERS: u32 = 3;
+            const ITERS: u32 = 5;
             let mut last_ep = warmup.active_ep;
             for _ in 0..ITERS {
                 let st = sr.run(stream.handle(), true).expect("SR timed run");
@@ -328,6 +462,7 @@ mod tests {
                 last_ep = st.active_ep;
             }
             let avg_ms = sum_ms / ITERS as f32;
+            let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
 
             let (min_v, max_v, mean_v, nonzero, _) = download_nchw_stats(
                 &driver,
@@ -338,7 +473,7 @@ mod tests {
                 stream.handle(),
             );
             println!(
-                "[SR {w}x{h} -> {}x{} (padded {}x{})] ep={last_ep} warmup_gpu_ms={:.2} avg_gpu_ms={:.2} min={:.4} max={:.4} mean={:.4} nonzero={}",
+                "[SR {w}x{h} -> {}x{} (padded {}x{})] ep={last_ep} warmup_gpu_ms={:.2} avg_gpu_ms={:.2} fps={fps:.1} min={:.4} max={:.4} mean={:.4} nonzero={}",
                 layout.output_logical_width,
                 layout.output_logical_height,
                 layout.output_padded_width,
@@ -350,9 +485,21 @@ mod tests {
                 mean_v,
                 nonzero
             );
+            assert_eq!(last_ep, "TensorRT FP16");
             assert!(nonzero > 1000, "SR output unexpectedly empty");
             assert!(max_v > min_v + 0.05, "SR output lacks dynamic range");
         }
+        // CachedIoBinding: 3 distinct resolutions -> 3 misses (warmup) + 15 hits (ITERS*3).
+        println!(
+            "[SR] CachedIoBinding hits={} misses={} cached_slots={}",
+            sr.session().io_binding_hits(),
+            sr.session().io_binding_misses(),
+            sr.session().cached_binding_count()
+        );
+        assert!(
+            sr.session().io_binding_hits() >= 15,
+            "expected CachedIoBinding hits on repeated SR frames"
+        );
 
         if sr.active_ep() == "TensorRT FP16" {
             let cache_entries = std::fs::read_dir(trt_cache_dir())
@@ -361,6 +508,89 @@ mod tests {
             println!("[SR] trt_cache_dir entries={cache_entries}");
             assert!(cache_entries > 0, "expected TRT engine cache files");
         }
+    }
+
+    #[test]
+    fn ort_sr_ultra_tier_zero_copy_720p_and_1080p() {
+        let manifest = ModelsManifest::load_default().expect("load manifest");
+        let ultra_path = manifest.resolve_sr_path_for_tier(SrModelTier::Ultra);
+        assert!(
+            ultra_path.exists(),
+            "missing SR Ultra ONNX model at {}",
+            ultra_path.display()
+        );
+
+        let driver = CudaDriver::global().expect("CUDA driver");
+        let stream = driver.create_stream().expect("CUDA stream");
+
+        let mut sr = SrRunner::load_for_tier(SrModelTier::Ultra, stream.handle())
+            .expect("init SrRunner::Ultra");
+        assert_eq!(sr.active_ep(), "TensorRT FP16");
+        assert_eq!(sr.input_dtype(), TensorDtype::Fp16);
+        assert_eq!(sr.output_dtype(), TensorDtype::Fp16);
+        println!(
+            "[SR-ULTRA] path={} ep={} input_dtype={:?} output_dtype={:?} scale={} align={}",
+            ultra_path.display(),
+            sr.active_ep(),
+            sr.input_dtype(),
+            sr.output_dtype(),
+            sr.scale(),
+            sr.align_multiple()
+        );
+
+        for (w, h) in [(1280u32, 720u32), (1920u32, 1080u32)] {
+            let layout = sr.prepare(w, h).expect("prepare SR Ultra buffers");
+            upload_nchw_pattern(
+                &driver,
+                layout.input_ptr,
+                layout.padded_width,
+                layout.padded_height,
+                layout.input_dtype,
+                w as f32 * 0.35,
+                stream.handle(),
+            );
+
+            let warmup = sr.run(stream.handle(), true).expect("SR Ultra warmup");
+            let mut sum_ms = 0.0f32;
+            const ITERS: u32 = 5;
+            let mut last_ep = warmup.active_ep;
+            for _ in 0..ITERS {
+                let st = sr.run(stream.handle(), true).expect("SR Ultra timed run");
+                sum_ms += st.gpu_ms;
+                last_ep = st.active_ep;
+            }
+            let avg_ms = sum_ms / ITERS as f32;
+            let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
+
+            let (min_v, max_v, mean_v, nonzero, _) = download_nchw_stats(
+                &driver,
+                layout.output_ptr,
+                layout.output_padded_width,
+                layout.output_padded_height,
+                layout.output_dtype,
+                stream.handle(),
+            );
+            println!(
+                "[SR-ULTRA {w}x{h} -> {}x{} (padded {}x{})] ep={last_ep} warmup_gpu_ms={:.2} avg_gpu_ms={:.2} fps={fps:.1} min={:.4} max={:.4} mean={:.4} nonzero={}",
+                layout.output_logical_width,
+                layout.output_logical_height,
+                layout.output_padded_width,
+                layout.output_padded_height,
+                warmup.gpu_ms,
+                avg_ms,
+                min_v,
+                max_v,
+                mean_v,
+                nonzero
+            );
+            assert_eq!(last_ep, "TensorRT FP16");
+            assert!(nonzero > 1000, "SR Ultra output unexpectedly empty");
+            assert!(max_v > min_v + 0.05, "SR Ultra output lacks dynamic range");
+        }
+        assert!(
+            sr.session().io_binding_hits() >= 10,
+            "expected CachedIoBinding hits on repeated SR Ultra frames"
+        );
     }
 
     #[test]
@@ -377,6 +607,8 @@ mod tests {
         let stream = driver.create_stream().expect("CUDA stream");
 
         let mut rife = RifeRunner::load_default(stream.handle()).expect("init RifeRunner");
+        assert_eq!(rife.active_ep(), "TensorRT FP16");
+        assert_eq!(rife.schema(), RifeSchemaKind::Packed11Ch);
         println!(
             "[RIFE] active_ep={} schema={:?} input_dtype={:?} output_dtype={:?} order={:?} align={}",
             rife.active_ep(),
@@ -387,7 +619,11 @@ mod tests {
             rife.align_multiple()
         );
 
-        for (w, h) in [(640u32, 360u32), (1280u32, 720u32)] {
+        for (w, h) in [
+            (640u32, 360u32),
+            (1280u32, 720u32),
+            (1920u32, 1080u32),
+        ] {
             let layout = rife.prepare(w, h).expect("prepare RIFE buffers");
             upload_nchw_pattern(
                 &driver,
@@ -410,7 +646,7 @@ mod tests {
 
             let warmup = rife.run(0.5, stream.handle(), true).expect("RIFE warmup");
             let mut sum_ms = 0.0f32;
-            const ITERS: u32 = 3;
+            const ITERS: u32 = 5;
             let mut last_ep = warmup.active_ep;
             for _ in 0..ITERS {
                 let st = rife
@@ -420,6 +656,7 @@ mod tests {
                 last_ep = st.active_ep;
             }
             let avg_ms = sum_ms / ITERS as f32;
+            let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
 
             let (min_v, max_v, mean_v, nonzero, _) = download_nchw_stats(
                 &driver,
@@ -430,7 +667,7 @@ mod tests {
                 stream.handle(),
             );
             println!(
-                "[RIFE {w}x{h} (padded {}x{})] ep={last_ep} warmup_gpu_ms={:.2} avg_gpu_ms={:.2} min={:.4} max={:.4} mean={:.4} nonzero={}",
+                "[RIFE {w}x{h} (padded {}x{})] ep={last_ep} warmup_gpu_ms={:.2} avg_gpu_ms={:.2} fps={fps:.1} min={:.4} max={:.4} mean={:.4} nonzero={}",
                 layout.padded_width,
                 layout.padded_height,
                 warmup.gpu_ms,
@@ -440,6 +677,7 @@ mod tests {
                 mean_v,
                 nonzero
             );
+            assert_eq!(last_ep, "TensorRT FP16");
             assert!(nonzero > 1000, "RIFE output unexpectedly empty");
             assert!(max_v > min_v + 0.05, "RIFE output lacks dynamic range");
 
@@ -486,6 +724,16 @@ mod tests {
             assert!(diff0 > 0.005, "RIFE output matches frame0 unchanged");
             assert!(diff1 > 0.005, "RIFE output matches frame1 unchanged");
         }
+        println!(
+            "[RIFE] CachedIoBinding hits={} misses={} cached_slots={}",
+            rife.session().io_binding_hits(),
+            rife.session().io_binding_misses(),
+            rife.session().cached_binding_count()
+        );
+        assert!(
+            rife.session().io_binding_hits() >= 15,
+            "expected CachedIoBinding hits on repeated RIFE frames"
+        );
     }
 
     #[test]

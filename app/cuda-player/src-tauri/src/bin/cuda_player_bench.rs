@@ -1,7 +1,9 @@
+use cuda_core::{CudaEvent};
 use cuda_types::{assets_root, AiMode, CompareConfig};
 use danmaku_cuda_player_lib::pipeline::GpuVideoPipeline;
-use nvdec::{Demuxer, NvdecConfig, NvdecDecoder};
+use nvdec::{Demuxer, GpuFrame, NvdecConfig, NvdecDecoder};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -124,6 +126,7 @@ fn run_clip_mode(
             }
         }
     }
+    let _ = pipeline.synchronize_stream();
 
     // Timed streaming pass
     pipeline.reset_temporal();
@@ -152,6 +155,8 @@ fn run_clip_mode(
 
     let wall_start = Instant::now();
     let mut eof = false;
+    let mut retired: VecDeque<(GpuFrame, CudaEvent, CudaEvent)> = VecDeque::with_capacity(3);
+    let mut free_events: Vec<(CudaEvent, CudaEvent)> = Vec::with_capacity(4);
 
     while !eof {
         let t_nv0 = Instant::now();
@@ -177,6 +182,33 @@ fn run_clip_mode(
                     break;
                 }
             }
+            while let Some(front) = retired.front() {
+                if CudaEvent::elapsed_ms(&front.1, &front.2).is_ok() {
+                    if let Some((done_f, s, e)) = retired.pop_front() {
+                        drop(done_f);
+                        free_events.push((s, e));
+                    }
+                } else {
+                    break;
+                }
+            }
+            while retired.len() >= 2 {
+                if let Some((oldest_f, s, e)) = retired.pop_front() {
+                    let _ = e.synchronize();
+                    drop(oldest_f);
+                    free_events.push((s, e));
+                }
+            }
+            let (s_ev, e_ev) = if let Some(pair) = free_events.pop() {
+                pair
+            } else {
+                (
+                    pipeline.create_stream_event()?,
+                    pipeline.create_stream_event()?,
+                )
+            };
+            pipeline.record_stream_event(&s_ev)?;
+
             let step_t0 = Instant::now();
             let metrics = pipeline.process_and_present_frame(
                 &f,
@@ -186,6 +218,8 @@ fn run_clip_mode(
                 true,
                 |_| true,
             )?;
+            pipeline.record_stream_event(&e_ev)?;
+            retired.push_back((f, s_ev, e_ev));
             let step_wall_ms = step_t0.elapsed().as_secs_f32() * 1000.0 + per_frame_nvdec;
 
             source_frames += 1;
@@ -212,6 +246,10 @@ fn run_clip_mode(
             }
         }
     }
+    let _ = pipeline.synchronize_stream();
+    retired.clear();
+    pipeline.release_all_enhance_sessions();
+    pipeline.release_frame_buffers();
 
     let elapsed_secs = wall_start.elapsed().as_secs_f64().max(1e-6);
     let effective_fps = (presented_frames as f64 / elapsed_secs) as f32;

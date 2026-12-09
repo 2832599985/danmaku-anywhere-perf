@@ -21,7 +21,16 @@ pub mod ffi {
     pub type CUgraphicsResource = *mut c_void;
 
     pub const CUDA_SUCCESS: CUresult = 0;
+    pub const CUDA_ERROR_INVALID_VALUE: CUresult = 1;
     pub const CUDA_ERROR_NOT_READY: CUresult = 600;
+    pub const CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE: CUresult = 708;
+
+    pub const CU_CTX_SCHED_AUTO: u32 = 0x00;
+    pub const CU_CTX_SCHED_SPIN: u32 = 0x01;
+    pub const CU_CTX_SCHED_YIELD: u32 = 0x02;
+    pub const CU_CTX_SCHED_BLOCKING_SYNC: u32 = 0x04;
+    pub const CU_CTX_SCHED_MASK: u32 = 0x07;
+    pub const CU_CTX_MAP_HOST: u32 = 0x08;
 
     pub const CU_MEMORYTYPE_HOST: u32 = 1;
     pub const CU_MEMORYTYPE_DEVICE: u32 = 2;
@@ -117,8 +126,13 @@ pub mod ffi {
     pub type CuDevicePrimaryCtxRetainFn =
         unsafe extern "system" fn(pctx: *mut CUcontext, dev: CUdevice) -> CUresult;
     pub type CuDevicePrimaryCtxReleaseFn = unsafe extern "system" fn(dev: CUdevice) -> CUresult;
+    pub type CuDevicePrimaryCtxSetFlagsFn =
+        unsafe extern "system" fn(dev: CUdevice, flags: u32) -> CUresult;
+    pub type CuDevicePrimaryCtxGetStateFn =
+        unsafe extern "system" fn(dev: CUdevice, flags: *mut u32, active: *mut i32) -> CUresult;
     pub type CuCtxSetCurrentFn = unsafe extern "system" fn(ctx: CUcontext) -> CUresult;
     pub type CuCtxGetCurrentFn = unsafe extern "system" fn(pctx: *mut CUcontext) -> CUresult;
+    pub type CuCtxGetFlagsFn = unsafe extern "system" fn(flags: *mut u32) -> CUresult;
     pub type CuCtxSynchronizeFn = unsafe extern "system" fn() -> CUresult;
 
     pub type CuMemAllocV2Fn =
@@ -172,6 +186,7 @@ pub mod ffi {
         unsafe extern "system" fn(ph_event: *mut CUevent, flags: u32) -> CUresult;
     pub type CuEventRecordFn =
         unsafe extern "system" fn(h_event: CUevent, h_stream: CUstream) -> CUresult;
+    pub type CuEventQueryFn = unsafe extern "system" fn(h_event: CUevent) -> CUresult;
     pub type CuEventSynchronizeFn = unsafe extern "system" fn(h_event: CUevent) -> CUresult;
     pub type CuEventElapsedTimeFn = unsafe extern "system" fn(
         p_milliseconds: *mut f32,
@@ -260,8 +275,11 @@ pub struct CudaDriverApi {
 
     pub cu_device_primary_ctx_retain: CuDevicePrimaryCtxRetainFn,
     pub cu_device_primary_ctx_release: CuDevicePrimaryCtxReleaseFn,
+    pub cu_device_primary_ctx_set_flags: Option<CuDevicePrimaryCtxSetFlagsFn>,
+    pub cu_device_primary_ctx_get_state: Option<CuDevicePrimaryCtxGetStateFn>,
     pub cu_ctx_set_current: CuCtxSetCurrentFn,
     pub cu_ctx_get_current: CuCtxGetCurrentFn,
+    pub cu_ctx_get_flags: Option<CuCtxGetFlagsFn>,
     pub cu_ctx_synchronize: CuCtxSynchronizeFn,
 
     pub cu_mem_alloc: CuMemAllocV2Fn,
@@ -282,6 +300,7 @@ pub struct CudaDriverApi {
 
     pub cu_event_create: CuEventCreateFn,
     pub cu_event_record: CuEventRecordFn,
+    pub cu_event_query: Option<CuEventQueryFn>,
     pub cu_event_synchronize: CuEventSynchronizeFn,
     pub cu_event_elapsed_time: CuEventElapsedTimeFn,
     pub cu_event_destroy: CuEventDestroyV2Fn,
@@ -384,8 +403,15 @@ impl CudaDriver {
                 cu_mem_get_info: load_sym(&lib, "cuMemGetInfo_v2")?,
                 cu_device_primary_ctx_retain: load_sym(&lib, "cuDevicePrimaryCtxRetain")?,
                 cu_device_primary_ctx_release,
+                cu_device_primary_ctx_set_flags: load_opt_sym(
+                    &lib,
+                    "cuDevicePrimaryCtxSetFlags_v2",
+                )
+                .or_else(|| load_opt_sym(&lib, "cuDevicePrimaryCtxSetFlags")),
+                cu_device_primary_ctx_get_state: load_opt_sym(&lib, "cuDevicePrimaryCtxGetState"),
                 cu_ctx_set_current: load_sym(&lib, "cuCtxSetCurrent")?,
                 cu_ctx_get_current: load_sym(&lib, "cuCtxGetCurrent")?,
+                cu_ctx_get_flags: load_opt_sym(&lib, "cuCtxGetFlags"),
                 cu_ctx_synchronize: load_sym(&lib, "cuCtxSynchronize")?,
                 cu_mem_alloc: load_sym(&lib, "cuMemAlloc_v2")?,
                 cu_mem_free: load_sym(&lib, "cuMemFree_v2")?,
@@ -402,6 +428,7 @@ impl CudaDriver {
                 cu_stream_destroy: load_sym(&lib, "cuStreamDestroy_v2")?,
                 cu_event_create: load_sym(&lib, "cuEventCreate")?,
                 cu_event_record: load_sym(&lib, "cuEventRecord")?,
+                cu_event_query: load_opt_sym(&lib, "cuEventQuery"),
                 cu_event_synchronize: load_sym(&lib, "cuEventSynchronize")?,
                 cu_event_elapsed_time: load_sym(&lib, "cuEventElapsedTime")?,
                 cu_event_destroy: load_sym(&lib, "cuEventDestroy_v2")?,
@@ -668,6 +695,46 @@ impl CudaContext {
     }
 
     pub fn retain_primary_on(device: CudaDevice) -> Result<Self> {
+        // Request blocking CPU synchronization instead of 100% busy-wait spin polling on
+        // stream/context/D2H waits. Falls back cleanly if another component already activated
+        // the primary context under older drivers that disallow changing flags once active.
+        if let Some(set_flags) = device.driver().api.cu_device_primary_ctx_set_flags {
+            let mut desired_flags = CU_CTX_SCHED_BLOCKING_SYNC;
+            let mut already_blocking = false;
+            if let Some(get_state) = device.driver().api.cu_device_primary_ctx_get_state {
+                let mut existing_flags = 0u32;
+                let mut active = 0i32;
+                let rc_state =
+                    unsafe { get_state(device.raw(), &mut existing_flags, &mut active) };
+                if rc_state == CUDA_SUCCESS {
+                    already_blocking =
+                        active != 0 && (existing_flags & CU_CTX_SCHED_MASK) == CU_CTX_SCHED_BLOCKING_SYNC;
+                    desired_flags =
+                        (existing_flags & !CU_CTX_SCHED_MASK) | CU_CTX_SCHED_BLOCKING_SYNC;
+                }
+            }
+            if !already_blocking {
+                let rc_flags = unsafe { set_flags(device.raw(), desired_flags) };
+                if rc_flags != CUDA_SUCCESS {
+                    if rc_flags == CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE {
+                        tracing::debug!(
+                            "primary CUDA context on device {} already active; retaining existing scheduling flags",
+                            device.ordinal()
+                        );
+                    } else {
+                        let err = device
+                            .driver()
+                            .make_error(rc_flags, "cuDevicePrimaryCtxSetFlags");
+                        tracing::warn!(
+                            error = %err,
+                            "cuDevicePrimaryCtxSetFlags({:#x}) fell back before retain",
+                            desired_flags
+                        );
+                    }
+                }
+            }
+        }
+
         let mut raw: CUcontext = std::ptr::null_mut();
         let rc = unsafe {
             (device.driver().api.cu_device_primary_ctx_retain)(&mut raw, device.raw())
@@ -688,6 +755,43 @@ impl CudaContext {
                 raw,
             }),
         })
+    }
+
+    /// Queries the active primary context state `(flags, active)` on `device`.
+    pub fn primary_ctx_state(device: &CudaDevice) -> Result<(u32, bool)> {
+        let get_state = device
+            .driver()
+            .api
+            .cu_device_primary_ctx_get_state
+            .ok_or_else(|| {
+                CudaError::InvalidArgument(
+                    "cuDevicePrimaryCtxGetState missing from nvcuda.dll".to_owned(),
+                )
+            })?;
+        let mut flags = 0u32;
+        let mut active = 0i32;
+        let rc = unsafe { get_state(device.raw(), &mut flags, &mut active) };
+        device
+            .driver()
+            .check(rc, "cuDevicePrimaryCtxGetState")?;
+        Ok((flags, active != 0))
+    }
+
+    /// Returns the flags of the current CUDA context (`cuCtxGetFlags`).
+    pub fn flags(&self) -> Result<u32> {
+        let get_flags = self.inner.driver.api.cu_ctx_get_flags.ok_or_else(|| {
+            CudaError::InvalidArgument("cuCtxGetFlags missing from nvcuda.dll".to_owned())
+        })?;
+        self.inner.ensure_current()?;
+        let mut flags = 0u32;
+        let rc = unsafe { get_flags(&mut flags) };
+        self.inner.driver.check(rc, "cuCtxGetFlags")?;
+        Ok(flags)
+    }
+
+    /// Returns `true` when this context uses `CU_CTX_SCHED_BLOCKING_SYNC` (`0x04`).
+    pub fn is_blocking_sync(&self) -> Result<bool> {
+        Ok((self.flags()? & CU_CTX_SCHED_MASK) == CU_CTX_SCHED_BLOCKING_SYNC)
     }
 
     #[inline]
@@ -1226,6 +1330,19 @@ impl CudaBuffer {
         Ok(())
     }
 
+    /// Releases the underlying CUDA device memory immediately without waiting for `Drop`.
+    pub fn release(&mut self) {
+        if self.ptr != 0 {
+            let _ = self.ctx.ensure_current();
+            let rc = unsafe { (self.ctx.driver.api.cu_mem_free)(self.ptr) };
+            if rc != CUDA_SUCCESS {
+                tracing::warn!("cuMemFree_v2 failed during release: code={rc}");
+            }
+            self.ptr = 0;
+            self.size_bytes = 0;
+        }
+    }
+
     #[inline]
     pub fn ptr(&self) -> CuDevicePtr {
         CuDevicePtr(self.ptr)
@@ -1395,8 +1512,10 @@ unsafe impl Send for CudaEvent {}
 unsafe impl Sync for CudaEvent {}
 
 impl CudaEvent {
+    /// Creates a CUDA timing event using `CU_EVENT_BLOCKING_SYNC` (`0x01`) so `synchronize()`
+    /// yields the OS thread instead of spin-polling a CPU core while preserving hardware timing.
     pub fn new(ctx: &CudaContext) -> Result<Self> {
-        Self::new_with_flags(ctx, CU_EVENT_DEFAULT)
+        Self::new_with_flags(ctx, CU_EVENT_BLOCKING_SYNC)
     }
 
     pub fn new_with_flags(ctx: &CudaContext, flags: u32) -> Result<Self> {
@@ -1419,6 +1538,22 @@ impl CudaEvent {
         self.ctx.ensure_current()?;
         let rc = unsafe { (self.ctx.driver.api.cu_event_record)(self.raw, stream.as_ptr()) };
         self.ctx.driver.check(rc, "cuEventRecord")
+    }
+
+    /// Non-blocking readiness check (`cuEventQuery`).
+    pub fn is_ready(&self) -> Result<bool> {
+        let query_fn = self.ctx.driver.api.cu_event_query.ok_or_else(|| {
+            CudaError::InvalidArgument("cuEventQuery missing from nvcuda.dll".to_owned())
+        })?;
+        self.ctx.ensure_current()?;
+        let rc = unsafe { query_fn(self.raw) };
+        if rc == CUDA_SUCCESS {
+            Ok(true)
+        } else if rc == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            Err(self.ctx.driver.make_error(rc, "cuEventQuery"))
+        }
     }
 
     pub fn synchronize(&self) -> Result<()> {
@@ -1475,6 +1610,14 @@ impl CudaTimer {
     pub fn elapsed_ms(&self) -> Result<f32> {
         self.end.synchronize()?;
         CudaEvent::elapsed_ms(&self.start, &self.end)
+    }
+
+    /// Non-blocking timer readout: returns `Ok(Some(ms))` if `stop` has completed, or `Ok(None)` if pending.
+    pub fn try_elapsed_ms(&self) -> Result<Option<f32>> {
+        if !self.end.is_ready()? {
+            return Ok(None);
+        }
+        Ok(Some(CudaEvent::elapsed_ms(&self.start, &self.end)?))
     }
 
     /// Records start, invokes `op`, records stop, synchronizes, and returns `(result, elapsed_ms)`.

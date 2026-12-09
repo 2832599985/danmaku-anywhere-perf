@@ -1,6 +1,8 @@
 use crate::cuda_driver::{f32_to_f16, CudaDriver, CudaEvent, CudaVramBuffer};
 use crate::error::{AiError, Result};
-use crate::manifest::{ChannelOrder, ModelManifestEntry, ModelsManifest, RifeInputLayout};
+use crate::manifest::{
+    ChannelOrder, ModelManifestEntry, ModelsManifest, RifeInputLayout, SrModelTier,
+};
 use crate::ort_ffi::{OnnxTensorElementDataType, OrtTensorMetadata};
 use crate::session::{
     align_up, resolve_tensor_dtype, AdaptiveOrtSession, BoundTensorSpec, EpPolicy, SessionConfig,
@@ -45,6 +47,74 @@ pub(crate) fn resolve_padded_dims(
         align_up(width, align_multiple),
         align_up(height, align_multiple),
     ))
+}
+
+pub(crate) fn has_trt_profile_override(extra: &[(String, String)]) -> bool {
+    extra.iter().any(|(k, _)| {
+        matches!(
+            k.as_str(),
+            "trt_profile_min_shapes" | "trt_profile_opt_shapes" | "trt_profile_max_shapes"
+        )
+    })
+}
+
+fn has_trt_profile_config(config: &SessionConfig) -> bool {
+    config.trt_profile_min_shapes.is_some()
+        || config.trt_profile_opt_shapes.is_some()
+        || config.trt_profile_max_shapes.is_some()
+        || has_trt_profile_override(&config.trt_extra_options)
+}
+
+pub(crate) fn apply_default_sr_trt_profile(
+    config: &mut SessionConfig,
+    manifest_entry: Option<&ModelManifestEntry>,
+) {
+    if config.ep_policy == EpPolicy::CudaOnly || has_trt_profile_config(config) {
+        return;
+    }
+    let Some(input_name) = manifest_entry.and_then(|e| e.input_names.first()) else {
+        return;
+    };
+    config.trt_profile_min_shapes = Some(format!("{input_name}:1x3x64x64"));
+    config.trt_profile_opt_shapes = Some(format!("{input_name}:1x3x1088x1920"));
+    config.trt_profile_max_shapes = Some(format!("{input_name}:1x3x1088x1920"));
+}
+
+pub(crate) fn apply_default_rife_trt_profile(
+    config: &mut SessionConfig,
+    manifest_entry: Option<&ModelManifestEntry>,
+) {
+    if config.ep_policy == EpPolicy::CudaOnly || has_trt_profile_config(config) {
+        return;
+    }
+    let Some(entry) = manifest_entry else {
+        return;
+    };
+    if entry.input_names.is_empty() {
+        return;
+    }
+    match entry.rife_layout {
+        RifeInputLayout::Packed11Ch => {
+            let name = &entry.input_names[0];
+            config.trt_profile_min_shapes = Some(format!("{name}:1x11x64x64"));
+            config.trt_profile_opt_shapes = Some(format!("{name}:1x11x768x1280"));
+            config.trt_profile_max_shapes = Some(format!("{name}:1x11x1088x1920"));
+        }
+        RifeInputLayout::Concat6Ch if entry.input_names.len() == 1 => {
+            let name = &entry.input_names[0];
+            config.trt_profile_min_shapes = Some(format!("{name}:1x6x64x64"));
+            config.trt_profile_opt_shapes = Some(format!("{name}:1x6x768x1280"));
+            config.trt_profile_max_shapes = Some(format!("{name}:1x6x1088x1920"));
+        }
+        RifeInputLayout::Two3Ch if entry.input_names.len() == 2 => {
+            let a = &entry.input_names[0];
+            let b = &entry.input_names[1];
+            config.trt_profile_min_shapes = Some(format!("{a}:1x3x64x64,{b}:1x3x64x64"));
+            config.trt_profile_opt_shapes = Some(format!("{a}:1x3x768x1280,{b}:1x3x768x1280"));
+            config.trt_profile_max_shapes = Some(format!("{a}:1x3x1088x1920,{b}:1x3x1088x1920"));
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn validate_run_inputs(
@@ -134,21 +204,29 @@ impl SrRunner {
     /// Opens the default SR model (`%LOCALAPPDATA%\danmaku-cuda-player\models\sr_2x.onnx`
     /// or `manifest.json` override) with `EpPolicy::TensorRtFirst`.
     pub fn load_default(stream: CuStreamHandle) -> Result<Self> {
+        Self::load_for_tier(SrModelTier::Default, stream)
+    }
+
+    /// Opens the SR model for the requested `SrModelTier` (`Fast` / `Default` / `Ultra`)
+    /// from `manifest.json` (falling back cleanly to the default `sr_2x.onnx` if tier-specific
+    /// overrides are absent).
+    pub fn load_for_tier(tier: SrModelTier, stream: CuStreamHandle) -> Result<Self> {
+        Self::load_with_config(tier, SessionConfig::with_stream(stream))
+    }
+
+    pub fn load_with_config(tier: SrModelTier, config: SessionConfig) -> Result<Self> {
         let manifest = ModelsManifest::load_default()?;
-        let path = manifest.resolve_sr_path();
-        Self::from_path(
-            &path,
-            manifest.sr.as_ref(),
-            SessionConfig::with_stream(stream),
-        )
+        let path = manifest.resolve_sr_path_for_tier(tier);
+        Self::from_path(&path, manifest.sr_entry_for_tier(tier), config)
     }
 
     pub fn from_path(
         model_path: &Path,
         manifest_entry: Option<&ModelManifestEntry>,
-        config: SessionConfig,
+        mut config: SessionConfig,
     ) -> Result<Self> {
         let driver = CudaDriver::global()?;
+        apply_default_sr_trt_profile(&mut config, manifest_entry);
         let session = AdaptiveOrtSession::load(model_path, config)?;
         let model_label = model_path.display().to_string();
         let insp = session.inspection();
@@ -284,7 +362,11 @@ impl SrRunner {
         let out_bytes =
             3usize * out_pad_w as usize * out_pad_h as usize * dtype_bytes(self.output_dtype);
 
-        self.session.clear_bindings();
+        let will_realloc =
+            in_bytes > self.input_buf.capacity_bytes() || out_bytes > self.output_buf.capacity_bytes();
+        if will_realloc {
+            self.session.clear_bindings();
+        }
         let grew_in = self.input_buf.ensure_capacity(in_bytes)?;
         let grew_out = self.output_buf.ensure_capacity(out_bytes)?;
         if grew_in || grew_out {
@@ -420,6 +502,8 @@ pub enum RifeSchemaKind {
     Concat6Ch,
     /// Two `[1, 3, H, W]` input tensors (`img0`, `img1`).
     Two3Ch,
+    /// Single `[1, 11, H, W]` packed tensor (`img0[3], img1[3], t[1], meshX[1], meshY[1], mulW[1], mulH[1]`).
+    Packed11Ch,
 }
 
 #[derive(Debug, Clone)]
@@ -472,28 +556,32 @@ pub struct RifeRunner {
     channel_order: ChannelOrder,
     align_multiple: u32,
     static_hw: Option<(u32, u32)>,
+    default_stream: CuStreamHandle,
     current_layout: Option<RifeFrameLayout>,
     cached_timestep_key: Option<(u32, u32, u32)>,
+    cached_packed11_hw: Option<(u32, u32)>,
     last_gpu_ms: f32,
 }
 
 impl RifeRunner {
     pub fn load_default(stream: CuStreamHandle) -> Result<Self> {
+        Self::load_with_config(SessionConfig::with_stream(stream))
+    }
+
+    pub fn load_with_config(config: SessionConfig) -> Result<Self> {
         let manifest = ModelsManifest::load_default()?;
         let path = manifest.resolve_rife_path();
-        Self::from_path(
-            &path,
-            manifest.rife.as_ref(),
-            SessionConfig::with_stream(stream),
-        )
+        Self::from_path(&path, manifest.rife.as_ref(), config)
     }
 
     pub fn from_path(
         model_path: &Path,
         manifest_entry: Option<&ModelManifestEntry>,
-        config: SessionConfig,
+        mut config: SessionConfig,
     ) -> Result<Self> {
+        let default_stream = config.stream;
         let driver = CudaDriver::global()?;
+        apply_default_rife_trt_profile(&mut config, manifest_entry);
         let session = AdaptiveOrtSession::load(model_path, config)?;
         let model_label = model_path.display().to_string();
         let insp = session.inspection();
@@ -527,7 +615,15 @@ impl RifeRunner {
             )
         } else if image_inputs.len() == 1 {
             let ch = image_inputs[0].shape[1];
-            if ch == 6 || manifest_entry.map(|e| e.rife_layout) == Some(RifeInputLayout::Concat6Ch)
+            if ch == 11
+                || manifest_entry.map(|e| e.rife_layout) == Some(RifeInputLayout::Packed11Ch)
+            {
+                (
+                    RifeSchemaKind::Packed11Ch,
+                    vec![image_inputs[0].name.clone()],
+                )
+            } else if ch == 6
+                || manifest_entry.map(|e| e.rife_layout) == Some(RifeInputLayout::Concat6Ch)
             {
                 (
                     RifeSchemaKind::Concat6Ch,
@@ -547,6 +643,10 @@ impl RifeRunner {
                                     .to_string(),
                         })
                     }
+                    RifeInputLayout::Packed11Ch => (
+                        RifeSchemaKind::Packed11Ch,
+                        vec![image_inputs[0].name.clone()],
+                    ),
                     _ => (
                         RifeSchemaKind::Concat6Ch,
                         vec![image_inputs[0].name.clone()],
@@ -592,28 +692,31 @@ impl RifeRunner {
             None
         };
 
-        // RIFE v4.x multi-scale IFNet pyramid requires padding to a multiple of 32/64.
-        // Default to 64 so both standard and scale=0.5 / UHD RIFE models execute safely.
+        // RIFE v4.x (including scale=0.5 4-level pyramid) requires H/W multiple of 64.
         let align_multiple = manifest_entry
             .and_then(|e| e.align_multiple)
             .unwrap_or(64)
             .max(1);
 
-        let timestep_spec = timestep_meta.map(|tm| {
-            let norm_shape: Vec<i64> = tm
-                .shape
-                .iter()
-                .map(|&d| if d <= 0 { 1 } else { d })
-                .collect();
-            let is_spatial = tm.shape.len() == 4
-                && (tm.shape[2] <= 0 || tm.shape[2] > 1 || tm.shape[3] <= 0 || tm.shape[3] > 1);
-            TimestepBindingSpec {
-                name: tm.name.clone(),
-                elem_type: tm.element_type,
-                shape: norm_shape,
-                is_spatial,
-            }
-        });
+        let timestep_spec = if schema == RifeSchemaKind::Packed11Ch {
+            None
+        } else {
+            timestep_meta.map(|tm| {
+                let norm_shape: Vec<i64> = tm
+                    .shape
+                    .iter()
+                    .map(|&d| if d <= 0 { 1 } else { d })
+                    .collect();
+                let is_spatial = tm.shape.len() == 4
+                    && (tm.shape[2] <= 0 || tm.shape[2] > 1 || tm.shape[3] <= 0 || tm.shape[3] > 1);
+                TimestepBindingSpec {
+                    name: tm.name.clone(),
+                    elem_type: tm.element_type,
+                    shape: norm_shape,
+                    is_spatial,
+                }
+            })
+        };
 
         let output_name = out_meta.name.clone();
         let input_buf_a = CudaVramBuffer::new(Arc::clone(&driver), 64)?;
@@ -641,8 +744,10 @@ impl RifeRunner {
             channel_order,
             align_multiple,
             static_hw,
+            default_stream,
             current_layout: None,
             cached_timestep_key: None,
+            cached_packed11_hw: None,
             last_gpu_ms: 0.0,
         })
     }
@@ -685,40 +790,70 @@ impl RifeRunner {
 
     /// Allocates/grows persistent VRAM buffers for `(width, height)` padded to `align_multiple`.
     ///
-    /// For `Concat6Ch` models (`[1, 6, H, W]`), `frame0_ptr` points to offset `0` and
-    /// `frame1_ptr` points directly to offset `3 * H * W * elem_bytes` inside the single
-    /// contiguous 6-channel VRAM buffer, so `cuda-core` writes both frames directly with zero extra copy.
+    /// For `Concat6Ch` (`[1, 6, H, W]`) and `Packed11Ch` (`[1, 11, H, W]`), `frame0_ptr` points to
+    /// offset `0` and `frame1_ptr` points directly to offset `3 * H * W * elem_bytes` inside the
+    /// single contiguous buffer, so `cuda-core` writes both frames directly with zero extra copy.
     pub fn prepare(&mut self, width: u32, height: u32) -> Result<RifeFrameLayout> {
         let (padded_width, padded_height) = self.padded_dims(width, height)?;
-        let single_frame_bytes =
-            3usize * padded_width as usize * padded_height as usize * dtype_bytes(self.input_dtype);
+        let plane_bytes =
+            padded_width as usize * padded_height as usize * dtype_bytes(self.input_dtype);
+        let single_frame_bytes = 3usize * plane_bytes;
         let out_bytes = 3usize
             * padded_width as usize
             * padded_height as usize
             * dtype_bytes(self.output_dtype);
 
-        self.session.clear_bindings();
+        let need_in_a = match self.schema {
+            RifeSchemaKind::Concat6Ch => single_frame_bytes * 2,
+            RifeSchemaKind::Packed11Ch => plane_bytes * 11,
+            RifeSchemaKind::Two3Ch => single_frame_bytes,
+        };
+        let need_in_b = match self.schema {
+            RifeSchemaKind::Two3Ch => single_frame_bytes,
+            _ => 0,
+        };
+        let need_ts = self
+            .timestep_spec
+            .as_ref()
+            .filter(|ts| ts.is_spatial)
+            .map(|ts| padded_width as usize * padded_height as usize * ts.elem_type.byte_size().unwrap_or(4))
+            .unwrap_or(0);
+
+        let will_realloc = need_in_a > self.input_buf_a.capacity_bytes()
+            || need_in_b > self.input_buf_b.capacity_bytes()
+            || out_bytes > self.output_buf.capacity_bytes()
+            || need_ts > self.timestep_buf.capacity_bytes();
+        if will_realloc {
+            self.session.clear_bindings();
+        }
+
         let (frame0_ptr, frame1_ptr) = match self.schema {
             RifeSchemaKind::Concat6Ch => {
-                self.input_buf_a.ensure_capacity(single_frame_bytes * 2)?;
+                if self.input_buf_a.ensure_capacity(need_in_a)? {
+                    self.cached_packed11_hw = None;
+                }
+                let base = self.input_buf_a.ptr();
+                (base, CuDevicePtr(base.0 + single_frame_bytes as u64))
+            }
+            RifeSchemaKind::Packed11Ch => {
+                if self.input_buf_a.ensure_capacity(need_in_a)? {
+                    self.cached_packed11_hw = None;
+                    self.cached_timestep_key = None;
+                }
+                self.ensure_packed11_consts(padded_width, padded_height, self.default_stream)?;
                 let base = self.input_buf_a.ptr();
                 (base, CuDevicePtr(base.0 + single_frame_bytes as u64))
             }
             RifeSchemaKind::Two3Ch => {
-                self.input_buf_a.ensure_capacity(single_frame_bytes)?;
-                self.input_buf_b.ensure_capacity(single_frame_bytes)?;
+                self.input_buf_a.ensure_capacity(need_in_a)?;
+                self.input_buf_b.ensure_capacity(need_in_b)?;
                 (self.input_buf_a.ptr(), self.input_buf_b.ptr())
             }
         };
 
         self.output_buf.ensure_capacity(out_bytes)?;
-
-        if let Some(ts) = &self.timestep_spec {
-            if ts.is_spatial {
-                let elem_sz = ts.elem_type.byte_size().unwrap_or(4);
-                let ts_bytes = padded_width as usize * padded_height as usize * elem_sz;
-                self.timestep_buf.ensure_capacity(ts_bytes)?;
-            }
+        if need_ts > 0 {
+            self.timestep_buf.ensure_capacity(need_ts)?;
         }
 
         let layout = RifeFrameLayout {
@@ -738,6 +873,75 @@ impl RifeRunner {
         };
         self.current_layout = Some(layout);
         Ok(layout)
+    }
+
+    fn ensure_packed11_consts(
+        &mut self,
+        padded_width: u32,
+        padded_height: u32,
+        stream: CuStreamHandle,
+    ) -> Result<()> {
+        let plane_elems = padded_width as usize * padded_height as usize;
+        let plane_bytes = plane_elems * dtype_bytes(self.input_dtype);
+        let need_in = plane_bytes * 11;
+        if need_in > self.input_buf_a.capacity_bytes() {
+            self.session.clear_bindings();
+            self.input_buf_a.ensure_capacity(need_in)?;
+            self.cached_packed11_hw = None;
+            self.cached_timestep_key = None;
+        }
+        if self.cached_packed11_hw == Some((padded_width, padded_height)) {
+            return Ok(());
+        }
+
+        self.driver.ensure_current()?;
+        let wm1 = padded_width.saturating_sub(1).max(1) as f32;
+        let hm1 = padded_height.saturating_sub(1).max(1) as f32;
+        let mul_w = 2.0f32 / wm1;
+        let mul_h = 2.0f32 / hm1;
+        let const_ptr = CuDevicePtr(self.input_buf_a.ptr().0 + (7 * plane_bytes) as u64);
+
+        match self.input_dtype {
+            TensorDtype::Fp16 => {
+                let mut host = vec![0u16; 4 * plane_elems];
+                let mul_w_h = f32_to_f16(mul_w);
+                let mul_h_h = f32_to_f16(mul_h);
+                let (mx_slice, rest) = host.split_at_mut(plane_elems);
+                let (my_slice, rest) = rest.split_at_mut(plane_elems);
+                let (mw_slice, mh_slice) = rest.split_at_mut(plane_elems);
+                for y in 0..padded_height as usize {
+                    let my_val = f32_to_f16(2.0f32 * (y as f32) / hm1 - 1.0f32);
+                    let row_off = y * padded_width as usize;
+                    for x in 0..padded_width as usize {
+                        mx_slice[row_off + x] = f32_to_f16(2.0f32 * (x as f32) / wm1 - 1.0f32);
+                        my_slice[row_off + x] = my_val;
+                    }
+                }
+                mw_slice.fill(mul_w_h);
+                mh_slice.fill(mul_h_h);
+                self.driver.memcpy_htod_async(const_ptr, &host, stream)?;
+            }
+            TensorDtype::Fp32 => {
+                let mut host = vec![0.0f32; 4 * plane_elems];
+                let (mx_slice, rest) = host.split_at_mut(plane_elems);
+                let (my_slice, rest) = rest.split_at_mut(plane_elems);
+                let (mw_slice, mh_slice) = rest.split_at_mut(plane_elems);
+                for y in 0..padded_height as usize {
+                    let my_val = 2.0f32 * (y as f32) / hm1 - 1.0f32;
+                    let row_off = y * padded_width as usize;
+                    for x in 0..padded_width as usize {
+                        mx_slice[row_off + x] = 2.0f32 * (x as f32) / wm1 - 1.0f32;
+                        my_slice[row_off + x] = my_val;
+                    }
+                }
+                mw_slice.fill(mul_w);
+                mh_slice.fill(mul_h);
+                self.driver.memcpy_htod_async(const_ptr, &host, stream)?;
+            }
+        }
+        self.driver.synchronize_stream(stream)?;
+        self.cached_packed11_hw = Some((padded_width, padded_height));
+        Ok(())
     }
 
     /// Runs zero-copy RIFE interpolation using the persistent VRAM buffers prepared by `prepare()`.
@@ -848,17 +1052,63 @@ impl RifeRunner {
         let out_shape = [1i64, 3, padded_height as i64, padded_width as i64];
 
         let mut inputs: Vec<BoundTensorSpec<'_>> = Vec::with_capacity(3);
+        let shape_11ch = [1i64, 11, padded_height as i64, padded_width as i64];
         let shape_6ch = [1i64, 6, padded_height as i64, padded_width as i64];
         let shape_3ch = [1i64, 3, padded_height as i64, padded_width as i64];
 
         match self.schema {
+            RifeSchemaKind::Packed11Ch => {
+                self.ensure_packed11_consts(padded_width, padded_height, stream)?;
+                let plane_elems = padded_width as usize * padded_height as usize;
+                let plane_bytes = plane_elems * dtype_bytes(self.input_dtype);
+                let base = self.input_buf_a.ptr();
+
+                let ts_key = (timestep.to_bits(), padded_width, padded_height);
+                if self.cached_timestep_key != Some(ts_key) {
+                    let ts_ptr = CuDevicePtr(base.0 + (6 * plane_bytes) as u64);
+                    match self.input_dtype {
+                        TensorDtype::Fp16 => {
+                            let data = vec![f32_to_f16(timestep); plane_elems];
+                            self.driver.memcpy_htod_async(ts_ptr, &data, stream)?;
+                        }
+                        TensorDtype::Fp32 => {
+                            let data = vec![timestep; plane_elems];
+                            self.driver.memcpy_htod_async(ts_ptr, &data, stream)?;
+                        }
+                    }
+                    self.driver.synchronize_stream(stream)?;
+                    self.cached_timestep_key = Some(ts_key);
+                }
+
+                let dst0 = base;
+                let dst1 = CuDevicePtr(base.0 + single_bytes as u64);
+                if frame0_ptr != dst0 {
+                    self.driver
+                        .memcpy_dtod_async(dst0, frame0_ptr, single_bytes, stream)?;
+                }
+                if frame1_ptr != dst1 {
+                    self.driver
+                        .memcpy_dtod_async(dst1, frame1_ptr, single_bytes, stream)?;
+                }
+
+                inputs.push(BoundTensorSpec::Cuda {
+                    name: &self.input_names[0],
+                    ptr: base,
+                    byte_len: plane_bytes * 11,
+                    shape: &shape_11ch,
+                    elem_type: in_elem,
+                });
+            }
             RifeSchemaKind::Concat6Ch => {
                 // If caller passed non-contiguous frame0/frame1, coalesce on GPU stream.
                 let expected_contig_f1 = CuDevicePtr(frame0_ptr.0 + single_bytes as u64);
                 let bound_ptr = if frame1_ptr == expected_contig_f1 {
                     frame0_ptr
                 } else {
-                    self.input_buf_a.ensure_capacity(single_bytes * 2)?;
+                    if single_bytes * 2 > self.input_buf_a.capacity_bytes() {
+                        self.session.clear_bindings();
+                        self.input_buf_a.ensure_capacity(single_bytes * 2)?;
+                    }
                     let dst0 = self.input_buf_a.ptr();
                     let dst1 = CuDevicePtr(dst0.0 + single_bytes as u64);
                     self.driver

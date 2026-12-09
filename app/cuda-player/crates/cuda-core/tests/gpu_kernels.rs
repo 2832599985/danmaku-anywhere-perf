@@ -1,8 +1,9 @@
 use cuda_core::{
-    align_up, AnimeSharpenConfig, ChannelOrder, CudaBuffer, CudaContext, CudaDevice, CudaDriver,
-    CudaTimer, FrameDiffThresholds, NvrtcCompiler, VideoCudaKernels, VIDEO_OPS_CU,
+    align_up, Anime4kConfig, Anime4kWorkspace, AnimeSharpenConfig, ChannelOrder, CudaBuffer,
+    CudaContext, CudaDevice, CudaDriver, CudaTimer, FrameDiffThresholds, NvrtcCompiler,
+    VideoCudaKernels, CU_CTX_SCHED_BLOCKING_SYNC, CU_CTX_SCHED_MASK, VIDEO_OPS_CU,
 };
-use cuda_types::{ColorMatrix, DecodedGpuFrame, PixelFormat, TensorDtype};
+use cuda_types::{ColorMatrix, DecodedGpuFrame, PixelFormat, SrMode, SrQuality, TensorDtype};
 
 #[inline]
 fn f32_to_f16_bits(v: f32) -> u16 {
@@ -1315,4 +1316,435 @@ fn test_odd_dims_and_antialias_downscale() {
     stream.synchronize().expect("sync downscale");
     let down_out = down_rgba.download_to_vec().expect("dl down");
     assert_rgba_near(&down_out, lo_w, 16, 16, (128, 128, 128), 8);
+}
+
+#[test]
+fn test_primary_ctx_blocking_sync_and_timer_controls() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary");
+    let flags = ctx.flags().expect("cuCtxGetFlags");
+    assert_eq!(
+        flags & CU_CTX_SCHED_MASK,
+        CU_CTX_SCHED_BLOCKING_SYNC,
+        "expected blocking sync flag (0x04), got {flags:#x}"
+    );
+    assert!(ctx.is_blocking_sync().expect("is_blocking_sync"));
+
+    let (state_flags, active) =
+        CudaContext::primary_ctx_state(ctx.device()).expect("primary_ctx_state");
+    assert!(active, "primary context should be active");
+    assert_eq!(
+        state_flags & CU_CTX_SCHED_MASK,
+        CU_CTX_SCHED_BLOCKING_SYNC,
+        "expected primary state blocking sync flag, got {state_flags:#x}"
+    );
+
+    // Retaining again while active should succeed gracefully and preserve blocking sync.
+    let ctx2 = CudaContext::retain_primary(0).expect("re-retain active primary ctx");
+    assert!(ctx2.is_blocking_sync().expect("re-retain blocking sync"));
+
+    let stream = ctx.create_stream().expect("create stream");
+    let mut buf = ctx.alloc(4096).expect("alloc 4KB");
+    assert_eq!(buf.size_bytes(), 4096);
+
+    let timer = ctx.create_timer().expect("create blocking-sync timer");
+    timer.record_start(stream.handle()).expect("start");
+    buf.memset_u8_async(0x5a, stream.handle()).expect("memset");
+    timer.record_stop(stream.handle()).expect("stop");
+
+    // Before sync, elapsed may return None or Some after implicit wait; after sync it is Some.
+    stream.synchronize().expect("sync stream");
+    let elapsed = timer
+        .try_elapsed_ms()
+        .expect("try_elapsed_ms")
+        .expect("completed event must yield elapsed ms");
+    assert!(elapsed >= 0.0);
+    assert!(timer.elapsed_ms().expect("elapsed_ms") >= 0.0);
+
+    buf.release();
+    assert_eq!(buf.size_bytes(), 0);
+    assert!(buf.is_empty());
+}
+
+fn build_synthetic_anime_nv12(ctx: &CudaContext, stream: &cuda_core::CudaStream, w: u32, h: u32) -> TestNv12Frame {
+    let pitch = align_up(w, 256) as usize;
+    let y_bytes = pitch * h as usize;
+    let uv_bytes = pitch * (h as usize / 2);
+    let mut host = vec![0u8; y_bytes + uv_bytes];
+
+    // Anime cel frame: bright blue sky top-left, warm skin/peach bottom-right,
+    // crisp 2px dark charcoal diagonal/vertical ink strokes + 1px ringing spike at (w/4, h/4).
+    let pixel_rgb = |x: u32, y: u32| -> (u8, u8, u8) {
+        let on_line = (x >= w / 2 - 1 && x <= w / 2)
+            || (y >= h / 2 - 1 && y <= h / 2)
+            || (x as i32 - y as i32).abs() <= 1;
+        if on_line {
+            (22, 20, 26)
+        } else if x == w / 4 && y == h / 4 {
+            // Isolated 1px ringing/compression spike inside flat sky region
+            (250, 250, 252)
+        } else if x < w / 2 && y < h / 2 {
+            (88, 168, 232)
+        } else if x >= w / 2 && y < h / 2 {
+            (236, 184, 152)
+        } else if x < w / 2 {
+            (116, 204, 132)
+        } else {
+            (218, 108, 134)
+        }
+    };
+
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b) = pixel_rgb(x, y);
+            let (yv, _, _) = rgb_to_bt709_limited_u8(r, g, b);
+            host[y as usize * pitch + x as usize] = yv;
+        }
+    }
+    for cy in 0..(h / 2) {
+        for cx in 0..(w / 2) {
+            let (r, g, b) = pixel_rgb(cx * 2, cy * 2);
+            let (_, uv, vv) = rgb_to_bt709_limited_u8(r, g, b);
+            let off = y_bytes + cy as usize * pitch + cx as usize * 2;
+            host[off] = uv;
+            host[off + 1] = vv;
+        }
+    }
+
+    let buf = ctx.alloc(host.len()).expect("alloc synth nv12");
+    buf.upload_pod_async(&host, stream.handle()).expect("upload synth nv12");
+    let luma_ptr = buf.raw_ptr();
+    let chroma_ptr = luma_ptr + y_bytes as u64;
+    TestNv12Frame {
+        _buf: buf,
+        frame: DecodedGpuFrame {
+            luma_ptr,
+            chroma_ptr,
+            pitch,
+            width: w,
+            height: h,
+            format: PixelFormat::Nv12,
+            pts_us: 0,
+            duration_us: 41667,
+            color: ColorMatrix::Bt709Limited,
+        },
+    }
+}
+
+#[test]
+fn test_anime4k_modes_decoded_and_nchw_pipeline() {
+    let ctx = CudaContext::retain_primary(0).expect("retain");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("stream");
+    let mut workspace = Anime4kWorkspace::new(&ctx).expect("workspace");
+
+    let src_w = 320u32;
+    let src_h = 180u32;
+    let out_w = 640u32;
+    let out_h = 360u32;
+    let out_pitch = out_w * 4;
+
+    let frame = build_synthetic_anime_nv12(&ctx, &stream, src_w, src_h);
+    let dst_buf = ctx.alloc((out_pitch * out_h) as usize).expect("alloc dst");
+    let orig_buf = ctx.alloc((out_pitch * out_h) as usize).expect("alloc orig");
+
+    kernels
+        .decoded_to_rgba8(&frame.frame, orig_buf.ptr(), out_pitch, out_w, out_h, stream.handle())
+        .expect("baseline decoded_to_rgba8");
+
+    let mut outputs: Vec<(SrMode, SrQuality, Vec<u8>)> = Vec::new();
+    for quality in [SrQuality::Fast, SrQuality::Balanced, SrQuality::Quality, SrQuality::Ultra] {
+        for mode in [
+            SrMode::A,
+            SrMode::B,
+            SrMode::C,
+            SrMode::Aa,
+            SrMode::Bb,
+            SrMode::Ca,
+        ] {
+            let cfg = Anime4kConfig::from_enhance(quality, mode);
+            kernels
+                .anime4k_decoded_to_rgba8(
+                    &frame.frame,
+                    dst_buf.ptr(),
+                    out_pitch,
+                    out_w,
+                    out_h,
+                    cfg,
+                    &mut workspace,
+                    stream.handle(),
+                )
+                .unwrap_or_else(|e| panic!("anime4k {:?} {:?} failed: {e}", quality, mode));
+            stream.synchronize().expect("sync a4k");
+            let img = dst_buf.download_to_vec().expect("dl a4k");
+            assert_eq!(img.len(), (out_pitch * out_h) as usize);
+            // Verify opaque alpha and preserved sky cel color away from diagonal/cross lines and (w/4,h/4) spike
+            assert_rgba_near(&img, out_w, 24, 72, (88, 168, 232), 6);
+            // Verify dark ink line stays dark on 2x line center
+            let line_idx = (((out_h / 2) * out_w + (out_w / 4)) * 4) as usize;
+            let line_luma = (img[line_idx] as u32 + img[line_idx + 1] as u32 + img[line_idx + 2] as u32) / 3;
+            assert!(
+                line_luma < 45,
+                "dark ink line must stay crisp/dark in {:?}/{:?}, got luma={line_luma}",
+                quality,
+                mode
+            );
+            // Verify isolated 1px ringing spike at (src_w/4, src_h/4) -> (out_w/4, out_h/4) is damped!
+            let spike_idx = (((out_h / 4) * out_w + (out_w / 4)) * 4) as usize;
+            assert!(
+                img[spike_idx] < 245,
+                "ClampHighlights must damp isolated 1px overshoot spike, got r={}",
+                img[spike_idx]
+            );
+            outputs.push((mode, quality, img));
+        }
+    }
+
+    assert!(workspace.vram_bytes() > 0);
+
+    // Check mode differentiation within Balanced and Quality
+    let find_img = |q: SrQuality, m: SrMode| -> &[u8] {
+        &outputs
+            .iter()
+            .find(|(om, oq, _)| *oq == q && *om == m)
+            .expect("missing mode")
+            .2
+    };
+    let count_diff = |a: &[u8], b: &[u8]| -> usize {
+        a.iter().zip(b.iter()).filter(|(x, y)| x != y).count()
+    };
+    for q in [SrQuality::Fast, SrQuality::Balanced, SrQuality::Quality, SrQuality::Ultra] {
+        let a = find_img(q, SrMode::A);
+        let b = find_img(q, SrMode::B);
+        let c = find_img(q, SrMode::C);
+        let aa = find_img(q, SrMode::Aa);
+        let bb = find_img(q, SrMode::Bb);
+        let ca = find_img(q, SrMode::Ca);
+        assert!(count_diff(a, b) > 1000, "{q:?}: Mode A vs B must differ");
+        assert!(count_diff(b, c) > 1000, "{q:?}: Mode B vs C must differ");
+        assert!(count_diff(a, aa) > 1000, "{q:?}: Mode A vs A+A must differ");
+        assert!(count_diff(b, bb) > 1000, "{q:?}: Mode B vs B+B must differ");
+        assert!(count_diff(c, ca) > 1000, "{q:?}: Mode C vs C+A must differ");
+    }
+
+    // Non-2x arbitrary scale (e.g. 320x180 -> 480x270 1.5x and 320x180 -> 160x90 0.5x SSAA)
+    for (ow, oh) in [(480u32, 270u32), (160u32, 90u32)] {
+        let b = ctx.alloc((ow * oh * 4) as usize).expect("alloc arb");
+        kernels
+            .anime4k_decoded_to_rgba8(
+                &frame.frame,
+                b.ptr(),
+                ow * 4,
+                ow,
+                oh,
+                Anime4kConfig::from_enhance(SrQuality::Balanced, SrMode::Ca),
+                &mut workspace,
+                stream.handle(),
+            )
+            .expect("arbitrary scale anime4k");
+        stream.synchronize().expect("sync arb");
+        let img = b.download_to_vec().expect("dl arb");
+        assert_rgba_near(&img, ow, 8, 24, (88, 168, 232), 10);
+    }
+
+    // NCHW Fp16 BGR padded tensor -> anime4k_nchw_to_rgba8
+    let tensor_w = align_up(src_w, 16);
+    let tensor_h = align_up(src_h, 16);
+    let nchw_buf = ctx
+        .alloc((tensor_w * tensor_h * 3 * 2) as usize)
+        .expect("alloc nchw f16");
+    kernels
+        .decoded_to_nchw(
+            &frame.frame,
+            nchw_buf.ptr(),
+            TensorDtype::Fp16,
+            tensor_w,
+            tensor_h,
+            src_w,
+            src_h,
+            ChannelOrder::Bgr,
+            stream.handle(),
+        )
+        .expect("decoded_to_nchw f16");
+    kernels
+        .anime4k_nchw_to_rgba8(
+            nchw_buf.ptr(),
+            TensorDtype::Fp16,
+            tensor_w,
+            tensor_h,
+            src_w,
+            src_h,
+            ChannelOrder::Bgr,
+            dst_buf.ptr(),
+            out_pitch,
+            out_w,
+            out_h,
+            Anime4kConfig::from_enhance(SrQuality::Balanced, SrMode::A),
+            &mut workspace,
+            stream.handle(),
+        )
+        .expect("anime4k_nchw_to_rgba8");
+    stream.synchronize().expect("sync nchw a4k");
+    let nchw_img = dst_buf.download_to_vec().expect("dl nchw a4k");
+    assert_rgba_near(&nchw_img, out_w, 24, 72, (88, 168, 232), 8);
+
+    // Split comparison kernels (compare_split_rgba8_by_ratio + compare_overlay_decoded_to_rgba8)
+    let split_x = out_w / 2;
+    kernels
+        .compare_split_rgba8_by_ratio(
+            orig_buf.ptr(),
+            dst_buf.ptr(),
+            out_pitch,
+            out_w,
+            out_h,
+            0.5,
+            stream.handle(),
+        )
+        .expect("compare_split_rgba8_by_ratio");
+    stream.synchronize().expect("sync split rgba8");
+    let split_img = dst_buf.download_to_vec().expect("dl split rgba8");
+    assert_rgba_near(&split_img, out_w, split_x, 20, (255, 255, 255), 0);
+    assert_rgba_near(&split_img, out_w, split_x - 1, 20, (255, 255, 255), 0);
+
+    kernels
+        .compare_overlay_decoded_to_rgba8(
+            &frame.frame,
+            dst_buf.ptr(),
+            out_pitch,
+            out_w,
+            out_h,
+            split_x,
+            stream.handle(),
+        )
+        .expect("compare_overlay_decoded_to_rgba8");
+    stream.synchronize().expect("sync overlay split");
+    let ov_img = dst_buf.download_to_vec().expect("dl overlay split");
+    assert_rgba_near(&ov_img, out_w, split_x, 20, (255, 255, 255), 0);
+    assert_rgba_near(&ov_img, out_w, out_w - 20, 20, (236, 184, 152), 6);
+
+    workspace.release();
+    assert_eq!(workspace.vram_bytes(), 0);
+}
+
+#[test]
+fn test_benchmark_1080p_to_2k_4k_kernels() {
+    let ctx = CudaContext::retain_primary(0).expect("retain");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile");
+    let stream = ctx.create_stream().expect("stream");
+    let timer = ctx.create_timer().expect("timer");
+    let mut workspace = Anime4kWorkspace::new(&ctx).expect("workspace");
+
+    let src_w = 1920u32;
+    let src_h = 1080u32;
+    let nv12 = build_synthetic_anime_nv12(&ctx, &stream, src_w, src_h);
+
+    let out_4k_w = 3840u32;
+    let out_4k_h = 2160u32;
+    let out_4k_pitch = out_4k_w * 4;
+    let dst_4k = ctx.alloc((out_4k_pitch * out_4k_h) as usize).expect("alloc 4k");
+    let orig_4k = ctx.alloc((out_4k_pitch * out_4k_h) as usize).expect("alloc orig 4k");
+
+    let out_2k_w = 2560u32;
+    let out_2k_h = 1440u32;
+    let out_2k_pitch = out_2k_w * 4;
+    let dst_2k = ctx.alloc((out_2k_pitch * out_2k_h) as usize).expect("alloc 2k");
+
+    let nchw_1080_f16 = ctx.alloc((src_w * align_up(src_h, 16) * 3 * 2) as usize).expect("nchw 1080");
+    let nchw_4k_f16 = ctx.alloc((out_4k_w * out_4k_h * 3 * 2) as usize).expect("nchw 4k");
+
+    let iters = 20u32;
+    // Stabilize GPU boost P-state before timing individual kernels.
+    for _ in 0..16 {
+        kernels.decoded_to_rgba8(&nv12.frame, orig_4k.ptr(), out_4k_pitch, out_4k_w, out_4k_h, stream.handle()).unwrap();
+    }
+    stream.synchronize().expect("boost warmup sync");
+
+    fn run_bench<F: FnMut()>(
+        name: &str,
+        stream: &cuda_core::CudaStream,
+        timer: &CudaTimer,
+        iters: u32,
+        mut f: F,
+    ) -> f32 {
+        for _ in 0..3 {
+            f();
+        }
+        stream.synchronize().expect("warmup sync");
+        timer.record_start(stream.handle()).expect("start");
+        for _ in 0..iters {
+            f();
+        }
+        timer.record_stop(stream.handle()).expect("stop");
+        let total_ms = timer.elapsed_ms().expect("elapsed");
+        let avg_ms = total_ms / iters as f32;
+        let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
+        println!("[BENCH] {name:<44} | {avg_ms:7.4} ms/frame | {fps:8.1} fps");
+        avg_ms
+    }
+
+    run_bench("nv12_to_rgba8 (1080p -> 4K)", &stream, &timer, iters, || {
+        kernels.decoded_to_rgba8(&nv12.frame, orig_4k.ptr(), out_4k_pitch, out_4k_w, out_4k_h, stream.handle()).unwrap();
+    });
+    run_bench("nv12_to_nchw_f16 (1080p)", &stream, &timer, iters, || {
+        kernels.decoded_to_nchw(&nv12.frame, nchw_1080_f16.ptr(), TensorDtype::Fp16, 1920, 1088, 1920, 1080, ChannelOrder::Rgb, stream.handle()).unwrap();
+    });
+    run_bench("nchw_f16_to_rgba8 (4K)", &stream, &timer, iters, || {
+        kernels.nchw_to_rgba8(nchw_4k_f16.ptr(), TensorDtype::Fp16, out_4k_w, out_4k_h, dst_4k.ptr(), out_4k_pitch, out_4k_w, out_4k_h, ChannelOrder::Rgb, stream.handle()).unwrap();
+    });
+    run_bench("compare_split_rgba8 (4K)", &stream, &timer, iters, || {
+        kernels.compare_split_rgba8_by_ratio(orig_4k.ptr(), dst_4k.ptr(), out_4k_pitch, out_4k_w, out_4k_h, 0.5, stream.handle()).unwrap();
+    });
+
+    for (quality, label_q) in [
+        (SrQuality::Fast, "Fast"),
+        (SrQuality::Balanced, "Balanced"),
+        (SrQuality::Quality, "Quality"),
+        (SrQuality::Ultra, "Ultra"),
+    ] {
+        for (mode, label_m) in [
+            (SrMode::A, "A"),
+            (SrMode::B, "B"),
+            (SrMode::C, "C"),
+            (SrMode::Aa, "A+A"),
+            (SrMode::Bb, "B+B"),
+            (SrMode::Ca, "C+A"),
+        ] {
+            let cfg = Anime4kConfig::from_enhance(quality, mode);
+            let title = format!("Anime4K {label_q} Mode {label_m} (1080p -> 4K)");
+            run_bench(&title, &stream, &timer, iters, || {
+                kernels
+                    .anime4k_decoded_to_rgba8(
+                        &nv12.frame,
+                        dst_4k.ptr(),
+                        out_4k_pitch,
+                        out_4k_w,
+                        out_4k_h,
+                        cfg,
+                        &mut workspace,
+                        stream.handle(),
+                    )
+                    .unwrap();
+            });
+        }
+    }
+
+    for (mode, label_m) in [(SrMode::A, "A"), (SrMode::B, "B"), (SrMode::C, "C"), (SrMode::Aa, "A+A")] {
+        let cfg = Anime4kConfig::from_enhance(SrQuality::Balanced, mode);
+        let title = format!("Anime4K Balanced Mode {label_m} (1080p -> 2K)");
+        run_bench(&title, &stream, &timer, iters, || {
+            kernels
+                .anime4k_decoded_to_rgba8(
+                    &nv12.frame,
+                    dst_2k.ptr(),
+                    out_2k_pitch,
+                    out_2k_w,
+                    out_2k_h,
+                    cfg,
+                    &mut workspace,
+                    stream.handle(),
+                )
+                .unwrap();
+        });
+    }
+
+    workspace.release();
 }
