@@ -13,7 +13,7 @@
     "withGlobalTauri": true,
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ipc: http://ipc.localhost https://api.danmaku.weeblify.app https://*.dandanplay.net; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:",
+      "csp": "default-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' ipc: http://ipc.localhost blob: data: https://api.danmaku.weeblify.app https://*.dandanplay.net; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:",
       "dangerousDisableAssetCspModification": ["style-src"]
     }
   },

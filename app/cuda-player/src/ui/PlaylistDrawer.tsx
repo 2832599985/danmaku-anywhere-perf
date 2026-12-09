@@ -16,6 +16,7 @@ import {
 } from '@/theme/theme'
 import { InkBlinkDot, InkPanelHeader, InkStamp, InkSwitch } from '@/ui/ink'
 import { CloseIcon, PlusIcon } from './icons'
+import { usePreserveModalFocus } from './shared'
 import { formatTime } from './TimeDisplay'
 
 /** A finished item is one watched to (nearly) the end. */
@@ -67,6 +68,12 @@ export const PlaylistDrawer = () => {
 
   const [confirmClear, setConfirmClear] = useState(false)
   const activeRowRef = useRef<HTMLDivElement | null>(null)
+  const paperRef = useRef<HTMLDivElement | null>(null)
+  const danmakuDialogOpen = usePlayerStore((s) => s.danmakuDialogOpen)
+  const handlePaperBlurCapture = usePreserveModalFocus(
+    playlistOpen && !danmakuDialogOpen,
+    paperRef
+  )
 
   useEffect(() => {
     if (!confirmClear) return
@@ -107,9 +114,15 @@ export const PlaylistDrawer = () => {
       anchor="right"
       open={playlistOpen}
       onClose={() => setPlaylistOpen(false)}
+      onDoubleClick={(e) => e.stopPropagation()}
       slotProps={{
         root: { container },
-        paper: { sx: { width: 452 } },
+        paper: {
+          ref: paperRef,
+          tabIndex: -1,
+          onBlurCapture: handlePaperBlurCapture,
+          sx: { width: 452, outline: 'none' },
+        },
       }}
     >
       <Stack sx={{ height: '100%' }}>

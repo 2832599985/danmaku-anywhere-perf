@@ -5,7 +5,7 @@ use crate::cuda_interop::{
     CuGraphicsD3D11Resource, NvCudaApi, CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD,
 };
 use crate::error::{D3d11Error, Result};
-use crate::host::{AdapterInfo, D3D11Host};
+use crate::host::{create_offscreen_target, AdapterInfo, D3D11Host};
 use crate::screenshot::{capture_cuda_rgba8, capture_texture_rgba, CapturedFrame};
 use bytemuck::{Pod, Zeroable};
 use cuda_types::{CuContextHandle, CuDevicePtr, CuStreamHandle};
@@ -16,13 +16,13 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_VIEWPORT,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
@@ -244,6 +244,51 @@ impl CudaD3D11Presenter {
         self.host.resize(width, height)
     }
 
+    /// Rebuilds the D3D11 device, DirectComposition/offscreen host, and render pipeline after a
+    /// DXGI device-lost error (`DXGI_ERROR_DEVICE_REMOVED`/`RESET`/`HUNG`/`DRIVER_INTERNAL_ERROR`).
+    /// Note that any previously registered video frame must be re-presented via `present_cuda_rgba8`.
+    pub fn recover_after_device_lost(&mut self) -> Result<()> {
+        self.unbind_shader_resources();
+        // Drop CUDA graphics interop before tearing down old D3D11 device.
+        self.interop = None;
+
+        let (width, height) = self.host.size();
+        let new_host = match self.host.parent_hwnd() {
+            Some(parent_hwnd) => D3D11Host::new_composition(parent_hwnd, width, height)?,
+            None => D3D11Host::new_offscreen(width, height)?,
+        };
+
+        let new_cuda_device = self.cuda.d3d11_get_device(&new_host.d3d().adapter)?;
+        if self.owns_primary_ctx {
+            if new_cuda_device != self.cuda_device {
+                // Retain the new device context BEFORE releasing the old one so a shared
+                // primary context refcount never drops to 0 if both map to the same device.
+                let new_ctx = self.cuda.primary_ctx_retain(new_cuda_device)?;
+                let old_dev = self.cuda_device;
+                self.cuda_device = new_cuda_device;
+                self.cuda_ctx = new_ctx;
+                let _ = self.cuda.primary_ctx_release(old_dev);
+            }
+        } else {
+            self.cuda_device = new_cuda_device;
+        }
+        self.cuda.ctx_set_current(self.cuda_ctx)?;
+
+        let new_pipeline = create_render_pipeline(&new_host.d3d().device)?;
+        self.pipeline = new_pipeline;
+        let old_host = std::mem::replace(&mut self.host, new_host);
+        drop(old_host);
+
+        tracing::warn!(
+            adapter = %self.host.d3d().adapter_info.description,
+            cuda_device = self.cuda_device,
+            composition = self.host.is_composition(),
+            size = ?self.host.size(),
+            "recovered CudaD3D11Presenter after device lost"
+        );
+        Ok(())
+    }
+
     /// Clears the target to opaque black `(0, 0, 0, 1)` and presents.
     pub fn clear_black(&mut self, sync_interval: u32) -> Result<()> {
         let d3d = self.host.d3d();
@@ -389,8 +434,21 @@ impl CudaD3D11Presenter {
             (interop.width, interop.height, interop.srv.clone())
         };
 
-        let d3d = self.host.d3d();
         let rtv = self.host.rtv()?.clone();
+        self.render_quad_to_rtv(&srv, video_w, video_h, &rtv, target_w, target_h)?;
+        self.host.present(sync_interval)
+    }
+
+    fn render_quad_to_rtv(
+        &self,
+        srv: &ID3D11ShaderResourceView,
+        video_w: u32,
+        video_h: u32,
+        rtv: &ID3D11RenderTargetView,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<()> {
+        let d3d = self.host.d3d();
         let scale = compute_aspect_ndc_scale(video_w, video_h, target_w, target_h);
 
         update_constant_buffer(
@@ -414,7 +472,7 @@ impl CudaD3D11Presenter {
         // SAFETY: Standard D3D11 fullscreen quad draw pass over the registered video SRV.
         unsafe {
             d3d.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            d3d.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            d3d.context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             d3d.context.RSSetViewports(Some(&[viewport]));
             d3d.context.RSSetState(&self.pipeline.rasterizer);
 
@@ -426,7 +484,8 @@ impl CudaD3D11Presenter {
             d3d.context
                 .VSSetConstantBuffers(0, Some(&[Some(self.pipeline.cb.clone())]));
             d3d.context.PSSetShader(&self.pipeline.ps, None);
-            d3d.context.PSSetShaderResources(0, Some(&[Some(srv)]));
+            d3d.context
+                .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             d3d.context
                 .PSSetSamplers(0, Some(&[Some(self.pipeline.sampler.clone())]));
 
@@ -435,8 +494,7 @@ impl CudaD3D11Presenter {
             // Unbind SRV after drawing so subsequent CUDA map does not contend with D3D11 binding.
             d3d.context.PSSetShaderResources(0, Some(&[None]));
         }
-
-        self.host.present(sync_interval)
+        Ok(())
     }
 
     /// Captures the latest video texture directly at native video resolution (`R8G8B8A8_UNORM`)
@@ -450,9 +508,38 @@ impl CudaD3D11Presenter {
         capture_texture_rgba(&d3d.device, &d3d.context, &interop.texture)
     }
 
-    /// Captures the latest rendered target (`B8G8R8A8_UNORM`, including letterboxing) from the
-    /// offscreen render target or current swapchain buffer.
+    /// Captures the latest rendered target (`B8G8R8A8_UNORM`, including letterboxing).
+    ///
+    /// In DirectComposition (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) mode, DXGI rotates/discards
+    /// swapchain buffer 0 upon `Present()`, so when an interop frame is registered this renders
+    /// the current video quad cleanly to an offscreen `B8G8R8A8_UNORM` surface at `host.size()`.
     pub fn capture_output_screenshot(&self) -> Result<CapturedFrame> {
+        if self.host.is_composition() {
+            if let Some(interop) = &self.interop {
+                let (target_w, target_h) = self.host.size();
+                if target_w == 0 || target_h == 0 {
+                    return Err(D3d11Error::InvalidDimensions {
+                        width: target_w,
+                        height: target_h,
+                    });
+                }
+                let d3d = self.host.d3d();
+                let (off_tex, off_rtv) = create_offscreen_target(&d3d.device, target_w, target_h)?;
+                self.render_quad_to_rtv(
+                    &interop.srv,
+                    interop.width,
+                    interop.height,
+                    &off_rtv,
+                    target_w,
+                    target_h,
+                )?;
+                // SAFETY: Unbinds temporary RTV before staging readback.
+                unsafe {
+                    d3d.context.OMSetRenderTargets(None, None);
+                }
+                return capture_texture_rgba(&d3d.device, &d3d.context, &off_tex);
+            }
+        }
         let texture = self
             .host
             .target_texture()

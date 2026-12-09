@@ -1,5 +1,5 @@
 import { alpha, Box, Fade, Popover, Typography } from '@mui/material'
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { usePlayerCommands } from '@/player/commands'
 import { usePlayerStore } from '@/store/playerStore'
 import type { ScreenshotSource } from '@/store/settings'
@@ -16,6 +16,7 @@ import {
 import { CameraIcon } from './icons'
 import { InkButton, type InkOption, InkSwitch, InkToggleGroup } from './ink'
 import { QuickAction, QuickDivider, QuickRow } from './QuickPanel'
+import { usePreserveModalFocus } from './shared'
 
 const SOURCE_OPTIONS: InkOption<ScreenshotSource>[] = [
   { value: 'upscaled', label: '超分优先' },
@@ -44,6 +45,8 @@ export const ScreenshotButton = () => {
   const panelId = useId()
   const open = Boolean(anchor) && !blocked
   const close = () => setAnchor(null)
+  const paperRef = useRef<HTMLDivElement | null>(null)
+  const handlePaperBlurCapture = usePreserveModalFocus(open, paperRef)
 
   useEffect(() => {
     if (blocked) setAnchor(null)
@@ -99,6 +102,7 @@ export const ScreenshotButton = () => {
           width: 38,
           height: 38,
           '@media (max-width: 960px)': { width: 34, height: 34 },
+          '@media (max-width: 860px)': { width: 30, height: 30 },
           border: open ? `2px solid ${VERMILION}` : LINE_STRONG,
           background: open ? VERMILION : 'transparent',
           color: PAPER,
@@ -147,11 +151,16 @@ export const ScreenshotButton = () => {
         transformOrigin={{ vertical: 'bottom', horizontal: 'right' }}
         slotProps={{
           paper: {
+            ref: paperRef,
+            tabIndex: -1,
+            onBlurCapture: handlePaperBlurCapture,
             id: panelId,
             role: 'dialog',
             'aria-label': '截图内容',
             'data-quick-panel': 'screenshot',
+            onDoubleClick: (e: React.MouseEvent) => e.stopPropagation(),
             sx: {
+              outline: 'none',
               marginTop: '-10px',
               width: 300,
               display: 'flex',

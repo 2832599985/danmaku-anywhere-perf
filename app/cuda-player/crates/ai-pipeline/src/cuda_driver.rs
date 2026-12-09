@@ -1,9 +1,10 @@
 use crate::error::{AiError, Result};
 use cuda_types::{CuContextHandle, CuDevicePtr, CuStreamHandle};
 use libloading::Library;
+use parking_lot::Mutex;
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 type CuResult = i32;
 type CuDevice = i32;
@@ -91,7 +92,7 @@ pub struct CudaDriver {
 unsafe impl Send for CudaDriver {}
 unsafe impl Sync for CudaDriver {}
 
-static GLOBAL_DRIVER: OnceLock<std::result::Result<Arc<CudaDriver>, String>> = OnceLock::new();
+static GLOBAL_DRIVER: Mutex<Option<Arc<CudaDriver>>> = Mutex::new(None);
 
 unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8], sym_name: &str) -> Result<T> {
     lib.get::<T>(name)
@@ -106,18 +107,31 @@ unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8], sym_name: &str) -> Resul
 impl CudaDriver {
     /// Returns the process-wide shared CUDA driver instance bound to device 0's primary context.
     pub fn global() -> Result<Arc<Self>> {
-        let res = GLOBAL_DRIVER.get_or_init(|| Self::init_device(0).map_err(|e| e.to_string()));
-        match res {
-            Ok(drv) => Ok(Arc::clone(drv)),
-            Err(msg) => Err(AiError::DllLoad {
-                path: "nvcuda.dll".to_string(),
-                message: msg.clone(),
-            }),
+        let mut guard = GLOBAL_DRIVER.lock();
+        if let Some(drv) = guard.as_ref() {
+            return Ok(Arc::clone(drv));
         }
+        let drv = Self::init_device(0)?;
+        *guard = Some(Arc::clone(&drv));
+        Ok(drv)
     }
 
     /// Initializes `nvcuda.dll` and retains the primary context on `device_ordinal`.
     pub fn init_device(device_ordinal: i32) -> Result<Arc<Self>> {
+        Self::init_with_options(device_ordinal, None)
+    }
+
+    /// Creates a `CudaDriver` binding to an existing caller-supplied `CUcontext`
+    /// without retaining a duplicate primary context or calling
+    /// `cuDevicePrimaryCtxRelease_v2` on drop.
+    pub fn from_existing_context(ctx: CuContextHandle) -> Result<Arc<Self>> {
+        Self::init_with_options(0, Some(ctx))
+    }
+
+    fn init_with_options(
+        device_ordinal: i32,
+        existing_ctx: Option<CuContextHandle>,
+    ) -> Result<Arc<Self>> {
         let dll_path = r"C:\Windows\System32\nvcuda.dll";
         let lib = unsafe { Library::new(dll_path) }.map_err(|e| AiError::DllLoad {
             path: dll_path.to_string(),
@@ -201,30 +215,34 @@ impl CudaDriver {
             drv.check("cuInit", cu_init(0))?;
             let mut dev: CuDevice = 0;
             drv.check("cuDeviceGet", cu_device_get(&mut dev, device_ordinal))?;
+            drv.device = dev;
+
+            if let Some(ctx_handle) = existing_ctx {
+                if ctx_handle.0 != 0 {
+                    let raw = ctx_handle.as_ptr();
+                    drv.primary_ctx = raw;
+                    drv.owns_primary_ctx = false;
+                    drv.check("cuCtxSetCurrent", (drv.cu_ctx_set_current)(raw))?;
+                    return Ok(Arc::new(drv));
+                }
+                let mut current: CuContext = ptr::null_mut();
+                if (drv.cu_ctx_get_current)(&mut current) == CUDA_SUCCESS && !current.is_null() {
+                    drv.primary_ctx = current;
+                    drv.owns_primary_ctx = false;
+                    return Ok(Arc::new(drv));
+                }
+            }
+
             let mut ctx: CuContext = ptr::null_mut();
             drv.check(
                 "cuDevicePrimaryCtxRetain",
                 cu_device_primary_ctx_retain(&mut ctx, dev),
             )?;
-            drv.device = dev;
             drv.primary_ctx = ctx;
             drv.owns_primary_ctx = true;
             drv.check("cuCtxSetCurrent", (drv.cu_ctx_set_current)(ctx))?;
             Ok(Arc::new(drv))
         }
-    }
-
-    /// Creates a `CudaDriver` binding to an existing caller-supplied `CUcontext`
-    /// without calling `cuDevicePrimaryCtxRelease_v2` on drop.
-    pub fn from_existing_context(ctx: CuContextHandle) -> Result<Arc<Self>> {
-        let base = Self::init_device(0)?;
-        // Switch current context if caller passed a non-null context handle.
-        if ctx.0 != 0 {
-            unsafe {
-                base.check("cuCtxSetCurrent", (base.cu_ctx_set_current)(ctx.as_ptr()))?;
-            }
-        }
-        Ok(base)
     }
 
     fn check(&self, op: &'static str, code: CuResult) -> Result<()> {

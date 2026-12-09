@@ -62,6 +62,59 @@ pub enum ColorMatrix {
     Bt709Full,
     Bt601Limited,
     Bt601Full,
+    Bt2020Limited,
+    Bt2020Full,
+    Bt2020PqLimited,
+    Bt2020PqFull,
+    Bt2020HlgLimited,
+    Bt2020HlgFull,
+}
+
+impl ColorMatrix {
+    #[inline]
+    pub const fn is_full_range(self) -> bool {
+        matches!(
+            self,
+            Self::Bt709Full
+                | Self::Bt601Full
+                | Self::Bt2020Full
+                | Self::Bt2020PqFull
+                | Self::Bt2020HlgFull
+        )
+    }
+
+    #[inline]
+    pub const fn is_bt2020(self) -> bool {
+        matches!(
+            self,
+            Self::Bt2020Limited
+                | Self::Bt2020Full
+                | Self::Bt2020PqLimited
+                | Self::Bt2020PqFull
+                | Self::Bt2020HlgLimited
+                | Self::Bt2020HlgFull
+        )
+    }
+
+    #[inline]
+    pub const fn is_hdr(self) -> bool {
+        matches!(
+            self,
+            Self::Bt2020PqLimited
+                | Self::Bt2020PqFull
+                | Self::Bt2020HlgLimited
+                | Self::Bt2020HlgFull
+        )
+    }
+
+    #[inline]
+    pub const fn hdr_transfer(self) -> Option<&'static str> {
+        match self {
+            Self::Bt2020PqLimited | Self::Bt2020PqFull => Some("pq"),
+            Self::Bt2020HlgLimited | Self::Bt2020HlgFull => Some("hlg"),
+            _ => None,
+        }
+    }
 }
 
 /// Decoded video frame living strictly in GPU CUDA device memory (no CPU pixels).
@@ -407,11 +460,128 @@ pub fn assets_root() -> PathBuf {
     std::env::temp_dir().join("danmaku-cuda-player")
 }
 
+/// Resolves ordered candidate directories that may contain CUDA/TensorRT/ORT runtime DLLs
+/// (explicit overrides -> executable-adjacent dirs -> `%LOCALAPPDATA%\danmaku-cuda-player\runtime`).
+pub fn runtime_dir_candidates() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|existing| existing == &p) {
+            dirs.push(p);
+        }
+    };
+    if let Ok(custom) = std::env::var("CUDA_PLAYER_RUNTIME_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(custom) = std::env::var("CUDA_PLAYER_ASSETS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed).join("runtime"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            push_unique(exe_dir.join("runtime"));
+            push_unique(exe_dir.join("resources").join("runtime"));
+            push_unique(exe_dir.to_path_buf());
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.trim().is_empty() {
+            push_unique(
+                PathBuf::from(local_app_data)
+                    .join("danmaku-cuda-player")
+                    .join("runtime"),
+            );
+        }
+    }
+    push_unique(std::env::temp_dir().join("danmaku-cuda-player").join("runtime"));
+    dirs
+}
+
+/// Resolves ordered candidate directories that may contain AI `.onnx` models and `manifest.json`.
+pub fn models_dir_candidates() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|existing| existing == &p) {
+            dirs.push(p);
+        }
+    };
+    if let Ok(custom) = std::env::var("CUDA_PLAYER_MODELS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(custom) = std::env::var("CUDA_PLAYER_ASSETS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed).join("models"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            push_unique(exe_dir.join("models"));
+            push_unique(exe_dir.join("resources").join("models"));
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        if !local_app_data.trim().is_empty() {
+            push_unique(
+                PathBuf::from(local_app_data)
+                    .join("danmaku-cuda-player")
+                    .join("models"),
+            );
+        }
+    }
+    push_unique(std::env::temp_dir().join("danmaku-cuda-player").join("models"));
+    dirs
+}
+
 pub fn runtime_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("CUDA_PLAYER_RUNTIME_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(custom) = std::env::var("CUDA_PLAYER_ASSETS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("runtime");
+        }
+    }
+    for dir in runtime_dir_candidates() {
+        if dir.join("onnxruntime.dll").is_file() || dir.join("nvrtc64_120_0.dll").is_file() {
+            return dir;
+        }
+    }
     assets_root().join("runtime")
 }
 
 pub fn models_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("CUDA_PLAYER_MODELS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(custom) = std::env::var("CUDA_PLAYER_ASSETS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("models");
+        }
+    }
+    for dir in models_dir_candidates() {
+        if dir.join("manifest.json").is_file()
+            || dir.join("sr_2x.onnx").is_file()
+            || dir.join("rife_2x.onnx").is_file()
+        {
+            return dir;
+        }
+    }
     assets_root().join("models")
 }
 

@@ -34,7 +34,7 @@ import {
 } from '@/theme/theme'
 import { InkLoadingTicks, InkNotice, InkPanelHeader } from '@/ui/ink'
 import { ChevronUpIcon } from './icons'
-import { errorMessage } from './shared'
+import { errorMessage, usePreserveModalFocus } from './shared'
 
 const LocalTab = ({ onDone }: { onDone: () => void }) => {
   const commands = usePlayerCommands()
@@ -758,6 +758,8 @@ export const DanmakuSourceDialog = () => {
   const prefill = usePlayerStore((s) => s.danmakuSearchPrefill)
   const container = useFullscreenPortalContainer()
   const [tab, setTab] = useState<0 | 1>(1)
+  const paperRef = useRef<HTMLDivElement | null>(null)
+  const handlePaperBlurCapture = usePreserveModalFocus(open, paperRef)
 
   // Opened by the automatic matcher → always land on the online tab, which is
   // where the pre-searched results are.
@@ -771,12 +773,19 @@ export const DanmakuSourceDialog = () => {
     <Dialog
       open={open}
       onClose={close}
-      slotProps={{ root: { container } }}
-      PaperProps={{
-        sx: {
-          width: 760,
-          maxWidth: '90vw',
-          maxHeight: '80vh',
+      onDoubleClick={(e) => e.stopPropagation()}
+      slotProps={{
+        root: { container },
+        paper: {
+          ref: paperRef,
+          tabIndex: -1,
+          onBlurCapture: handlePaperBlurCapture,
+          sx: {
+            width: 760,
+            maxWidth: '90vw',
+            maxHeight: '80vh',
+            outline: 'none',
+          },
         },
       }}
     >

@@ -35,6 +35,7 @@ export const VolumeControl = () => {
         gap: '8px',
         marginLeft: '14px',
         '@media (max-width: 1000px)': { marginLeft: 0 },
+        '@media (max-width: 860px)': { gap: 0 },
         flexShrink: 0,
       }}
     >
@@ -47,6 +48,8 @@ export const VolumeControl = () => {
           appearance: 'none',
           width: 38,
           height: 38,
+          '@media (max-width: 960px)': { width: 34, height: 34 },
+          '@media (max-width: 860px)': { width: 30, height: 30 },
           border: LINE_STRONG,
           background: 'transparent',
           color: muted || level === 0 ? alpha(PAPER, 0.35) : PAPER,
@@ -97,6 +100,7 @@ export const VolumeControl = () => {
           position: 'relative',
           width: 96,
           '@media (max-width: 1000px)': { width: 56 },
+          '@media (max-width: 860px)': { display: 'none' },
           height: 8,
           border: LINE_STRONG,
           background: INK,

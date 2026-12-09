@@ -1,5 +1,5 @@
 import { alpha, Box, Fade, Popover, Typography } from '@mui/material'
-import { type ReactNode, useEffect, useId, useState } from 'react'
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import { usePlayerStore } from '@/store/playerStore'
 import {
   hardShadow,
@@ -13,6 +13,7 @@ import {
 } from '@/theme/theme'
 import { ChevronUpIcon } from './icons'
 import { InkButton } from './ink'
+import { usePreserveModalFocus } from './shared'
 
 const HARD_CUT = 'background-color 0ms, color 0ms'
 
@@ -59,6 +60,8 @@ export const FeatureSplitButton = ({
   const panelId = useId()
   const open = Boolean(anchor) && !blocked
   const close = () => setAnchor(null)
+  const paperRef = useRef<HTMLDivElement | null>(null)
+  const handlePaperBlurCapture = usePreserveModalFocus(open, paperRef)
 
   useEffect(() => {
     if (blocked) setAnchor(null)
@@ -83,6 +86,7 @@ export const FeatureSplitButton = ({
           flexShrink: 0,
           border: `2px solid ${busy ? VERMILION : lit ? PAPER : 'transparent'}`,
           background: busy ? alpha(VERMILION, 0.12) : 'transparent',
+          '@media (max-width: 860px)': { height: 30 },
           boxShadow: open
             ? hardShadow(3)
             : lit || busy
@@ -109,6 +113,8 @@ export const FeatureSplitButton = ({
             flexDirection: 'column',
             justifyContent: 'center',
             padding: status ? '3px 10px 4px' : '8px 10px',
+            '@media (max-width: 900px)': { padding: '6px 8px' },
+            '@media (max-width: 860px)': { padding: '0 7px' },
             cursor: 'pointer',
             whiteSpace: 'nowrap',
             background: lit && !busy ? PAPER : 'transparent',
@@ -126,6 +132,7 @@ export const FeatureSplitButton = ({
               display: 'flex',
               alignItems: 'baseline',
               gap: '6px',
+              '@media (max-width: 900px)': { gap: '4px', fontSize: 12 },
             }}
           >
             <Box component="span" sx={{ opacity: 0.7 }}>
@@ -143,6 +150,7 @@ export const FeatureSplitButton = ({
                 letterSpacing: '0.06em',
                 lineHeight: 1.2,
                 opacity: 0.75,
+                '@media (max-width: 900px)': { display: 'none' },
               }}
             >
               {status}
@@ -165,6 +173,7 @@ export const FeatureSplitButton = ({
             // On the lit paper ground a paper-coloured line vanishes.
             borderLeft: `2px solid ${lit ? INK : frame}`,
             width: 22,
+            '@media (max-width: 900px)': { width: 18 },
             padding: 0,
             display: 'grid',
             placeItems: 'center',
@@ -196,11 +205,16 @@ export const FeatureSplitButton = ({
         transformOrigin={{ vertical: 'bottom', horizontal: 'right' }}
         slotProps={{
           paper: {
+            ref: paperRef,
+            tabIndex: -1,
+            onBlurCapture: handlePaperBlurCapture,
             id: panelId,
             role: 'dialog',
             'aria-label': panelTitle,
             'data-quick-panel': settingsSection,
+            onDoubleClick: (e: React.MouseEvent) => e.stopPropagation(),
             sx: {
+              outline: 'none',
               marginTop: '-10px',
               width: 340,
               maxHeight: 'min(560px, calc(100vh - 150px))',

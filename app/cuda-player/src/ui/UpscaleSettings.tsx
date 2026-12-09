@@ -122,7 +122,25 @@ export const UpscaleSettings = () => {
       ? 'CUDA RIFE 零拷贝补帧运行中 · Active'
       : interpolationStatus === 'fallback'
         ? 'RIFE 模型未就绪，已回退到 CUDA 超分 · Fell back'
-        : null
+        : fi.enabled && cudaRuntime && !cudaRuntime.ortReady
+          ? 'ONNX Runtime 未就绪，补帧暂不可用 · ORT Missing'
+          : fi.enabled && cudaRuntime && !cudaRuntime.rifeModelReady
+            ? 'RIFE 模型未就绪，启用后将自动回退 · Model Missing'
+            : null
+
+  const wantsAiSr =
+    upscale.enabled &&
+    (upscale.performanceTier === 'quality' ||
+      upscale.performanceTier === 'ultra')
+  const srFallbackCaption = !wantsAiSr
+    ? null
+    : cudaTelemetry?.activeEp.includes('SR fallback')
+      ? 'TensorRT / ORT 超分已回退到 CUDA 锐化超分 · SR Fallback'
+      : cudaRuntime && !cudaRuntime.ortReady
+        ? 'ONNX Runtime 未就绪，高画质档位将回退到 CUDA 锐化超分 · ORT Missing'
+        : cudaRuntime && !cudaRuntime.srModelReady
+          ? 'SPAN 超分模型未就绪，高画质档位将回退到 CUDA 锐化超分 · Model Missing'
+          : null
 
   // Preset detection
   const presets: {
@@ -421,6 +439,21 @@ export const UpscaleSettings = () => {
               </Typography>
             )}
           </Box>
+
+          {srFallbackCaption && (
+            <Typography
+              sx={{
+                fontFamily: MONO,
+                fontSize: 9,
+                fontWeight: 700,
+                color: alpha(PAPER, 0.65),
+                textTransform: 'uppercase',
+                letterSpacing: '0.06em',
+              }}
+            >
+              {srFallbackCaption}
+            </Typography>
+          )}
         </Stack>
       </Box>
 
@@ -598,9 +631,7 @@ export const UpscaleSettings = () => {
                 fontSize: 9,
                 fontWeight: 700,
                 color:
-                  interpolationStatus === 'fallback'
-                    ? alpha(PAPER, 0.6)
-                    : GREEN,
+                  interpolationStatus === 'active' ? GREEN : alpha(PAPER, 0.65),
                 textTransform: 'uppercase',
                 letterSpacing: '0.08em',
               }}

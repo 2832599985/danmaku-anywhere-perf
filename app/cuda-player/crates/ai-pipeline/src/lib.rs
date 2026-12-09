@@ -86,6 +86,56 @@ mod tests {
     }
 
     #[test]
+    fn unit_manifest_prefers_explicit_file_and_static_bounds_checked() {
+        let root = std::env::temp_dir().join(format!(
+            "ai_pipeline_manifest_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp model dir");
+
+        // Both default sr_2x.onnx and custom manifest model exist: explicit manifest `file` must win.
+        let default_sr = root.join("sr_2x.onnx");
+        let custom_sr = root.join("custom_anime_2x.onnx");
+        let manifest_path = root.join("manifest.json");
+        std::fs::write(&default_sr, b"default-sr").expect("write sr_2x");
+        std::fs::write(&custom_sr, b"custom-sr").expect("write custom sr");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "sr": { "file": "custom_anime_2x.onnx", "dtype": "fp16" },
+                "rife": { "file": "missing_custom_rife.onnx", "dtype": "fp16" }
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
+
+        let manifest = ModelsManifest::load_from(&manifest_path).expect("load manifest");
+        assert_eq!(manifest.resolve_sr_path(), custom_sr);
+
+        // If the custom RIFE file does not exist on disk but rife_2x.onnx exists in base_dir, fall back.
+        let default_rife = root.join("rife_2x.onnx");
+        std::fs::write(&default_rife, b"default-rife").expect("write rife_2x");
+        assert_eq!(manifest.resolve_rife_path(), default_rife);
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Static shape bounds guard: larger-than-static input and mismatched run shapes must fail cleanly.
+        assert!(matches!(
+            runners::resolve_padded_dims(1920, 1080, 16, Some((1280, 720)), "SR"),
+            Err(AiError::InvalidDimensions { .. })
+        ));
+        assert_eq!(
+            runners::resolve_padded_dims(640, 360, 16, Some((1280, 720)), "SR").unwrap(),
+            (1280, 720)
+        );
+        assert!(matches!(
+            runners::validate_run_inputs(640, 360, Some((1280, 720)), &[cuda_types::CuDevicePtr(1)], "RIFE"),
+            Err(AiError::InvalidDimensions { .. })
+        ));
+    }
+
+    #[test]
     fn gpu_cuda_vram_roundtrip() {
         let driver = CudaDriver::global().expect("load nvcuda.dll on RTX 4060");
         let stream = driver.create_stream().expect("create CUDA stream");
@@ -561,5 +611,34 @@ mod tests {
             r_stats.gpu_ms
         );
         assert!(r_nz > 1000);
+
+        // 3. Error recovery (bad pointer leaves IoBinding clean so next valid run succeeds) +
+        //    from_existing_context preserves caller primary CUcontext without releasing it on drop.
+        assert!(matches!(
+            sr_fb.run_with_ptrs(
+                cuda_types::CuDevicePtr(0),
+                cuda_types::CuDevicePtr(0),
+                640,
+                368,
+                stream.handle(),
+                false,
+            ),
+            Err(AiError::BufferTooSmall { .. })
+        ));
+        let stats_after_err = sr_fb
+            .run(stream.handle(), false)
+            .expect("SR run succeeds after prior error clears IoBinding");
+        assert_eq!(stats_after_err.active_ep, "CUDA EP");
+
+        let borrowed = CudaDriver::from_existing_context(driver.context_handle())
+            .expect("borrow existing CUDA context");
+        assert_eq!(borrowed.context_handle(), driver.context_handle());
+        let borrowed_buf = CudaVramBuffer::new(borrowed.clone(), 1024).expect("alloc in borrowed ctx");
+        borrowed.ensure_current().expect("ensure current in borrowed ctx");
+        drop(borrowed_buf);
+        drop(borrowed);
+        let post_drop_buf = CudaVramBuffer::new(driver.clone(), 1024)
+            .expect("caller primary ctx remains active after borrowed driver drop");
+        drop(post_drop_buf);
     }
 }

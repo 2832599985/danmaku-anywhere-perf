@@ -1,12 +1,13 @@
 use crate::error::{AiError, Result};
-use cuda_types::{runtime_dir, CuDevicePtr, CuStreamHandle, TensorDtype};
+use cuda_types::{runtime_dir, runtime_dir_candidates, CuDevicePtr, CuStreamHandle, TensorDtype};
 use libloading::os::windows::Library as WinLibrary;
 use libloading::Library;
+use parking_lot::Mutex;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 // Opaque C handles defined by onnxruntime_c_api.h
 #[repr(C)]
@@ -421,7 +422,6 @@ type FnGetBuildInfoString = unsafe extern "system" fn() -> *const c_char;
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
-    fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
     fn AddDllDirectory(new_directory: *const u16) -> *mut c_void;
 }
 
@@ -434,9 +434,10 @@ fn to_wide_null(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// Ensures `dir` is discoverable by Windows DLL loader (`AddDllDirectory`, `SetDllDirectoryW`,
+/// Ensures `dir` is discoverable by Windows DLL loader (`AddDllDirectory`
 /// and prepended to `PATH`) so `onnxruntime_providers_shared.dll`, `onnxruntime_providers_cuda.dll`,
-/// `onnxruntime_providers_tensorrt.dll`, CUDA, cuDNN, and TensorRT DLLs all resolve cleanly.
+/// `onnxruntime_providers_tensorrt.dll`, CUDA, cuDNN, and TensorRT DLLs all resolve cleanly without
+/// clobbering global `SetDllDirectoryW` search state.
 pub fn register_runtime_dll_directory(dir: &Path) {
     if !dir.exists() {
         return;
@@ -463,7 +464,6 @@ pub fn register_runtime_dll_directory(dir: &Path) {
     {
         let wide = to_wide_null(dir);
         unsafe {
-            let _ = SetDllDirectoryW(wide.as_ptr());
             let _ = AddDllDirectory(wide.as_ptr());
         }
     }
@@ -485,25 +485,71 @@ pub struct OrtRuntime {
 unsafe impl Send for OrtRuntime {}
 unsafe impl Sync for OrtRuntime {}
 
-static GLOBAL_ORT: OnceLock<std::result::Result<Arc<OrtRuntime>, String>> = OnceLock::new();
+static GLOBAL_ORT: Mutex<Option<Arc<OrtRuntime>>> = Mutex::new(None);
 
 impl OrtRuntime {
-    /// Returns the process-wide shared ONNX Runtime instance loaded from `runtime_dir()`.
+    /// Returns the process-wide shared ONNX Runtime instance loaded from `runtime_dir()` or
+    /// fallback candidate runtime directories. Failed load attempts are never permanently cached.
     pub fn global() -> Result<Arc<Self>> {
-        let res = GLOBAL_ORT.get_or_init(|| Self::load_default().map_err(|e| e.to_string()));
-        match res {
-            Ok(rt) => Ok(Arc::clone(rt)),
-            Err(msg) => Err(AiError::DllLoad {
-                path: runtime_dir().join("onnxruntime.dll").display().to_string(),
-                message: msg.clone(),
-            }),
+        let mut guard = GLOBAL_ORT.lock();
+        if let Some(rt) = guard.as_ref() {
+            return Ok(Arc::clone(rt));
         }
+        let rt = Self::load_default()?;
+        *guard = Some(Arc::clone(&rt));
+        Ok(rt)
     }
 
     pub fn load_default() -> Result<Arc<Self>> {
-        let rt_dir = runtime_dir();
-        register_runtime_dll_directory(&rt_dir);
-        Self::load_from(&rt_dir.join("onnxruntime.dll"))
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && !candidates.iter().any(|c| c == &p) {
+                candidates.push(p);
+            }
+        };
+
+        if let Ok(custom) = std::env::var("ORT_DYLIB_PATH") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                push_unique(PathBuf::from(trimmed));
+            }
+        }
+        push_unique(runtime_dir().join("onnxruntime.dll"));
+        for dir in runtime_dir_candidates() {
+            push_unique(dir.join("onnxruntime.dll"));
+        }
+
+        let mut last_err: Option<AiError> = None;
+        for cand in &candidates {
+            if !cand.is_file() {
+                continue;
+            }
+            if let Some(parent) = cand.parent() {
+                register_runtime_dll_directory(parent);
+            }
+            match Self::load_from(cand) {
+                Ok(rt) => return Ok(rt),
+                Err(err) => {
+                    tracing::warn!(path = %cand.display(), error = %err, "Failed loading ONNX Runtime candidate");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| AiError::DllLoad {
+            path: candidates
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| runtime_dir().join("onnxruntime.dll").display().to_string()),
+            message: format!(
+                "onnxruntime.dll not found in candidate runtime directories ({})",
+                candidates
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }))
     }
 
     pub fn load_from(dll_path: &Path) -> Result<Arc<Self>> {

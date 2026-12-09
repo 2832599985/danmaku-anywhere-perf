@@ -13,6 +13,12 @@ import {
 } from '@/lib/tauriIpc'
 import type { PlaybackStateSnapshot } from '@/types/ipc'
 
+const normalizePath = (p: string): string =>
+  p
+    .trim()
+    .replace(/[\\/]+/g, '\\')
+    .toLowerCase()
+
 export interface MediaErrorLike {
   code: number
   message: string
@@ -58,6 +64,18 @@ export class CudaVideoAdapter extends EventTarget {
   private rvfcCallbacks = new Map<number, VideoFrameCb>()
   private destroyed = false
 
+  private opening = false
+  private closing = false
+  private activeFilePath: string | null = null
+  private playPauseSeq = 0
+  private playingGuardUntil = 0
+  private audioGuardUntil = 0
+  private rateGuardUntil = 0
+  private desiredVolume: number | null = null
+  private desiredMuted: boolean | null = null
+  private pendingAudioSync: Promise<void> = Promise.resolve()
+  private lastErrorMessage: string | null = null
+
   constructor() {
     super()
     if (isTauriRuntime()) {
@@ -76,6 +94,7 @@ export class CudaVideoAdapter extends EventTarget {
       if (snap.muted) {
         this._bootMuted = true
         this._muted = true
+        this.desiredMuted = true
       }
       this.applySnapshot(snap, true)
       return snap
@@ -211,11 +230,13 @@ export class CudaVideoAdapter extends EventTarget {
 
   set volume(value: number) {
     const clamped = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1
+    this.desiredVolume = clamped
     if (Math.abs(clamped - this._volume) < 1e-4) return
     this._volume = clamped
+    this.audioGuardUntil = performance.now() + 400
     this.emit('volumechange')
     if (isTauriRuntime()) {
-      void engineSetVolume(clamped).catch(() => undefined)
+      this.queueAudioSync(() => engineSetVolume(clamped))
     }
   }
 
@@ -226,28 +247,40 @@ export class CudaVideoAdapter extends EventTarget {
   set muted(value: boolean) {
     const next = Boolean(value)
     this._bootMuted = false
+    this.desiredMuted = next
     if (next === this._muted) return
     this._muted = next
+    this.audioGuardUntil = performance.now() + 400
     this.emit('volumechange')
     if (isTauriRuntime()) {
-      void engineSetMuted(next).catch(() => undefined)
+      this.queueAudioSync(() => engineSetMuted(next))
     }
   }
 
   /** Apply persisted volume/mute without overriding CLI `--muted` / `CUDA_PLAYER_MUTE=1`. */
   restorePersistedAudio(volume: number, muted: boolean): void {
     const v = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 1
+    const m = this._bootMuted ? true : Boolean(muted)
+    const changed = Math.abs(v - this._volume) > 1e-4 || m !== this._muted
+    this.desiredVolume = v
+    this.desiredMuted = m
     this._volume = v
+    this._muted = m
+    this.audioGuardUntil = performance.now() + 400
     if (isTauriRuntime()) {
-      void engineSetVolume(v).catch(() => undefined)
+      this.queueAudioSync(async () => {
+        await Promise.all([engineSetVolume(v), engineSetMuted(m)])
+      })
     }
-    if (!this._bootMuted) {
-      this._muted = Boolean(muted)
-      if (isTauriRuntime()) {
-        void engineSetMuted(this._muted).catch(() => undefined)
-      }
+    if (changed || this._bootMuted) {
+      this.emit('volumechange')
     }
-    this.emit('volumechange')
+  }
+
+  private queueAudioSync(fn: () => Promise<unknown>): void {
+    this.pendingAudioSync = this.pendingAudioSync
+      .then(() => fn().then(() => undefined))
+      .catch(() => undefined)
   }
 
   get playbackRate(): number {
@@ -263,6 +296,7 @@ export class CudaVideoAdapter extends EventTarget {
     this._basePerf = performance.now()
     if (Math.abs(clamped - this._rate) < 1e-4) return
     this._rate = clamped
+    this.rateGuardUntil = performance.now() + 400
     this.emit('ratechange')
     if (isTauriRuntime()) {
       void engineSetRate(clamped).catch(() => undefined)
@@ -281,18 +315,28 @@ export class CudaVideoAdapter extends EventTarget {
 
   async play(): Promise<void> {
     if (this._readyState === 0) return
-    if (this._ended) {
+    const seq = ++this.playPauseSeq
+    const wasEnded = this._ended
+    if (wasEnded) {
       this._ended = false
       this._baseTime = 0
+      this.lastTimeUpdateAt = performance.now()
+      // Reset cursor-based overlays (danmaku/subtitles) when replaying from EOF.
+      this.emit('seeking')
+      this.emit('timeupdate')
+      this.emit('seeked')
     }
     this._basePerf = performance.now()
     this._playing = true
+    this.playingGuardUntil = this._basePerf + 400
     this.emit('play')
     this.emit('playing')
     if (isTauriRuntime()) {
       try {
         const snap = await enginePlay()
-        if (snap) this.applySnapshot(snap, false)
+        if (snap && seq === this.playPauseSeq && !this.opening) {
+          this.applySnapshot(snap, false)
+        }
       } catch {
         // ignore transient errors
       }
@@ -300,15 +344,19 @@ export class CudaVideoAdapter extends EventTarget {
   }
 
   pause(): void {
+    const seq = ++this.playPauseSeq
     this._baseTime = this.currentTime
     this._basePerf = performance.now()
     if (!this._playing) return
     this._playing = false
+    this.playingGuardUntil = this._basePerf + 400
     this.emit('pause')
     if (isTauriRuntime()) {
       void enginePause()
         .then((snap) => {
-          if (snap) this.applySnapshot(snap, false)
+          if (snap && seq === this.playPauseSeq && !this.opening) {
+            this.applySnapshot(snap, false)
+          }
         })
         .catch(() => undefined)
     }
@@ -316,16 +364,28 @@ export class CudaVideoAdapter extends EventTarget {
 
   async openPath(path: string, initialRate?: number): Promise<void> {
     const seq = ++this.openSeq
+    this.playPauseSeq += 1
+    this.seekSeq += 1
+    this.pendingSeekTarget = null
+    this.opening = true
+    this.closing = false
+    this.activeFilePath = path
+    this.lastErrorMessage = null
     this._error = null
     this._ended = false
     this._seeking = false
+    this._playing = false
     this._readyState = 0
     this._baseTime = 0
     this._basePerf = performance.now()
     this.emit('emptied')
 
     if (!isTauriRuntime()) {
-      if (seq !== this.openSeq || this.destroyed) return
+      if (seq !== this.openSeq || this.destroyed) {
+        this.opening = false
+        return
+      }
+      this.opening = false
       this._duration = 120
       this._videoWidth = 1920
       this._videoHeight = 1080
@@ -349,18 +409,26 @@ export class CudaVideoAdapter extends EventTarget {
     }
 
     try {
+      await this.pendingAudioSync
+      if (seq !== this.openSeq || this.destroyed) return
       const snap = await engineOpen(path)
       if (seq !== this.openSeq || this.destroyed) return
+      this.opening = false
       if (!snap) {
         throw new Error('CUDA 引擎未返回播放状态')
       }
       if (snap.error) {
+        this.lastErrorMessage = snap.error
         this._error = { code: 3, message: snap.error }
         this._readyState = 0
         this._playing = false
         this.emit('error')
         return
       }
+      const prevVol = this._volume
+      const prevMuted = this._muted
+      const prevRate = this._rate
+
       this._error = null
       this._duration = snap.duration
       this._videoWidth = snap.videoWidth
@@ -372,9 +440,32 @@ export class CudaVideoAdapter extends EventTarget {
       this._playing = snap.playing
       this._ended = Boolean(snap.ended)
       this._readyState = 4
-      this._volume = snap.volume
-      this._muted = snap.muted
       this._rate = snap.rate
+
+      if (this.desiredVolume !== null) {
+        this._volume = this.desiredVolume
+        if (Math.abs(snap.volume - this.desiredVolume) > 1e-4) {
+          const targetVol = this.desiredVolume
+          this.queueAudioSync(() => engineSetVolume(targetVol))
+        }
+      } else {
+        this._volume = snap.volume
+      }
+
+      if (this._bootMuted) {
+        this._muted = true
+        if (!snap.muted) {
+          this.queueAudioSync(() => engineSetMuted(true))
+        }
+      } else if (this.desiredMuted !== null) {
+        this._muted = this.desiredMuted
+        if (snap.muted !== this.desiredMuted) {
+          const targetMuted = this.desiredMuted
+          this.queueAudioSync(() => engineSetMuted(targetMuted))
+        }
+      } else {
+        this._muted = snap.muted
+      }
 
       if (
         initialRate &&
@@ -382,6 +473,15 @@ export class CudaVideoAdapter extends EventTarget {
         Math.abs(initialRate - this._rate) > 1e-4
       ) {
         this.playbackRate = initialRate
+      } else if (Math.abs(this._rate - prevRate) > 1e-4) {
+        this.emit('ratechange')
+      }
+
+      if (
+        Math.abs(this._volume - prevVol) > 1e-4 ||
+        this._muted !== prevMuted
+      ) {
+        this.emit('volumechange')
       }
 
       this.emit('loadedmetadata')
@@ -398,7 +498,9 @@ export class CudaVideoAdapter extends EventTarget {
       this.flushRvfc(performance.now())
     } catch (err) {
       if (seq !== this.openSeq || this.destroyed) return
+      this.opening = false
       const msg = err instanceof Error ? err.message : String(err)
+      this.lastErrorMessage = msg
       this._error = { code: 4, message: msg }
       this._readyState = 0
       this._playing = false
@@ -408,6 +510,13 @@ export class CudaVideoAdapter extends EventTarget {
 
   async closeMedia(): Promise<void> {
     this.openSeq += 1
+    this.playPauseSeq += 1
+    this.seekSeq += 1
+    this.pendingSeekTarget = null
+    this.opening = false
+    this.closing = true
+    this.activeFilePath = null
+    this.lastErrorMessage = null
     this._playing = false
     this._ended = false
     this._seeking = false
@@ -421,7 +530,15 @@ export class CudaVideoAdapter extends EventTarget {
     this._error = null
     this.emit('emptied')
     if (isTauriRuntime()) {
-      await engineClose().catch(() => undefined)
+      try {
+        await engineClose()
+      } catch {
+        // ignore close failure
+      } finally {
+        this.closing = false
+      }
+    } else {
+      this.closing = false
     }
   }
 
@@ -451,13 +568,30 @@ export class CudaVideoAdapter extends EventTarget {
 
   private applySnapshot(snap: PlaybackStateSnapshot, initial: boolean): void {
     if (this.destroyed) return
-    if (snap.error && !initial) {
-      this._error = { code: 3, message: snap.error }
-      this._playing = false
-      this.emit('error')
+    if (!initial && (this.opening || this.closing)) return
+    if (
+      !initial &&
+      this.activeFilePath &&
+      snap.filePath &&
+      normalizePath(snap.filePath) !== normalizePath(this.activeFilePath)
+    ) {
+      return
+    }
+    if (!initial && !this.activeFilePath && snap.filePath) {
       return
     }
 
+    if (snap.error && !initial) {
+      if (this.lastErrorMessage !== snap.error) {
+        this.lastErrorMessage = snap.error
+        this._error = { code: 3, message: snap.error }
+        this._playing = false
+        this.emit('error')
+      }
+      return
+    }
+
+    const now = performance.now()
     const prevPlaying = this._playing
     const prevEnded = this._ended
     const prevDur = this._duration
@@ -471,7 +605,7 @@ export class CudaVideoAdapter extends EventTarget {
       const drift = Math.abs(snap.currentTime - localEst)
       if (!snap.playing || drift > 0.025 || initial) {
         this._baseTime = snap.currentTime
-        this._basePerf = performance.now()
+        this._basePerf = now
       }
     }
 
@@ -480,10 +614,18 @@ export class CudaVideoAdapter extends EventTarget {
     this._videoHeight = snap.videoHeight
     this._isHdr = Boolean(snap.isHdr)
     this._hdrTransfer = snap.hdrTransfer ?? null
-    this._volume = snap.volume
-    this._muted = snap.muted
-    this._rate = snap.rate
-    this._playing = snap.playing
+
+    if (initial || now >= this.audioGuardUntil) {
+      this._volume = snap.volume
+      this._muted = this._bootMuted ? true : snap.muted
+    }
+    if (initial || now >= this.rateGuardUntil) {
+      this._rate = snap.rate
+    }
+    if (initial || now >= this.playingGuardUntil) {
+      this._playing = snap.playing
+    }
+
     this._ended = Boolean(snap.ended)
     if (snap.filePath && snap.videoWidth > 0) {
       this._readyState = 4
@@ -508,14 +650,33 @@ export class CudaVideoAdapter extends EventTarget {
         this.emit('pause')
       }
       if (this._ended && !prevEnded) {
-        this._baseTime = this._duration
+        if (this._duration > 0) {
+          this._baseTime = this._duration
+        }
         this.emit('timeupdate')
         this.emit('ended')
+        this.flushRvfc(now)
+      } else if (
+        this._playing &&
+        !this._seeking &&
+        !this._ended &&
+        now - this.lastTimeUpdateAt >= 60
+      ) {
+        // Keep time-driven overlays moving if rAF is throttled while minimized.
+        this.lastTimeUpdateAt = now
+        this.emit('timeupdate')
+        this.flushRvfc(now)
       }
     }
   }
 
   private startClockLoop(): void {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
+      return
+    }
     const tick = (now: number) => {
       if (this.destroyed) return
       if (this._playing && !this._seeking && !this._ended) {

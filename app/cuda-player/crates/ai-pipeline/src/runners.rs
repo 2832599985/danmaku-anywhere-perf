@@ -17,6 +17,68 @@ fn dtype_bytes(dtype: TensorDtype) -> usize {
     }
 }
 
+pub(crate) fn resolve_padded_dims(
+    width: u32,
+    height: u32,
+    align_multiple: u32,
+    static_hw: Option<(u32, u32)>,
+    role: &str,
+) -> Result<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return Err(AiError::InvalidDimensions {
+            width,
+            height,
+            reason: "dimensions must be non-zero".to_string(),
+        });
+    }
+    if let Some((sw, sh)) = static_hw {
+        if width > sw || height > sh {
+            return Err(AiError::InvalidDimensions {
+                width,
+                height,
+                reason: format!("input {width}x{height} exceeds static {role} model shape {sw}x{sh}"),
+            });
+        }
+        return Ok((sw, sh));
+    }
+    Ok((
+        align_up(width, align_multiple),
+        align_up(height, align_multiple),
+    ))
+}
+
+pub(crate) fn validate_run_inputs(
+    padded_width: u32,
+    padded_height: u32,
+    static_hw: Option<(u32, u32)>,
+    ptrs: &[CuDevicePtr],
+    role: &str,
+) -> Result<()> {
+    if padded_width == 0 || padded_height == 0 {
+        return Err(AiError::InvalidDimensions {
+            width: padded_width,
+            height: padded_height,
+            reason: format!("{role} tensor dimensions must be non-zero"),
+        });
+    }
+    if let Some((sw, sh)) = static_hw {
+        if padded_width != sw || padded_height != sh {
+            return Err(AiError::InvalidDimensions {
+                width: padded_width,
+                height: padded_height,
+                reason: format!("{role} model expects static shape {sw}x{sh}"),
+            });
+        }
+    }
+    if ptrs.iter().any(|p| p.is_null()) {
+        return Err(AiError::BufferTooSmall {
+            expected: 1,
+            actual: 0,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SrFrameLayout {
     pub input_ptr: CuDevicePtr,
@@ -127,9 +189,9 @@ impl SrRunner {
 
         let scale = if in_meta.shape[2] > 0 && out_meta.shape[2] > 0 {
             let ratio = (out_meta.shape[2] / in_meta.shape[2]).max(1) as u32;
-            manifest_entry.and_then(|e| e.scale).unwrap_or(ratio)
+            manifest_entry.and_then(|e| e.scale).unwrap_or(ratio).max(1)
         } else {
-            manifest_entry.and_then(|e| e.scale).unwrap_or(2)
+            manifest_entry.and_then(|e| e.scale).unwrap_or(2).max(1)
         };
 
         let static_hw = if in_meta.shape[2] > 0 && in_meta.shape[3] > 0 {
@@ -204,20 +266,7 @@ impl SrRunner {
     }
 
     pub fn padded_dims(&self, width: u32, height: u32) -> Result<(u32, u32)> {
-        if width == 0 || height == 0 {
-            return Err(AiError::InvalidDimensions {
-                width,
-                height,
-                reason: "dimensions must be non-zero".to_string(),
-            });
-        }
-        if let Some((sw, sh)) = self.static_hw {
-            return Ok((sw, sh));
-        }
-        Ok((
-            align_up(width, self.align_multiple),
-            align_up(height, self.align_multiple),
-        ))
+        resolve_padded_dims(width, height, self.align_multiple, self.static_hw, "SR")
     }
 
     /// Ensures persistent VRAM input/output buffers are allocated for `width x height`
@@ -301,12 +350,13 @@ impl SrRunner {
         stream: CuStreamHandle,
         sync_for_timing: bool,
     ) -> Result<InferenceStats> {
-        if input_ptr.is_null() || output_ptr.is_null() {
-            return Err(AiError::BufferTooSmall {
-                expected: 1,
-                actual: 0,
-            });
-        }
+        validate_run_inputs(
+            padded_width,
+            padded_height,
+            self.static_hw,
+            &[input_ptr, output_ptr],
+            "SR",
+        )?;
         let in_shape = [1i64, 3, padded_height as i64, padded_width as i64];
         let out_h = (padded_height * self.scale) as i64;
         let out_w = (padded_width * self.scale) as i64;
@@ -630,20 +680,7 @@ impl RifeRunner {
     }
 
     pub fn padded_dims(&self, width: u32, height: u32) -> Result<(u32, u32)> {
-        if width == 0 || height == 0 {
-            return Err(AiError::InvalidDimensions {
-                width,
-                height,
-                reason: "dimensions must be non-zero".to_string(),
-            });
-        }
-        if let Some((sw, sh)) = self.static_hw {
-            return Ok((sw, sh));
-        }
-        Ok((
-            align_up(width, self.align_multiple),
-            align_up(height, self.align_multiple),
-        ))
+        resolve_padded_dims(width, height, self.align_multiple, self.static_hw, "RIFE")
     }
 
     /// Allocates/grows persistent VRAM buffers for `(width, height)` padded to `align_multiple`.
@@ -742,12 +779,13 @@ impl RifeRunner {
         stream: CuStreamHandle,
         sync_for_timing: bool,
     ) -> Result<InferenceStats> {
-        if frame0_ptr.is_null() || frame1_ptr.is_null() || output_ptr.is_null() {
-            return Err(AiError::BufferTooSmall {
-                expected: 1,
-                actual: 0,
-            });
-        }
+        validate_run_inputs(
+            padded_width,
+            padded_height,
+            self.static_hw,
+            &[frame0_ptr, frame1_ptr, output_ptr],
+            "RIFE",
+        )?;
         self.driver.ensure_current()?;
 
         let single_bytes =

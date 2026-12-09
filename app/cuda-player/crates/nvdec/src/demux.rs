@@ -33,6 +33,8 @@ pub enum AudioCodec {
     Mp3,
     Mp2,
     Mp1,
+    Ac3,
+    Eac3,
     Flac,
     Vorbis,
     Opus,
@@ -45,6 +47,8 @@ pub enum AudioCodec {
     PcmS32Be,
     PcmF32Le,
     PcmF32Be,
+    PcmF64Le,
+    PcmF64Be,
     PcmU8,
 }
 
@@ -55,6 +59,8 @@ impl AudioCodec {
             Self::Mp3 => CODEC_ID_MP3,
             Self::Mp2 => CODEC_ID_MP2,
             Self::Mp1 => CODEC_ID_MP1,
+            Self::Ac3 => CODEC_ID_AC3,
+            Self::Eac3 => CODEC_ID_EAC3,
             Self::Flac => CODEC_ID_FLAC,
             Self::Vorbis => CODEC_ID_VORBIS,
             Self::Opus => CODEC_ID_OPUS,
@@ -67,6 +73,8 @@ impl AudioCodec {
             Self::PcmS32Be => CODEC_ID_PCM_S32BE,
             Self::PcmF32Le => CODEC_ID_PCM_F32LE,
             Self::PcmF32Be => CODEC_ID_PCM_F32BE,
+            Self::PcmF64Le => CODEC_ID_PCM_F64LE,
+            Self::PcmF64Be => CODEC_ID_PCM_F64BE,
             Self::PcmU8 => CODEC_ID_PCM_U8,
         }
     }
@@ -148,6 +156,25 @@ fn channels_from_count(count: u16) -> Channels {
                 | Position::LFE1
                 | Position::REAR_LEFT
                 | Position::REAR_RIGHT,
+        ),
+        7 => Channels::Positioned(
+            Position::FRONT_LEFT
+                | Position::FRONT_RIGHT
+                | Position::FRONT_CENTER
+                | Position::LFE1
+                | Position::REAR_CENTER
+                | Position::SIDE_LEFT
+                | Position::SIDE_RIGHT,
+        ),
+        8 => Channels::Positioned(
+            Position::FRONT_LEFT
+                | Position::FRONT_RIGHT
+                | Position::FRONT_CENTER
+                | Position::LFE1
+                | Position::REAR_LEFT
+                | Position::REAR_RIGHT
+                | Position::SIDE_LEFT
+                | Position::SIDE_RIGHT,
         ),
         n => Channels::Discrete(n),
     }
@@ -566,8 +593,26 @@ fn convert_packet_to_annexb(
                 Ok((raw.to_vec(), is_idr))
             }
         }
-        VideoCodec::Vp9 => Ok((raw.to_vec(), false)),
+        VideoCodec::Vp9 => Ok((raw.to_vec(), vp9_is_keyframe(raw))),
     }
+}
+
+fn vp9_is_keyframe(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let b0 = raw[0];
+    let frame_marker = (b0 >> 6) & 0x03;
+    if frame_marker != 2 {
+        return false;
+    }
+    let profile = ((b0 >> 5) & 0x01) | (((b0 >> 4) & 0x01) << 1);
+    let (show_existing, frame_type) = if profile == 3 {
+        ((b0 & 0x04) != 0, (b0 >> 1) & 0x01)
+    } else {
+        ((b0 & 0x08) != 0, (b0 >> 2) & 0x01)
+    };
+    !show_existing && frame_type == 0
 }
 
 #[inline]
@@ -580,11 +625,280 @@ fn read_be_len(bytes: &[u8]) -> usize {
 }
 
 fn looks_like_length_prefixed(raw: &[u8], nal_length_size: usize) -> bool {
-    if !(1..=4).contains(&nal_length_size) || raw.len() < nal_length_size {
+    if !(1..=4).contains(&nal_length_size) || raw.len() <= nal_length_size {
         return false;
     }
-    let len = read_be_len(&raw[..nal_length_size]);
-    len > 0 && nal_length_size + len <= raw.len()
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < raw.len() {
+        if pos + nal_length_size > raw.len() {
+            return false;
+        }
+        let len = read_be_len(&raw[pos..pos + nal_length_size]);
+        pos += nal_length_size;
+        if len == 0 {
+            continue;
+        }
+        if pos + len > raw.len() {
+            return false;
+        }
+        pos += len;
+        count += 1;
+    }
+    count > 0 && pos == raw.len()
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn bits_left(&self) -> usize {
+        self.data.len().saturating_mul(8).saturating_sub(self.bit_pos)
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        if self.bits_left() == 0 {
+            return None;
+        }
+        let byte = self.data[self.bit_pos >> 3];
+        let shift = 7 - (self.bit_pos & 7);
+        self.bit_pos += 1;
+        Some(u32::from((byte >> shift) & 1))
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        if n > 32 || self.bits_left() < n {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Some(val)
+    }
+
+    fn skip_bits(&mut self, n: usize) -> Option<()> {
+        if self.bits_left() < n {
+            return None;
+        }
+        self.bit_pos += n;
+        Some(())
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros > 30 {
+                return None;
+            }
+        }
+        let tail = if zeros > 0 { self.read_bits(zeros)? } else { 0 };
+        Some(((1u32 << zeros) - 1) + tail)
+    }
+}
+
+fn annexb_to_rbsp_nalus(extradata_annexb: &[u8]) -> Vec<Vec<u8>> {
+    let mut nalus = Vec::new();
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < extradata_annexb.len() {
+        if extradata_annexb[i..].starts_with(&START_CODE_4) {
+            starts.push(i + 4);
+            i += 4;
+        } else if extradata_annexb[i..].starts_with(&[0, 0, 1]) {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    for (idx, &s) in starts.iter().enumerate() {
+        let end = if idx + 1 < starts.len() {
+            let next_s = starts[idx + 1];
+            if next_s >= 4 && extradata_annexb[next_s - 4..next_s] == START_CODE_4 {
+                next_s - 4
+            } else {
+                next_s - 3
+            }
+        } else {
+            extradata_annexb.len()
+        };
+        if s >= end {
+            continue;
+        }
+        let raw = &extradata_annexb[s..end];
+        let mut rbsp = Vec::with_capacity(raw.len());
+        let mut zeros = 0usize;
+        for &b in raw {
+            if zeros >= 2 && b == 0x03 {
+                zeros = 0;
+                continue;
+            }
+            rbsp.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        nalus.push(rbsp);
+    }
+    nalus
+}
+
+fn skip_hevc_scaling_list_data(br: &mut BitReader<'_>) -> Option<()> {
+    for size_id in 0..4usize {
+        let count = if size_id == 3 { 2 } else { 6 };
+        for _ in 0..count {
+            let pred_mode = br.read_bit()?;
+            if pred_mode == 0 {
+                let _ = br.read_ue()?;
+            } else {
+                let coef_num = 64usize.min(1usize << (4 + (size_id << 1)));
+                if size_id > 1 {
+                    let _ = br.read_ue()?;
+                }
+                for _ in 0..coef_num {
+                    let _ = br.read_ue()?;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn skip_hevc_st_ref_pic_sets(br: &mut BitReader<'_>, num_sets: usize) -> Option<()> {
+    let mut num_delta_pocs: Vec<usize> = Vec::with_capacity(num_sets);
+    for st_idx in 0..num_sets {
+        let inter_pred = if st_idx != 0 { br.read_bit()? } else { 0 };
+        if inter_pred == 1 {
+            let delta_idx_m1 = if st_idx == num_sets { br.read_ue()? as usize } else { 0 };
+            let ref_idx = st_idx.checked_sub(delta_idx_m1 + 1)?;
+            let ref_num = *num_delta_pocs.get(ref_idx)?;
+            let _ = br.read_bit()?;
+            let _ = br.read_ue()?;
+            let mut count = 0usize;
+            for _ in 0..=ref_num {
+                let used = br.read_bit()?;
+                let use_delta = if used == 0 { br.read_bit()? } else { 1 };
+                if used != 0 || use_delta != 0 {
+                    count += 1;
+                }
+            }
+            num_delta_pocs.push(count);
+        } else {
+            let n_neg = br.read_ue()? as usize;
+            let n_pos = br.read_ue()? as usize;
+            for _ in 0..(n_neg + n_pos) {
+                let _ = br.read_ue()?;
+                let _ = br.read_bit()?;
+            }
+            num_delta_pocs.push(n_neg + n_pos);
+        }
+    }
+    Some(())
+}
+
+fn extract_hevc_sps_vui_color(extradata_annexb: &[u8], height: u32) -> Option<ColorMatrix> {
+    for rbsp in annexb_to_rbsp_nalus(extradata_annexb) {
+        if rbsp.len() < 16 || ((rbsp[0] >> 1) & 0x3F) != 33 {
+            continue;
+        }
+        let mut br = BitReader::new(&rbsp[2..]);
+        let _vps_id = br.read_bits(4)?;
+        let max_sub_layers_m1 = br.read_bits(3)? as usize;
+        let _nested = br.read_bit()?;
+        br.skip_bits(96)?;
+        if max_sub_layers_m1 > 0 {
+            let mut flags = Vec::with_capacity(max_sub_layers_m1);
+            for _ in 0..max_sub_layers_m1 {
+                flags.push((br.read_bit()?, br.read_bit()?));
+            }
+            if max_sub_layers_m1 < 8 {
+                br.skip_bits((8 - max_sub_layers_m1) * 2)?;
+            }
+            for (pp, lp) in flags {
+                if pp != 0 {
+                    br.skip_bits(88)?;
+                }
+                if lp != 0 {
+                    br.skip_bits(8)?;
+                }
+            }
+        }
+        let _sps_id = br.read_ue()?;
+        let chroma = br.read_ue()?;
+        if chroma == 3 {
+            let _ = br.read_bit()?;
+        }
+        let _w = br.read_ue()?;
+        let _h = br.read_ue()?;
+        if br.read_bit()? == 1 {
+            for _ in 0..4 {
+                let _ = br.read_ue()?;
+            }
+        }
+        let _bd_y = br.read_ue()?;
+        let _bd_c = br.read_ue()?;
+        let log2_poc = br.read_ue()? + 4;
+        let sub_order = br.read_bit()?;
+        let start = if sub_order != 0 { 0 } else { max_sub_layers_m1 };
+        for _ in start..=max_sub_layers_m1 {
+            let _ = br.read_ue()?;
+            let _ = br.read_ue()?;
+            let _ = br.read_ue()?;
+        }
+        for _ in 0..6 {
+            let _ = br.read_ue()?;
+        }
+        if br.read_bit()? == 1 && br.read_bit()? == 1 {
+            skip_hevc_scaling_list_data(&mut br)?;
+        }
+        br.skip_bits(2)?;
+        if br.read_bit()? == 1 {
+            br.skip_bits(8)?;
+            let _ = br.read_ue()?;
+            let _ = br.read_ue()?;
+            br.skip_bits(1)?;
+        }
+        let num_st_rps = br.read_ue()? as usize;
+        skip_hevc_st_ref_pic_sets(&mut br, num_st_rps)?;
+        if br.read_bit()? == 1 {
+            let num_lt = br.read_ue()? as usize;
+            for _ in 0..num_lt {
+                br.skip_bits(log2_poc as usize + 1)?;
+            }
+        }
+        br.skip_bits(2)?;
+        if br.read_bit()? != 1 {
+            continue;
+        }
+        if br.read_bit()? == 1 {
+            let idc = br.read_bits(8)?;
+            if idc == 255 {
+                br.skip_bits(32)?;
+            }
+        }
+        if br.read_bit()? == 1 {
+            br.skip_bits(1)?;
+        }
+        if br.read_bit()? == 1 {
+            br.skip_bits(3)?;
+            let full_range = br.read_bit()? != 0;
+            if br.read_bit()? == 1 {
+                let primaries = br.read_bits(8)? as u16;
+                let transfer = br.read_bits(8)? as u16;
+                let matrix = br.read_bits(8)? as u16;
+                return Some(color_matrix_from_cicp(
+                    primaries, transfer, matrix, full_range, height,
+                ));
+            }
+        }
+    }
+    None
 }
 
 #[inline]
@@ -700,12 +1014,32 @@ fn read_leb128(data: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
-fn color_matrix_from_iso(
-    matrix_coefficients: u16,
+pub(crate) fn color_matrix_from_cicp(
+    primaries: u16,
+    transfer: u16,
+    matrix: u16,
     full_range: bool,
     height: u32,
 ) -> ColorMatrix {
-    match matrix_coefficients {
+    match transfer {
+        16 => {
+            return if full_range {
+                ColorMatrix::Bt2020PqFull
+            } else {
+                ColorMatrix::Bt2020PqLimited
+            };
+        }
+        18 => {
+            return if full_range {
+                ColorMatrix::Bt2020HlgFull
+            } else {
+                ColorMatrix::Bt2020HlgLimited
+            };
+        }
+        _ => {}
+    }
+
+    match matrix {
         5 | 6 => {
             if full_range {
                 ColorMatrix::Bt601Full
@@ -713,26 +1047,56 @@ fn color_matrix_from_iso(
                 ColorMatrix::Bt601Limited
             }
         }
-        1 | 9 | 10 => {
+        9 | 10 => {
+            if full_range {
+                ColorMatrix::Bt2020Full
+            } else {
+                ColorMatrix::Bt2020Limited
+            }
+        }
+        1 => {
             if full_range {
                 ColorMatrix::Bt709Full
             } else {
                 ColorMatrix::Bt709Limited
             }
         }
-        _ => {
-            if height < 720 {
+        _ => match primaries {
+            9 => {
+                if full_range {
+                    ColorMatrix::Bt2020Full
+                } else {
+                    ColorMatrix::Bt2020Limited
+                }
+            }
+            4..=6 => {
                 if full_range {
                     ColorMatrix::Bt601Full
                 } else {
                     ColorMatrix::Bt601Limited
                 }
-            } else if full_range {
-                ColorMatrix::Bt709Full
-            } else {
-                ColorMatrix::Bt709Limited
             }
-        }
+            1 => {
+                if full_range {
+                    ColorMatrix::Bt709Full
+                } else {
+                    ColorMatrix::Bt709Limited
+                }
+            }
+            _ => {
+                if height < 720 {
+                    if full_range {
+                        ColorMatrix::Bt601Full
+                    } else {
+                        ColorMatrix::Bt601Limited
+                    }
+                } else if full_range {
+                    ColorMatrix::Bt709Full
+                } else {
+                    ColorMatrix::Bt709Limited
+                }
+            }
+        },
     }
 }
 
@@ -753,6 +1117,7 @@ struct Mp4Sample {
 #[derive(Debug, Clone)]
 struct ParsedMp4Track {
     track_id: u32,
+    tkhd_enabled: bool,
     handler: [u8; 4],
     timescale: u32,
     duration_ticks: u64,
@@ -820,6 +1185,7 @@ impl Mp4Demuxer {
 
         let mut mvhd_timescale = 1000u32;
         let mut mvhd_duration = 0u64;
+        let mut mehd_duration_movie = 0u64;
         let mut tracks: Vec<ParsedMp4Track> = Vec::new();
         let mut trex_list: Vec<TrexDefaults> = Vec::new();
         let mut moof_ranges: Vec<(u64, u64)> = Vec::new();
@@ -837,6 +1203,7 @@ impl Mp4Demuxer {
                         box_end,
                         &mut mvhd_timescale,
                         &mut mvhd_duration,
+                        &mut mehd_duration_movie,
                         &mut tracks,
                         &mut trex_list,
                     )?;
@@ -851,11 +1218,21 @@ impl Mp4Demuxer {
 
         let video_track_idx = tracks
             .iter()
-            .position(|t| &t.handler == b"vide" && t.video_desc.is_some())
+            .position(|t| t.tkhd_enabled && &t.handler == b"vide" && t.video_desc.is_some())
+            .or_else(|| {
+                tracks
+                    .iter()
+                    .position(|t| &t.handler == b"vide" && t.video_desc.is_some())
+            })
             .ok_or_else(|| NvdecError::Unsupported("MP4 contains no supported video track".into()))?;
         let audio_track_idx = tracks
             .iter()
-            .position(|t| &t.handler == b"soun" && t.audio_desc.is_some());
+            .position(|t| t.tkhd_enabled && &t.handler == b"soun" && t.audio_desc.is_some())
+            .or_else(|| {
+                tracks
+                    .iter()
+                    .position(|t| &t.handler == b"soun" && t.audio_desc.is_some())
+            });
 
         let video_track = &tracks[video_track_idx];
         let vdesc = video_track
@@ -874,13 +1251,17 @@ impl Mp4Demuxer {
         if !moof_ranges.is_empty() {
             let v_tid = video_track.track_id;
             let a_tid = audio_track_idx.map(|i| tracks[i].track_id);
-            let mut v_dts = video_samples
-                .last()
-                .map(|s| s.dts_us)
+            let v_edit_offset_us = track_edit_offset_us(video_track, mvhd_timescale);
+            let a_edit_offset_us = audio_track_idx
+                .map(|i| track_edit_offset_us(&tracks[i], mvhd_timescale))
                 .unwrap_or(0);
-            let mut a_dts = audio_samples
+            let mut v_dts_raw = video_samples
                 .last()
-                .map(|s| s.dts_us)
+                .map(|s| s.dts_us + s.duration_us - v_edit_offset_us)
+                .unwrap_or(0);
+            let mut a_dts_raw = audio_samples
+                .last()
+                .map(|s| s.dts_us + s.duration_us - a_edit_offset_us)
                 .unwrap_or(0);
             for (moof_start, moof_end) in moof_ranges {
                 parse_moof_samples(
@@ -891,8 +1272,10 @@ impl Mp4Demuxer {
                     &trex_list,
                     v_tid,
                     a_tid,
-                    &mut v_dts,
-                    &mut a_dts,
+                    v_edit_offset_us,
+                    a_edit_offset_us,
+                    &mut v_dts_raw,
+                    &mut a_dts_raw,
                     &mut video_samples,
                     &mut audio_samples,
                 )?;
@@ -906,6 +1289,7 @@ impl Mp4Demuxer {
             &video_samples,
             mvhd_timescale,
             mvhd_duration,
+            mehd_duration_movie,
         );
         let (fps, fps_num, fps_den) = compute_mp4_fps(&video_samples, video_track.timescale, &video_track.stts, duration_us);
         let has_explicit_color = vdesc.color.is_some();
@@ -913,7 +1297,7 @@ impl Mp4Demuxer {
             if vdesc.bit_depth > 8 {
                 ColorMatrix::Bt709Limited
             } else {
-                color_matrix_from_iso(0, false, height)
+                color_matrix_from_cicp(0, 0, 0, false, height)
             }
         });
 
@@ -1085,11 +1469,20 @@ impl Mp4Demuxer {
 
         if !self.audio_samples.is_empty() {
             let audio_target = landed_pts_us.max(0);
-            let idx = self
+            let last_end_us = self
                 .audio_samples
-                .partition_point(|s| s.pts_us <= audio_target)
-                .saturating_sub(1);
-            self.audio_cursor = idx;
+                .last()
+                .map(|s| s.pts_us + s.duration_us.max(1))
+                .unwrap_or(0);
+            if audio_target >= last_end_us {
+                self.audio_cursor = self.audio_samples.len();
+            } else {
+                let idx = self
+                    .audio_samples
+                    .partition_point(|s| s.pts_us <= audio_target)
+                    .saturating_sub(1);
+                self.audio_cursor = idx;
+            }
             self.audio_discontinuity = true;
         }
         Ok(landed_pts_us)
@@ -1148,6 +1541,7 @@ fn parse_moov<R: Read + Seek>(
     end: u64,
     mvhd_timescale: &mut u32,
     mvhd_duration: &mut u64,
+    mehd_duration_movie: &mut u64,
     tracks: &mut Vec<ParsedMp4Track>,
     trex_list: &mut Vec<TrexDefaults>,
 ) -> Result<()> {
@@ -1160,10 +1554,12 @@ fn parse_moov<R: Read + Seek>(
                     let version = data[0];
                     if version == 0 && data.len() >= 20 {
                         *mvhd_timescale = u32::from_be_bytes([data[12], data[13], data[14], data[15]]).max(1);
-                        *mvhd_duration = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as u64;
+                        let d = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+                        *mvhd_duration = if d == u32::MAX { 0 } else { u64::from(d) };
                     } else if version == 1 && data.len() >= 32 {
                         *mvhd_timescale = u32::from_be_bytes([data[20], data[21], data[22], data[23]]).max(1);
-                        *mvhd_duration = u64::from_be_bytes(data[24..32].try_into().unwrap_or([0; 8]));
+                        let d = u64::from_be_bytes(data[24..32].try_into().unwrap_or([0; 8]));
+                        *mvhd_duration = if d == u64::MAX { 0 } else { d };
                     }
                 }
             }
@@ -1173,7 +1569,7 @@ fn parse_moov<R: Read + Seek>(
                 }
             }
             b"mvex" => {
-                parse_mvex(reader, pstart, bend, trex_list)?;
+                parse_mvex(reader, pstart, bend, mehd_duration_movie, trex_list)?;
             }
             _ => {}
         }
@@ -1186,20 +1582,41 @@ fn parse_mvex<R: Read + Seek>(
     reader: &mut R,
     start: u64,
     end: u64,
+    mehd_duration_movie: &mut u64,
     trex_list: &mut Vec<TrexDefaults>,
 ) -> Result<()> {
     let mut pos = start;
     while let Some((box_type, pstart, bend)) = read_box_header(reader, pos, end)? {
-        if &box_type == b"trex" {
-            let data = read_box_bytes(reader, pstart, bend)?;
-            if data.len() >= 24 {
-                trex_list.push(TrexDefaults {
-                    track_id: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
-                    default_sample_duration: u32::from_be_bytes([data[12], data[13], data[14], data[15]]),
-                    default_sample_size: u32::from_be_bytes([data[16], data[17], data[18], data[19]]),
-                    default_sample_flags: u32::from_be_bytes([data[20], data[21], data[22], data[23]]),
-                });
+        match &box_type {
+            b"mehd" => {
+                let data = read_box_bytes(reader, pstart, bend)?;
+                if !data.is_empty() {
+                    let version = data[0];
+                    if version == 0 && data.len() >= 8 {
+                        let d = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                        if d != u32::MAX {
+                            *mehd_duration_movie = u64::from(d);
+                        }
+                    } else if version == 1 && data.len() >= 12 {
+                        let d = u64::from_be_bytes(data[4..12].try_into().unwrap_or([0; 8]));
+                        if d != u64::MAX {
+                            *mehd_duration_movie = d;
+                        }
+                    }
+                }
             }
+            b"trex" => {
+                let data = read_box_bytes(reader, pstart, bend)?;
+                if data.len() >= 24 {
+                    trex_list.push(TrexDefaults {
+                        track_id: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+                        default_sample_duration: u32::from_be_bytes([data[12], data[13], data[14], data[15]]),
+                        default_sample_size: u32::from_be_bytes([data[16], data[17], data[18], data[19]]),
+                        default_sample_flags: u32::from_be_bytes([data[20], data[21], data[22], data[23]]),
+                    });
+                }
+            }
+            _ => {}
         }
         pos = bend;
     }
@@ -1209,6 +1626,7 @@ fn parse_mvex<R: Read + Seek>(
 fn parse_trak<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Result<Option<ParsedMp4Track>> {
     let mut track = ParsedMp4Track {
         track_id: 0,
+        tkhd_enabled: true,
         handler: [0; 4],
         timescale: 1000,
         duration_ticks: 0,
@@ -1231,8 +1649,10 @@ fn parse_trak<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Result<Op
         match &box_type {
             b"tkhd" => {
                 let data = read_box_bytes(reader, pstart, bend)?;
-                if !data.is_empty() {
+                if data.len() >= 4 {
                     let version = data[0];
+                    let flags = u32::from_be_bytes([0, data[1], data[2], data[3]]);
+                    track.tkhd_enabled = (flags & 0x01) != 0;
                     if version == 0 && data.len() >= 84 {
                         track.track_id = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
                         track.tkhd_width = u32::from_be_bytes([data[76], data[77], data[78], data[79]]) >> 16;
@@ -1295,7 +1715,7 @@ fn parse_edts<R: Read + Seek>(
                         off += 12;
                         (sd, mt)
                     };
-                    if media_time == -1 {
+                    if media_time < 0 {
                         empty_dur += seg_dur;
                     } else {
                         track.edit_empty_ticks_movie = empty_dur;
@@ -1325,10 +1745,12 @@ fn parse_mdia<R: Read + Seek>(
                     let version = data[0];
                     if version == 0 && data.len() >= 20 {
                         track.timescale = u32::from_be_bytes([data[12], data[13], data[14], data[15]]).max(1);
-                        track.duration_ticks = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as u64;
+                        let d = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+                        track.duration_ticks = if d == u32::MAX { 0 } else { u64::from(d) };
                     } else if version == 1 && data.len() >= 32 {
                         track.timescale = u32::from_be_bytes([data[20], data[21], data[22], data[23]]).max(1);
-                        track.duration_ticks = u64::from_be_bytes(data[24..32].try_into().unwrap_or([0; 8]));
+                        let d = u64::from_be_bytes(data[24..32].try_into().unwrap_or([0; 8]));
+                        track.duration_ticks = if d == u64::MAX { 0 } else { d };
                     }
                 }
             }
@@ -1574,8 +1996,8 @@ fn parse_stsd<R: Read + Seek>(
                     }
                 }
             }
-            b"mp4a" | b"Opus" | b"fLaC" | b"alac" | b".mp3" | b"mp3 " | b"sowt" | b"twos"
-            | b"lpcm" | b"raw " | b"in24" | b"in32" | b"fl32" | b"fl64" => {
+            b"mp4a" | b"Opus" | b"fLaC" | b"alac" | b"ac-3" | b"ec-3" | b".mp3" | b"mp3 " | b"sowt"
+            | b"twos" | b"lpcm" | b"raw " | b"in24" | b"in32" | b"fl32" | b"fl64" => {
                 if let Some(adesc) = parse_audio_sample_entry(reader, &entry_type, pstart, bend)? {
                     if track.audio_desc.is_none() {
                         track.audio_desc = Some(adesc);
@@ -1644,20 +2066,39 @@ fn parse_visual_sample_entry<R: Read + Seek>(
                 let data = read_box_bytes(reader, cstart, cend)?;
                 if data.len() >= 7 {
                     bit_depth = (data[6] >> 4).max(8);
+                    if data.len() >= 10 {
+                        let full_range = (data[6] & 0x01) != 0;
+                        let primaries = u16::from(data[7]);
+                        let transfer = u16::from(data[8]);
+                        let matrix = u16::from(data[9]);
+                        if primaries != 0 || transfer != 0 || matrix != 0 || full_range {
+                            color = Some(color_matrix_from_cicp(
+                                primaries, transfer, matrix, full_range, height,
+                            ));
+                        }
+                    }
                 }
                 nal_length_size = 0;
             }
             b"colr" => {
                 let data = read_box_bytes(reader, cstart, cend)?;
-                if data.len() >= 11 && (&data[..4] == b"nclx" || &data[..4] == b"nclc") {
+                if data.len() >= 10 && (&data[..4] == b"nclx" || &data[..4] == b"nclc") {
+                    let primaries = u16::from_be_bytes([data[4], data[5]]);
+                    let transfer = u16::from_be_bytes([data[6], data[7]]);
                     let matrix = u16::from_be_bytes([data[8], data[9]]);
                     let full_range = data.get(10).map(|&b| (b & 0x80) != 0).unwrap_or(false);
-                    color = Some(color_matrix_from_iso(matrix, full_range, height));
+                    color = Some(color_matrix_from_cicp(
+                        primaries, transfer, matrix, full_range, height,
+                    ));
                 }
             }
             _ => {}
         }
         pos = cend;
+    }
+
+    if color.is_none() && codec == VideoCodec::Hevc && !extradata_annexb.is_empty() {
+        color = extract_hevc_sps_vui_color(&extradata_annexb, height);
     }
 
     Ok(Some(Mp4VideoDesc {
@@ -1695,6 +2136,8 @@ fn parse_audio_sample_entry<R: Read + Seek>(
         b"Opus" => Some(AudioCodec::Opus),
         b"fLaC" => Some(AudioCodec::Flac),
         b"alac" => Some(AudioCodec::Alac),
+        b"ac-3" => Some(AudioCodec::Ac3),
+        b"ec-3" => Some(AudioCodec::Eac3),
         b".mp3" | b"mp3 " => Some(AudioCodec::Mp3),
         b"sowt" => Some(AudioCodec::PcmS16Le),
         b"twos" => Some(AudioCodec::PcmS16Be),
@@ -1702,6 +2145,7 @@ fn parse_audio_sample_entry<R: Read + Seek>(
         b"in24" => Some(AudioCodec::PcmS24Be),
         b"in32" => Some(AudioCodec::PcmS32Be),
         b"fl32" => Some(AudioCodec::PcmF32Be),
+        b"fl64" => Some(AudioCodec::PcmF64Be),
         _ => None,
     };
 
@@ -1740,6 +2184,8 @@ fn parse_audio_sample_entry<R: Read + Seek>(
             codec = match (is_float, is_be, is_signed, bps) {
                 (true, false, _, 32) => Some(AudioCodec::PcmF32Le),
                 (true, true, _, 32) => Some(AudioCodec::PcmF32Be),
+                (true, false, _, 64) => Some(AudioCodec::PcmF64Le),
+                (true, true, _, 64) => Some(AudioCodec::PcmF64Be),
                 (false, false, true, 16) => Some(AudioCodec::PcmS16Le),
                 (false, true, true, 16) => Some(AudioCodec::PcmS16Be),
                 (false, false, true, 24) => Some(AudioCodec::PcmS24Le),
@@ -1762,7 +2208,8 @@ fn parse_audio_sample_entry<R: Read + Seek>(
                     codec = match oti {
                         0x40 | 0x66 | 0x67 | 0x68 => Some(AudioCodec::Aac),
                         0x69 | 0x6B => Some(AudioCodec::Mp3),
-                        0xA5 => None,
+                        0xA5 => Some(AudioCodec::Ac3),
+                        0xA6 => Some(AudioCodec::Eac3),
                         _ => codec,
                     };
                     extra_data = asc;
@@ -2048,6 +2495,18 @@ fn build_stbl_samples(
     Ok(samples)
 }
 
+fn track_edit_offset_us(track: &ParsedMp4Track, movie_timescale: u32) -> i64 {
+    let empty_ticks = if movie_timescale > 0 && track.edit_empty_ticks_movie > 0 {
+        (i128::from(track.edit_empty_ticks_movie) * i128::from(track.timescale))
+            / i128::from(movie_timescale)
+    } else {
+        0
+    };
+    let net_ticks = empty_ticks - i128::from(track.edit_media_time);
+    let ts = i128::from(track.timescale.max(1));
+    ((net_ticks * 1_000_000) / ts) as i64
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_moof_samples<R: Read + Seek>(
     reader: &mut R,
@@ -2057,16 +2516,21 @@ fn parse_moof_samples<R: Read + Seek>(
     trex_list: &[TrexDefaults],
     video_tid: u32,
     audio_tid: Option<u32>,
+    video_edit_offset_us: i64,
+    audio_edit_offset_us: i64,
     video_dts_us: &mut i64,
     audio_dts_us: &mut i64,
     video_out: &mut Vec<Mp4Sample>,
     audio_out: &mut Vec<Mp4Sample>,
 ) -> Result<()> {
     let mut pos = moof_start + 8;
+    let mut implicit_data_end = moof_start;
     while let Some((box_type, pstart, bend)) = read_box_header(reader, pos, moof_end)? {
         if &box_type == b"traf" {
             let mut tid = 0u32;
-            let mut base_data_offset = moof_start;
+            let mut base_data_offset = implicit_data_end;
+            let mut has_base_data_offset = false;
+            let mut default_base_is_moof = false;
             let mut default_dur = 0u32;
             let mut default_sz = 0u32;
             let mut default_flags = 0u32;
@@ -2085,11 +2549,15 @@ fn parse_moof_samples<R: Read + Seek>(
                             default_dur = trex.map(|x| x.default_sample_duration).unwrap_or(0);
                             default_sz = trex.map(|x| x.default_sample_size).unwrap_or(0);
                             default_flags = trex.map(|x| x.default_sample_flags).unwrap_or(0);
+                            default_base_is_moof = (flags & 0x02_0000) != 0;
 
                             let mut off = 8usize;
                             if (flags & 0x01) != 0 && off + 8 <= data.len() {
                                 base_data_offset = u64::from_be_bytes(data[off..off + 8].try_into().unwrap_or([0; 8]));
+                                has_base_data_offset = true;
                                 off += 8;
+                            } else if default_base_is_moof {
+                                base_data_offset = moof_start;
                             }
                             if (flags & 0x02) != 0 && off + 4 <= data.len() {
                                 off += 4;
@@ -2124,88 +2592,96 @@ fn parse_moof_samples<R: Read + Seek>(
                 }
                 tpos = tbend;
             }
+            if !has_base_data_offset && default_base_is_moof {
+                base_data_offset = moof_start;
+            }
 
             let is_video = tid == video_tid;
             let is_audio = audio_tid == Some(tid);
-            if is_video || is_audio {
-                let timescale = tracks
-                    .iter()
-                    .find(|t| t.track_id == tid)
-                    .map(|t| t.timescale.max(1))
-                    .unwrap_or(1000);
-                let ts = i128::from(timescale);
-                let cur_dts_val = if is_video { *video_dts_us } else { *audio_dts_us };
-                let mut cur_ticks = if let Some(t) = tfdt_ticks {
-                    i128::from(t)
-                } else {
-                    (i128::from(cur_dts_val) * ts) / 1_000_000
-                };
-                let out_vec = if is_video { &mut *video_out } else { &mut *audio_out };
+            let timescale = tracks
+                .iter()
+                .find(|t| t.track_id == tid)
+                .map(|t| t.timescale.max(1))
+                .unwrap_or(1000);
+            let ts = i128::from(timescale);
+            let cur_dts_val = if is_video { *video_dts_us } else { *audio_dts_us };
+            let mut cur_ticks = if let Some(t) = tfdt_ticks {
+                i128::from(t)
+            } else {
+                (i128::from(cur_dts_val) * ts) / 1_000_000
+            };
+            let edit_off_us = if is_video {
+                video_edit_offset_us
+            } else if is_audio {
+                audio_edit_offset_us
+            } else {
+                0
+            };
 
-                let mut data_cursor = base_data_offset;
-                for trun in truns {
-                    if trun.len() < 8 {
-                        continue;
-                    }
-                    let version = trun[0];
-                    let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
-                    let count = u32::from_be_bytes([trun[4], trun[5], trun[6], trun[7]]) as usize;
-                    let mut off = 8usize;
-                    if (flags & 0x01) != 0 && off + 4 <= trun.len() {
-                        let data_off = i32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]) as i64;
-                        data_cursor = (base_data_offset as i64 + data_off).max(0) as u64;
+            let mut data_cursor = base_data_offset;
+            for trun in truns {
+                if trun.len() < 8 {
+                    continue;
+                }
+                let version = trun[0];
+                let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
+                let count = u32::from_be_bytes([trun[4], trun[5], trun[6], trun[7]]) as usize;
+                let mut off = 8usize;
+                if (flags & 0x01) != 0 && off + 4 <= trun.len() {
+                    let data_off = i32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]) as i64;
+                    data_cursor = (base_data_offset as i64 + data_off).max(0) as u64;
+                    off += 4;
+                }
+                let first_sample_flags = if (flags & 0x04) != 0 && off + 4 <= trun.len() {
+                    let f = u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]);
+                    off += 4;
+                    Some(f)
+                } else {
+                    None
+                };
+
+                for i in 0..count {
+                    let dur = if (flags & 0x100) != 0 && off + 4 <= trun.len() {
+                        let d = u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]);
                         off += 4;
-                    }
-                    let first_sample_flags = if (flags & 0x04) != 0 && off + 4 <= trun.len() {
-                        let f = u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]);
-                        off += 4;
-                        Some(f)
+                        d
                     } else {
-                        None
+                        default_dur
+                    };
+                    let sz = if (flags & 0x200) != 0 && off + 4 <= trun.len() {
+                        let s = u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]);
+                        off += 4;
+                        s
+                    } else {
+                        default_sz
+                    };
+                    let sflags = if (flags & 0x400) != 0 && off + 4 <= trun.len() {
+                        let sf = u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]);
+                        off += 4;
+                        sf
+                    } else if i == 0 {
+                        first_sample_flags.unwrap_or(default_flags)
+                    } else {
+                        default_flags
+                    };
+                    let cto = if (flags & 0x800) != 0 && off + 4 <= trun.len() {
+                        let c = if version == 0 {
+                            u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]) as i64
+                        } else {
+                            i32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]) as i64
+                        };
+                        off += 4;
+                        c
+                    } else {
+                        0
                     };
 
-                    for i in 0..count {
-                        let dur = if (flags & 0x100) != 0 && off + 4 <= trun.len() {
-                            let d = u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]);
-                            off += 4;
-                            d
-                        } else {
-                            default_dur
-                        };
-                        let sz = if (flags & 0x200) != 0 && off + 4 <= trun.len() {
-                            let s = u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]);
-                            off += 4;
-                            s
-                        } else {
-                            default_sz
-                        };
-                        let sflags = if (flags & 0x400) != 0 && off + 4 <= trun.len() {
-                            let sf = u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]);
-                            off += 4;
-                            sf
-                        } else if i == 0 {
-                            first_sample_flags.unwrap_or(default_flags)
-                        } else {
-                            default_flags
-                        };
-                        let cto = if (flags & 0x800) != 0 && off + 4 <= trun.len() {
-                            let c = if version == 0 {
-                                u32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]) as i64
-                            } else {
-                                i32::from_be_bytes([trun[off], trun[off + 1], trun[off + 2], trun[off + 3]]) as i64
-                            };
-                            off += 4;
-                            c
-                        } else {
-                            0
-                        };
-
-                        let dts_us = ((cur_ticks * 1_000_000) / ts) as i64;
-                        let pts_us = (((cur_ticks + i128::from(cto)) * 1_000_000) / ts) as i64;
+                    if is_video || is_audio {
+                        let dts_us = ((cur_ticks * 1_000_000) / ts) as i64 + edit_off_us;
+                        let pts_us = (((cur_ticks + i128::from(cto)) * 1_000_000) / ts) as i64 + edit_off_us;
                         let dur_us = ((i128::from(dur) * 1_000_000) / ts) as i64;
-                        // In ISO 14496-12 sample_flags: bit 16 (0x0001_0000) is sample_is_non_sync_sample
                         let is_keyframe = !is_video || (sflags & 0x0001_0000) == 0;
-
+                        let out_vec = if is_video { &mut *video_out } else { &mut *audio_out };
                         out_vec.push(Mp4Sample {
                             offset: data_cursor,
                             size: sz,
@@ -2214,15 +2690,16 @@ fn parse_moof_samples<R: Read + Seek>(
                             duration_us: dur_us,
                             is_keyframe,
                         });
-                        data_cursor = data_cursor.saturating_add(u64::from(sz));
-                        cur_ticks += i128::from(dur);
                     }
+                    data_cursor = data_cursor.saturating_add(u64::from(sz));
+                    cur_ticks += i128::from(dur);
                 }
-                if is_video {
-                    *video_dts_us = ((cur_ticks * 1_000_000) / ts) as i64;
-                } else {
-                    *audio_dts_us = ((cur_ticks * 1_000_000) / ts) as i64;
-                }
+            }
+            implicit_data_end = data_cursor;
+            if is_video {
+                *video_dts_us = ((cur_ticks * 1_000_000) / ts) as i64;
+            } else if is_audio {
+                *audio_dts_us = ((cur_ticks * 1_000_000) / ts) as i64;
             }
         }
         pos = bend;
@@ -2235,19 +2712,29 @@ fn compute_mp4_duration_us(
     video_samples: &[Mp4Sample],
     mvhd_timescale: u32,
     mvhd_duration: u64,
+    mehd_duration_movie: u64,
 ) -> i64 {
+    let samples_end = video_samples
+        .iter()
+        .map(|s| s.pts_us + s.duration_us)
+        .max()
+        .unwrap_or(0);
+    if samples_end > 0 && video_track.duration_ticks == 0 && mehd_duration_movie > 0 && mvhd_timescale > 0 {
+        let mehd_us = ((i128::from(mehd_duration_movie) * 1_000_000) / i128::from(mvhd_timescale)) as i64;
+        return mehd_us.max(samples_end);
+    }
     if video_track.duration_ticks > 0 && video_track.timescale > 0 {
-        return ((i128::from(video_track.duration_ticks) * 1_000_000)
+        let track_us = ((i128::from(video_track.duration_ticks) * 1_000_000)
             / i128::from(video_track.timescale)) as i64;
+        return track_us.max(samples_end);
+    }
+    if mehd_duration_movie > 0 && mvhd_timescale > 0 {
+        return ((i128::from(mehd_duration_movie) * 1_000_000) / i128::from(mvhd_timescale)) as i64;
     }
     if mvhd_duration > 0 && mvhd_timescale > 0 {
         return ((i128::from(mvhd_duration) * 1_000_000) / i128::from(mvhd_timescale)) as i64;
     }
-    video_samples
-        .iter()
-        .map(|s| s.pts_us + s.duration_us)
-        .max()
-        .unwrap_or(0)
+    samples_end
 }
 
 fn compute_mp4_fps(
@@ -2261,10 +2748,33 @@ fn compute_mp4_fps(
         let den = stts[0].1;
         return (f64::from(num) / f64::from(den), num, den);
     }
-    if !samples.is_empty() && duration_us > 0 {
-        let fps = (samples.len() as f64) * 1_000_000.0 / (duration_us as f64);
-        let num = (fps * 1000.0).round() as u32;
-        return (fps, num.max(1), 1000);
+    if !samples.is_empty() {
+        let active_dur_us = samples
+            .iter()
+            .filter(|s| s.duration_us > 0)
+            .map(|s| s.duration_us)
+            .sum::<i64>();
+        let span_us = if active_dur_us > 0 {
+            active_dur_us
+        } else {
+            let min_pts = samples.iter().map(|s| s.pts_us).min().unwrap_or(0);
+            let max_end = samples.iter().map(|s| s.pts_us + s.duration_us).max().unwrap_or(duration_us);
+            (max_end - min_pts).max(duration_us)
+        };
+        if span_us > 0 {
+            let fps = (samples.len() as f64) * 1_000_000.0 / (span_us as f64);
+            let num = (fps * 1000.0).round() as u32;
+            return (fps, num.max(1), 1000);
+        }
+    }
+    if !stts.is_empty() && timescale > 0 {
+        let total_samples: u64 = stts.iter().map(|(c, _)| u64::from(*c)).sum();
+        let total_ticks: u64 = stts.iter().map(|(c, d)| u64::from(*c) * u64::from(*d)).sum();
+        if total_samples > 0 && total_ticks > 0 {
+            let fps = (total_samples as f64) * f64::from(timescale) / (total_ticks as f64);
+            let num = (fps * 1000.0).round() as u32;
+            return (fps, num.max(1), 1000);
+        }
     }
     (30.0, 30, 1)
 }
@@ -2300,6 +2810,10 @@ struct MkvDemuxer {
     nal_length_size: usize,
     video_default_dur_us: i64,
     audio_codec_delay_us: i64,
+    video_header_strip: Vec<u8>,
+    audio_header_strip: Vec<u8>,
+    last_raw_audio_ts: Option<u64>,
+    next_laced_audio_pts_us: i64,
     video_queue: VecDeque<DemuxPacket>,
     audio_queue: VecDeque<DemuxPacket>,
     video_need_extradata: bool,
@@ -2313,7 +2827,6 @@ struct MkvDemuxer {
 
 impl MkvDemuxer {
     fn open(path: &Path) -> Result<Self> {
-        let seek_clusters = scan_mkv_seek_index(path).unwrap_or_default();
         let reader = SharedMkvReader {
             inner: Arc::new(Mutex::new(BufReader::new(File::open(path)?))),
         };
@@ -2321,7 +2834,7 @@ impl MkvDemuxer {
             .map_err(|e| NvdecError::InvalidContainer(format!("failed to open MKV: {e}")))?;
 
         let timestamp_scale_ns = mkv.info().timestamp_scale().get();
-        let duration_us = mkv
+        let mut duration_us = mkv
             .info()
             .duration()
             .map(|d| ((d * timestamp_scale_ns as f64) / 1000.0).round() as i64)
@@ -2335,11 +2848,13 @@ impl MkvDemuxer {
             .ok_or_else(|| NvdecError::Unsupported("MKV contains no video track".into()))?;
 
         let video_track_num = video_entry.track_number().get();
+        let seek_clusters = scan_mkv_seek_index(path, Some(video_track_num)).unwrap_or_default();
         let vmeta = video_entry
             .video()
             .ok_or_else(|| NvdecError::InvalidContainer("MKV video track missing Video element".into()))?;
         let width = vmeta.pixel_width().get() as u32;
         let height = vmeta.pixel_height().get() as u32;
+        let video_header_strip = extract_header_stripping_prefix(video_entry);
 
         let codec_priv = video_entry.codec_private().unwrap_or(&[]);
         let (vcodec, extradata_annexb, nal_length_size, parsed_depth) = match video_entry.codec_id() {
@@ -2383,21 +2898,49 @@ impl MkvDemuxer {
 
         let has_explicit_color = vmeta
             .colour()
-            .and_then(|c| c.matrix_coefficients())
-            .is_some();
-        let color = mkv_colour_to_matrix(vmeta.colour(), height, bit_depth);
+            .is_some_and(|c| {
+                c.matrix_coefficients().is_some()
+                    || c.transfer_characteristics().is_some()
+                    || c.primaries().is_some()
+                    || c.range().is_some()
+            });
+        let color = if !has_explicit_color && vcodec == VideoCodec::Hevc {
+            extract_hevc_sps_vui_color(&extradata_annexb, height)
+                .unwrap_or_else(|| mkv_colour_to_matrix(vmeta.colour(), height, bit_depth))
+        } else {
+            mkv_colour_to_matrix(vmeta.colour(), height, bit_depth)
+        };
 
-        let (fps, fps_num, fps_den, video_default_dur_us) = match video_entry.default_duration() {
-            Some(ns) => {
+        let (mut fps, mut fps_num, mut fps_den, mut video_default_dur_us) = match video_entry.default_duration() {
+            Some(ns) if ns.get() > 0 => {
                 let ns_val = ns.get();
                 let fps = 1_000_000_000.0 / (ns_val as f64);
                 let num = (fps * 1000.0).round() as u32;
-                (fps, num.max(1), 1000, (ns_val / 1000) as i64)
+                (fps, num.max(1), 1000, ((ns_val / 1000) as i64).max(1))
             }
-            None => (30.0, 30, 1, 33_333),
+            _ => (0.0, 0, 1, 0),
         };
 
-        let video_info = VideoTrackInfo {
+        let audio_entry = mkv
+            .tracks()
+            .iter()
+            .find(|t| t.track_type() == MkvTrackType::Audio && t.flag_enabled())
+            .or_else(|| mkv.tracks().iter().find(|t| t.track_type() == MkvTrackType::Audio));
+
+        let (audio_track_num, audio_info, audio_codec_delay_us, audio_header_strip) =
+            if let Some(aentry) = audio_entry {
+                if let Some(ainfo) = parse_mkv_audio_info(aentry)? {
+                    let delay_us = (ainfo.codec_delay_ns / 1000) as i64;
+                    let strip = extract_header_stripping_prefix(aentry);
+                    (Some(aentry.track_number().get()), Some(ainfo), delay_us, strip)
+                } else {
+                    (None, None, 0, Vec::new())
+                }
+            } else {
+                (None, None, 0, Vec::new())
+            };
+
+        let mut video_info = VideoTrackInfo {
             codec: vcodec,
             width,
             height,
@@ -2411,38 +2954,19 @@ impl MkvDemuxer {
             extradata_annexb,
         };
 
-        let audio_entry = mkv
-            .tracks()
-            .iter()
-            .find(|t| t.track_type() == MkvTrackType::Audio && t.flag_enabled())
-            .or_else(|| mkv.tracks().iter().find(|t| t.track_type() == MkvTrackType::Audio));
-
-        let (audio_track_num, audio_info, audio_codec_delay_us) = if let Some(aentry) = audio_entry {
-            if let Some(ainfo) = parse_mkv_audio_info(aentry)? {
-                let delay_us = (ainfo.codec_delay_ns / 1000) as i64;
-                (Some(aentry.track_number().get()), Some(ainfo), delay_us)
-            } else {
-                (None, None, 0)
-            }
-        } else {
-            (None, None, 0)
-        };
-
-        let info = MediaInfo {
-            container: ContainerFormat::Mkv,
-            width,
-            height,
-            fps,
-            duration_us,
-            codec: video_info.codec,
-            color,
-            has_audio: audio_info.is_some(),
-            video: video_info,
-            audio: audio_info,
-        };
-
-        Ok(Self {
-            info,
+        let mut demuxer = Self {
+            info: MediaInfo {
+                container: ContainerFormat::Mkv,
+                width,
+                height,
+                fps,
+                duration_us,
+                codec: video_info.codec,
+                color,
+                has_audio: audio_info.is_some(),
+                video: video_info.clone(),
+                audio: audio_info,
+            },
             reader,
             mkv,
             timestamp_scale_ns,
@@ -2451,6 +2975,10 @@ impl MkvDemuxer {
             nal_length_size,
             video_default_dur_us,
             audio_codec_delay_us,
+            video_header_strip,
+            audio_header_strip,
+            last_raw_audio_ts: None,
+            next_laced_audio_pts_us: 0,
             video_queue: VecDeque::with_capacity(16),
             audio_queue: VecDeque::with_capacity(32),
             video_need_extradata: true,
@@ -2459,7 +2987,34 @@ impl MkvDemuxer {
             eof: false,
             seek_clusters,
             temp_frame: MkvFrame::default(),
-        })
+        };
+
+        if fps <= 0.0 || duration_us <= 0 {
+            let (probed_fps_dur_us, probed_total_dur_us) = demuxer.probe_missing_timing(fps <= 0.0, duration_us <= 0)?;
+            if fps <= 0.0 {
+                let dur_us = if probed_fps_dur_us > 0 { probed_fps_dur_us } else { 33_333 };
+                video_default_dur_us = dur_us;
+                fps = 1_000_000.0 / (dur_us as f64);
+                fps_num = (fps * 1000.0).round() as u32;
+                fps_den = 1000;
+            }
+            if duration_us <= 0 && probed_total_dur_us > 0 {
+                duration_us = probed_total_dur_us;
+            }
+            video_info.fps = fps;
+            video_info.fps_num = fps_num.max(1);
+            video_info.fps_den = fps_den;
+            video_info.duration_us = duration_us;
+            demuxer.video_default_dur_us = video_default_dur_us;
+            demuxer.info.fps = fps;
+            demuxer.info.duration_us = duration_us;
+            demuxer.info.video = video_info;
+            demuxer.reopen_at_cluster(0)?;
+            demuxer.video_discontinuity = false;
+            demuxer.audio_discontinuity = false;
+        }
+
+        Ok(demuxer)
     }
 
     fn info(&self) -> &MediaInfo {
@@ -2498,32 +3053,45 @@ impl MkvDemuxer {
                     .map(|d| self.ticks_to_us(d))
                     .unwrap_or(self.video_default_dur_us);
 
-                let inject = self.video_need_extradata || self.temp_frame.is_keyframe == Some(true);
-                let (data, detected_idr) = convert_packet_to_annexb(
+                let raw_bytes: std::borrow::Cow<'_, [u8]> = if self.video_header_strip.is_empty() {
+                    std::borrow::Cow::Borrowed(&self.temp_frame.data)
+                } else {
+                    let mut combined =
+                        Vec::with_capacity(self.video_header_strip.len() + self.temp_frame.data.len());
+                    combined.extend_from_slice(&self.video_header_strip);
+                    combined.extend_from_slice(&self.temp_frame.data);
+                    std::borrow::Cow::Owned(combined)
+                };
+
+                let (mut data, detected_idr) = convert_packet_to_annexb(
                     self.info.codec,
-                    &self.temp_frame.data,
+                    &raw_bytes,
                     self.nal_length_size,
                     &self.info.video.extradata_annexb,
-                    inject,
+                    false,
                 )?;
                 let is_keyframe = self.temp_frame.is_keyframe.unwrap_or(detected_idr) || detected_idr;
-                let out_data = if is_keyframe && !inject && !self.info.video.extradata_annexb.is_empty() {
-                    convert_packet_to_annexb(
-                        self.info.codec,
-                        &self.temp_frame.data,
-                        self.nal_length_size,
-                        &self.info.video.extradata_annexb,
-                        true,
-                    )?
-                    .0
-                } else {
-                    data
-                };
+                let should_inject = (self.video_need_extradata || is_keyframe)
+                    && !self.info.video.extradata_annexb.is_empty();
+                if should_inject {
+                    let already_has_param = match self.info.codec {
+                        VideoCodec::Av1 => av1_has_sequence_header(&data),
+                        VideoCodec::H264 | VideoCodec::Hevc => scan_annexb_nalus(self.info.codec, &data).0,
+                        VideoCodec::Vp9 => true,
+                    };
+                    if !already_has_param {
+                        let mut prefixed =
+                            Vec::with_capacity(self.info.video.extradata_annexb.len() + data.len());
+                        prefixed.extend_from_slice(&self.info.video.extradata_annexb);
+                        prefixed.extend_from_slice(&data);
+                        data = prefixed;
+                    }
+                }
                 self.video_need_extradata = false;
                 let is_discontinuity = std::mem::take(&mut self.video_discontinuity);
                 self.video_queue.push_back(DemuxPacket {
                     stream_kind: StreamKind::Video,
-                    data: out_data,
+                    data,
                     pts_us,
                     dts_us: pts_us,
                     duration_us,
@@ -2532,16 +3100,38 @@ impl MkvDemuxer {
                 });
                 return Ok(true);
             } else if Some(self.temp_frame.track) == self.audio_track_num {
-                let pts_us = self.ticks_to_us(self.temp_frame.timestamp) - self.audio_codec_delay_us;
-                let duration_us = self
+                let raw_ts = self.temp_frame.timestamp;
+                let base_pts_us = self.ticks_to_us(raw_ts) - self.audio_codec_delay_us;
+                let payload = if self.audio_header_strip.is_empty() {
+                    std::mem::take(&mut self.temp_frame.data)
+                } else {
+                    let mut combined =
+                        Vec::with_capacity(self.audio_header_strip.len() + self.temp_frame.data.len());
+                    combined.extend_from_slice(&self.audio_header_strip);
+                    combined.extend_from_slice(&self.temp_frame.data);
+                    combined
+                };
+                let mut duration_us = self
                     .temp_frame
                     .duration
                     .map(|d| self.ticks_to_us(d))
                     .unwrap_or(0);
+                if duration_us <= 0 {
+                    if let Some(ref ainfo) = self.info.audio {
+                        duration_us = infer_audio_packet_duration_us(ainfo, &payload);
+                    }
+                }
+                let pts_us = if self.last_raw_audio_ts == Some(raw_ts) {
+                    self.next_laced_audio_pts_us.max(base_pts_us)
+                } else {
+                    self.last_raw_audio_ts = Some(raw_ts);
+                    base_pts_us
+                };
+                self.next_laced_audio_pts_us = pts_us + duration_us.max(0);
                 let is_discontinuity = std::mem::take(&mut self.audio_discontinuity);
                 self.audio_queue.push_back(DemuxPacket {
                     stream_kind: StreamKind::Audio,
-                    data: std::mem::take(&mut self.temp_frame.data),
+                    data: payload,
                     pts_us,
                     dts_us: pts_us,
                     duration_us,
@@ -2592,11 +3182,63 @@ impl MkvDemuxer {
         }
     }
 
+    fn probe_missing_timing(&mut self, need_fps: bool, need_duration: bool) -> Result<(i64, i64)> {
+        let mut inferred_frame_dur = 0i64;
+        if need_fps {
+            let mut pts_list = Vec::with_capacity(24);
+            while pts_list.len() < 24 && self.mkv.next_frame(&mut self.temp_frame).unwrap_or(false) {
+                if self.temp_frame.track == self.video_track_num {
+                    pts_list.push(self.ticks_to_us(self.temp_frame.timestamp));
+                }
+            }
+            pts_list.sort_unstable();
+            let mut deltas: Vec<i64> = pts_list
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .filter(|&d| d > 1_000 && d < 500_000)
+                .collect();
+            deltas.sort_unstable();
+            if !deltas.is_empty() {
+                inferred_frame_dur = deltas[deltas.len() / 2];
+            }
+        }
+
+        let mut max_end_us = 0i64;
+        if need_duration {
+            let start_off = self
+                .seek_clusters
+                .iter()
+                .next_back()
+                .map(|(_, &off)| off)
+                .unwrap_or(0);
+            self.reopen_at_cluster(start_off)?;
+            while self.mkv.next_frame(&mut self.temp_frame).unwrap_or(false) {
+                if self.temp_frame.track == self.video_track_num {
+                    let pts = self.ticks_to_us(self.temp_frame.timestamp);
+                    let dur = self
+                        .temp_frame
+                        .duration
+                        .map(|d| self.ticks_to_us(d))
+                        .unwrap_or(inferred_frame_dur.max(self.video_default_dur_us));
+                    max_end_us = max_end_us.max(pts + dur.max(0));
+                }
+            }
+        }
+
+        Ok((inferred_frame_dur, max_end_us))
+    }
+
     fn seek(&mut self, target_us: i64) -> Result<i64> {
         let target_ticks = self.us_to_ticks(target_us);
         let target_us_clamped = target_us.max(0);
+        let audio_preroll_us = self
+            .info
+            .audio
+            .as_ref()
+            .map(|a| ((a.seek_pre_roll_ns / 1000) as i64).max(25_000))
+            .unwrap_or(25_000);
 
-        // Pick the latest indexed cluster whose cue/cluster timestamp <= target_ticks.
+        // Pick candidate clusters whose cue/cluster timestamp <= target_ticks.
         let mut cluster_candidates: Vec<u64> = self
             .seek_clusters
             .range(..=target_ticks)
@@ -2626,23 +3268,21 @@ impl MkvDemuxer {
                     break;
                 }
                 while let Some(vp) = self.video_queue.pop_front() {
-                    if vp.pts_us > target_us_clamped && last_kf_v_idx.is_some() {
-                        vbuf.push(vp);
-                        // Drain remaining queued frames and stop scanning this cluster
-                        break;
-                    }
-                    let idx = vbuf.len();
-                    if vp.is_keyframe && (vp.pts_us <= target_us_clamped || last_kf_v_idx.is_none()) {
-                        last_kf_v_idx = Some(idx);
+                    let over_target = vp.pts_us > target_us_clamped;
+                    if vp.is_keyframe && !over_target {
+                        last_kf_v_idx = Some(vbuf.len());
                         last_kf_pts = vp.pts_us;
                     }
                     vbuf.push(vp);
+                    if over_target && last_kf_v_idx.is_some() {
+                        break;
+                    }
                 }
                 while let Some(ap) = self.audio_queue.pop_front() {
                     abuf.push(ap);
                 }
                 if let Some(last_v) = vbuf.last() {
-                    if last_v.pts_us > target_us_clamped && last_kf_v_idx.is_some() {
+                    if last_v.pts_us > target_us_clamped {
                         break;
                     }
                 }
@@ -2655,7 +3295,7 @@ impl MkvDemuxer {
                 }
                 chosen_audio = abuf
                     .into_iter()
-                    .filter(|a| a.pts_us + 25_000 >= last_kf_pts)
+                    .filter(|a| a.pts_us + audio_preroll_us >= last_kf_pts)
                     .collect();
                 if let Some(first_a) = chosen_audio.first_mut() {
                     first_a.is_discontinuity = true;
@@ -2665,15 +3305,43 @@ impl MkvDemuxer {
             }
         }
 
-        if chosen_video.is_empty() && cluster_candidates.is_empty() {
-            // Fallback to start of file if index was unavailable
-            self.reopen_at_cluster(0)?;
-            if let Some(mut first) = self.next_video_packet()? {
-                first.is_discontinuity = true;
-                landed_pts_us = first.pts_us;
-                self.video_queue.push_front(first);
+        // If no cluster before target contained a keyframe <= target (e.g. seek near t=0 when
+        // first keyframe starts slightly after 0, or file lacks keyframe tags), locate the earliest keyframe.
+        if chosen_video.is_empty() {
+            let start_off = cluster_candidates.first().copied().unwrap_or(0);
+            self.reopen_at_cluster(start_off)?;
+            let mut vbuf = Vec::new();
+            let mut abuf = Vec::new();
+            let mut first_kf_idx: Option<usize> = None;
+            while self.pump_one()? {
+                while let Some(vp) = self.video_queue.pop_front() {
+                    if first_kf_idx.is_none() && vp.is_keyframe {
+                        first_kf_idx = Some(vbuf.len());
+                    }
+                    vbuf.push(vp);
+                }
+                while let Some(ap) = self.audio_queue.pop_front() {
+                    abuf.push(ap);
+                }
+                if first_kf_idx.is_some() {
+                    break;
+                }
             }
-            return Ok(landed_pts_us);
+            if !vbuf.is_empty() {
+                let idx = first_kf_idx.unwrap_or(0);
+                chosen_video = vbuf.split_off(idx);
+                if let Some(first_v) = chosen_video.first_mut() {
+                    first_v.is_discontinuity = true;
+                    landed_pts_us = first_v.pts_us;
+                }
+                chosen_audio = abuf
+                    .into_iter()
+                    .filter(|a| a.pts_us + audio_preroll_us >= landed_pts_us)
+                    .collect();
+                if let Some(first_a) = chosen_audio.first_mut() {
+                    first_a.is_discontinuity = true;
+                }
+            }
         }
 
         // Keep any remaining packets already pumped and put chosen frames at the front.
@@ -2704,6 +3372,8 @@ impl MkvDemuxer {
     fn reset_queues_for_seek(&mut self) {
         self.video_queue.clear();
         self.audio_queue.clear();
+        self.last_raw_audio_ts = None;
+        self.next_laced_audio_pts_us = 0;
         self.video_need_extradata = true;
         self.video_discontinuity = true;
         self.audio_discontinuity = true;
@@ -2714,7 +3384,7 @@ impl MkvDemuxer {
 /// Scans top-level MKV Clusters (and Cues if present) to build a fast, bug-free
 /// `(timestamp_ticks -> cluster_file_offset)` seek map without hitting `matroska-demuxer`'s
 /// `CueRelativePosition` seek bug.
-fn scan_mkv_seek_index(path: &Path) -> Result<BTreeMap<u64, u64>> {
+fn scan_mkv_seek_index(path: &Path, video_track_num: Option<u64>) -> Result<BTreeMap<u64, u64>> {
     let mut f = BufReader::new(File::open(path)?);
     let file_len = f.seek(SeekFrom::End(0))?;
     f.seek(SeekFrom::Start(0))?;
@@ -2766,7 +3436,14 @@ fn scan_mkv_seek_index(path: &Path) -> Result<BTreeMap<u64, u64>> {
     if let Some(c_off) = cues_offset {
         f.seek(SeekFrom::Start(c_off))?;
         if let Some((_, c_start, c_end)) = read_ebml_element_hdr(&mut f, seg_end)? {
-            parse_mkv_cues_into(&mut f, c_start, c_end, seg_data_start, &mut index)?;
+            parse_mkv_cues_into(
+                &mut f,
+                c_start,
+                c_end,
+                seg_data_start,
+                video_track_num,
+                &mut index,
+            )?;
         }
     }
 
@@ -2778,6 +3455,7 @@ fn parse_mkv_cues_into<R: Read + Seek>(
     cues_start: u64,
     cues_end: u64,
     seg_data_start: u64,
+    video_track_num: Option<u64>,
     index: &mut BTreeMap<u64, u64>,
 ) -> Result<()> {
     let mut pos = cues_start;
@@ -2789,7 +3467,8 @@ fn parse_mkv_cues_into<R: Read + Seek>(
         if el_id == 0xBB {
             // CuePoint
             let mut cue_time: Option<u64> = None;
-            let mut cluster_pos: Option<u64> = None;
+            let mut preferred_cluster: Option<u64> = None;
+            let mut any_cluster: Option<u64> = None;
             let mut cpos = p_start;
             while cpos < p_end {
                 r.seek(SeekFrom::Start(cpos))?;
@@ -2801,25 +3480,48 @@ fn parse_mkv_cues_into<R: Read + Seek>(
                         cue_time = Some(read_ebml_uint(r, s_end - s_start)?);
                     }
                     0xB7 => {
+                        let mut track_num: Option<u64> = None;
+                        let mut c_pos: Option<u64> = None;
                         let mut tpos = s_start;
                         while tpos < s_end {
                             r.seek(SeekFrom::Start(tpos))?;
                             let Some((tid, ts_start, ts_end)) = read_ebml_element_hdr(r, s_end)? else {
                                 break;
                             };
-                            if tid == 0xF1 && cluster_pos.is_none() {
-                                cluster_pos = Some(read_ebml_uint(r, ts_end - ts_start)?);
+                            match tid {
+                                0xF7 => track_num = Some(read_ebml_uint(r, ts_end - ts_start)?),
+                                0xF1 => c_pos = Some(read_ebml_uint(r, ts_end - ts_start)?),
+                                _ => {}
+                            }
+                            if ts_end <= tpos {
+                                break;
                             }
                             tpos = ts_end;
+                        }
+                        if let Some(cp) = c_pos {
+                            if any_cluster.is_none() {
+                                any_cluster = Some(cp);
+                            }
+                            if video_track_num.is_some() && track_num == video_track_num {
+                                preferred_cluster = Some(cp);
+                            }
                         }
                     }
                     _ => {}
                 }
+                if s_end <= cpos {
+                    break;
+                }
                 cpos = s_end;
             }
-            if let (Some(t), Some(cp)) = (cue_time, cluster_pos) {
-                index.insert(t, seg_data_start + cp);
+            if let Some(t) = cue_time {
+                if let Some(cp) = preferred_cluster.or(any_cluster) {
+                    index.insert(t, seg_data_start + cp);
+                }
             }
+        }
+        if p_end <= pos {
+            break;
         }
         pos = p_end;
     }
@@ -2905,6 +3607,88 @@ fn read_ebml_uint<R: Read>(r: &mut R, len: u64) -> Result<u64> {
     Ok(v)
 }
 
+fn extract_header_stripping_prefix(track: &matroska_demuxer::TrackEntry) -> Vec<u8> {
+    let Some(encodings) = track.content_encodings() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = encodings
+        .iter()
+        .filter(|e| (e.scope() & 1) != 0)
+        .collect();
+    entries.sort_by_key(|e| e.order());
+    let mut out = Vec::new();
+    for enc in entries.into_iter().rev() {
+        if let matroska_demuxer::ContentEncodingValue::Compression(comp) = enc.encoding() {
+            if comp.algo() == matroska_demuxer::ContentCompAlgo::Stripping {
+                if let Some(settings) = comp.settings() {
+                    out.extend_from_slice(settings);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn infer_audio_packet_duration_us(info: &AudioTrackInfo, data: &[u8]) -> i64 {
+    match info.codec {
+        AudioCodec::Opus if !data.is_empty() => {
+            let toc = data[0];
+            let cfg = toc >> 3;
+            let frame_us = match cfg {
+                12 | 16 | 20 | 24 | 28 => 10_000i64,
+                13 | 17 | 21 | 25 | 29 => 20_000,
+                14 | 18 | 22 | 26 | 30 => 40_000,
+                15 | 19 | 23 | 27 | 31 => 60_000,
+                0 | 4 | 8 => 10_000,
+                1 | 5 | 9 => 20_000,
+                2 | 6 | 10 => 40_000,
+                3 | 7 | 11 => 60_000,
+                _ => 20_000,
+            };
+            let frames_per_pkt = match toc & 0x03 {
+                0 => 1,
+                1 | 2 => 2,
+                3 => data.get(1).map(|&b| i64::from(b & 0x3F).max(1)).unwrap_or(1),
+                _ => 1,
+            };
+            frame_us * frames_per_pkt
+        }
+        AudioCodec::PcmS16Le
+        | AudioCodec::PcmS16Be
+        | AudioCodec::PcmS24Le
+        | AudioCodec::PcmS24Be
+        | AudioCodec::PcmS32Le
+        | AudioCodec::PcmS32Be
+        | AudioCodec::PcmF32Le
+        | AudioCodec::PcmF32Be
+        | AudioCodec::PcmF64Le
+        | AudioCodec::PcmF64Be
+        | AudioCodec::PcmU8 => {
+            let bps = match info.codec {
+                AudioCodec::PcmU8 => 1usize,
+                AudioCodec::PcmS16Le | AudioCodec::PcmS16Be => 2,
+                AudioCodec::PcmS24Le | AudioCodec::PcmS24Be => 3,
+                AudioCodec::PcmS32Le
+                | AudioCodec::PcmS32Be
+                | AudioCodec::PcmF32Le
+                | AudioCodec::PcmF32Be => 4,
+                AudioCodec::PcmF64Le | AudioCodec::PcmF64Be => 8,
+                _ => 2,
+            };
+            let frame_bytes = bps * usize::from(info.channels.max(1));
+            if frame_bytes > 0 && info.sample_rate > 0 {
+                let samples = data.len() / frame_bytes;
+                return ((samples as i128 * 1_000_000) / i128::from(info.sample_rate)) as i64;
+            }
+            0
+        }
+        AudioCodec::Aac if info.sample_rate > 0 => {
+            ((1024i128 * 1_000_000) / i128::from(info.sample_rate)) as i64
+        }
+        _ => 0,
+    }
+}
+
 fn mkv_colour_to_matrix(
     colour: Option<&matroska_demuxer::Colour>,
     height: u32,
@@ -2914,7 +3698,7 @@ fn mkv_colour_to_matrix(
         return if bit_depth > 8 {
             ColorMatrix::Bt709Limited
         } else {
-            color_matrix_from_iso(0, false, height)
+            color_matrix_from_cicp(0, 0, 0, false, height)
         };
     };
     let full = matches!(c.range(), Some(matroska_demuxer::Range::Full));
@@ -2924,15 +3708,56 @@ fn mkv_colour_to_matrix(
         | Some(matroska_demuxer::MatrixCoefficients::Smpte170) => 6,
         Some(matroska_demuxer::MatrixCoefficients::Bt2020Ncl)
         | Some(matroska_demuxer::MatrixCoefficients::Bt2020Cl) => 9,
-        _ => {
-            if bit_depth > 8 {
-                9
-            } else {
-                0
-            }
-        }
+        _ => 0,
     };
-    color_matrix_from_iso(mc, full, height)
+    let tr = match c.transfer_characteristics() {
+        Some(matroska_demuxer::TransferCharacteristics::Bt2100) => 16,
+        Some(matroska_demuxer::TransferCharacteristics::Hlg) => 18,
+        Some(matroska_demuxer::TransferCharacteristics::Bt709) => 1,
+        _ => 0,
+    };
+    let pr = match c.primaries() {
+        Some(matroska_demuxer::Primaries::Bt2020) => 9,
+        Some(matroska_demuxer::Primaries::Bt709) => 1,
+        Some(matroska_demuxer::Primaries::Bt601)
+        | Some(matroska_demuxer::Primaries::Smpte170) => 6,
+        _ => 0,
+    };
+    if bit_depth > 8 && mc == 0 && tr == 0 && pr == 0 {
+        return if full {
+            ColorMatrix::Bt709Full
+        } else {
+            ColorMatrix::Bt709Limited
+        };
+    }
+    color_matrix_from_cicp(pr, tr, mc, full, height)
+}
+
+fn synthesize_aac_asc(sample_rate: u32, channels: u16) -> Vec<u8> {
+    let sr_idx: u8 = match sample_rate {
+        96_000 => 0,
+        88_200 => 1,
+        64_000 => 2,
+        48_000 => 3,
+        44_100 => 4,
+        32_000 => 5,
+        24_000 => 6,
+        22_050 => 7,
+        16_000 => 8,
+        12_000 => 9,
+        11_025 => 10,
+        8_000 => 11,
+        7_350 => 12,
+        _ => 4,
+    };
+    let ch_cfg: u8 = match channels {
+        8 => 7,
+        n => (n as u8).clamp(1, 6),
+    };
+    // audioObjectType = 2 (AAC-LC)
+    let b0 = (2u8 << 3) | (sr_idx >> 1);
+    let b1 = ((sr_idx & 0x01) << 7) | (ch_cfg << 3);
+    vec![b0, b1]
 }
 
 fn parse_mkv_audio_info(track: &matroska_demuxer::TrackEntry) -> Result<Option<AudioTrackInfo>> {
@@ -2947,6 +3772,8 @@ fn parse_mkv_audio_info(track: &matroska_demuxer::TrackEntry) -> Result<Option<A
         "A_MPEG/L3" => AudioCodec::Mp3,
         "A_MPEG/L2" => AudioCodec::Mp2,
         "A_MPEG/L1" => AudioCodec::Mp1,
+        "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => AudioCodec::Ac3,
+        "A_EAC3" => AudioCodec::Eac3,
         "A_FLAC" => AudioCodec::Flac,
         "A_VORBIS" => AudioCodec::Vorbis,
         "A_OPUS" => AudioCodec::Opus,
@@ -2966,22 +3793,26 @@ fn parse_mkv_audio_info(track: &matroska_demuxer::TrackEntry) -> Result<Option<A
         },
         "A_PCM/FLOAT/IEEE" => match bit_depth.unwrap_or(32) {
             32 => AudioCodec::PcmF32Le,
+            64 => AudioCodec::PcmF64Le,
             _ => return Ok(None),
         },
         _ => return Ok(None),
     };
 
+    let sample_rate = audio.sampling_frequency().round() as u32;
+    let channels = audio.channels().get() as u16;
     let raw_priv = track.codec_private().unwrap_or(&[]);
     let extra_data = match codec {
         AudioCodec::Vorbis => unpack_mkv_vorbis_extradata(raw_priv)?,
         AudioCodec::Flac => unpack_mkv_flac_extradata(raw_priv)?,
+        AudioCodec::Aac if raw_priv.is_empty() => synthesize_aac_asc(sample_rate, channels),
         _ => raw_priv.to_vec(),
     };
 
     Ok(Some(AudioTrackInfo {
         codec,
-        sample_rate: audio.sampling_frequency().round() as u32,
-        channels: audio.channels().get() as u16,
+        sample_rate,
+        channels,
         bits_per_sample: bit_depth,
         extra_data,
         codec_delay_ns: track.codec_delay().unwrap_or(0),
@@ -3040,6 +3871,9 @@ fn unpack_mkv_vorbis_extradata(priv_data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn unpack_mkv_flac_extradata(priv_data: &[u8]) -> Result<Vec<u8>> {
+    if priv_data.len() == 34 {
+        return Ok(priv_data.to_vec());
+    }
     if priv_data.len() < 42 || &priv_data[..4] != b"fLaC" {
         return Err(NvdecError::InvalidContainer(
             "invalid MKV FLAC CodecPrivate".into(),

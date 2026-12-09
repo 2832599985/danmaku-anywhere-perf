@@ -23,6 +23,49 @@ const isEditable = (el: EventTarget | null): boolean => {
 const isInsideOverlay = (el: EventTarget | null): boolean =>
   el instanceof HTMLElement && el.closest('.MuiModal-root') !== null
 
+export const hasOpenNestedPopoverOrMenu = (): boolean =>
+  typeof document !== 'undefined' &&
+  document.querySelector(
+    '.MuiPopover-root:not(.MuiModal-hidden), .MuiMenu-root:not(.MuiModal-hidden)'
+  ) !== null
+
+/**
+ * Fallback Escape handler for global `window` keydown when focus dropped out of
+ * `.MuiModal-root` (e.g. clicking a self-disabling button inside Settings).
+ * Returns true if an overlay/mode was closed and the event should be prevented.
+ */
+export const handleGlobalEscape = (
+  commands: Pick<PlayerCommands, 'toggleMiniPlayer' | 'toggleFullscreen'>,
+  nestedMenuOpen = hasOpenNestedPopoverOrMenu()
+): boolean => {
+  const st = usePlayerStore.getState()
+  if (st.settingsOpen || st.playlistOpen || st.danmakuDialogOpen) {
+    if (nestedMenuOpen) return false
+    if (st.danmakuDialogOpen) {
+      st.setDanmakuDialogOpen(false)
+      return true
+    }
+    if (st.playlistOpen) {
+      st.setPlaylistOpen(false)
+      return true
+    }
+    if (st.settingsOpen) {
+      st.setSettingsOpen(false)
+      return true
+    }
+    return false
+  }
+  if (st.miniPlayer) {
+    void commands.toggleMiniPlayer()
+    return true
+  }
+  if (st.playback.fullscreen) {
+    commands.toggleFullscreen()
+    return true
+  }
+  return false
+}
+
 /** How often a held ← steps the playhead back (ms). */
 export const REWIND_TICK_MS = 100
 
@@ -181,15 +224,8 @@ export const useKeyboardControls = (commands: PlayerCommands): void => {
           if (!event.repeat) void commands.toggleMiniPlayer()
           break
         case 'Escape':
-          if (!event.repeat) {
-            const st = usePlayerStore.getState()
-            if (st.miniPlayer) {
-              event.preventDefault()
-              void commands.toggleMiniPlayer()
-            } else if (st.playback.fullscreen) {
-              event.preventDefault()
-              commands.toggleFullscreen()
-            }
+          if (!event.repeat && handleGlobalEscape(commands)) {
+            event.preventDefault()
           }
           break
         case 'KeyM':

@@ -194,7 +194,7 @@ fn test_hdr10_hevc_10bit_p016_nvdec_and_seek() {
     assert_eq!(info.video.bit_depth, 10);
     assert!((info.fps - 24.0).abs() < 0.1, "fps={}", info.fps);
     assert_eq!(info.duration_us, 4_000_000);
-    assert_eq!(info.color, ColorMatrix::Bt709Limited);
+    assert_eq!(info.color, ColorMatrix::Bt2020PqLimited);
     assert!(!info.has_audio);
 
     let mut cfg = NvdecConfig::new(VideoCodec::Hevc);
@@ -801,5 +801,202 @@ fn test_bframe_mp4_av_sync_and_priming_trim() {
     );
 
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_fmp4_ac3_mkv_vp9_seeking_res_change_and_corrupt_packet() {
+    let ffmpeg = PathBuf::from(r"C:\_DEV\ffmpeg\bin\ffmpeg.exe");
+    if !ffmpeg.exists() {
+        return;
+    }
+
+    // 1. Fragmented MP4 (-movflags frag_keyframe+empty_moov+default_base_moof) with AC-3 5.1 audio + H264 video
+    let tmp_fmp4 = std::env::temp_dir().join("nvdec_test_fmp4_ac3.mp4");
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=2.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2.5",
+            "-filter_complex",
+            "[1:a]pan=5.1|FL=c0|FR=c0|FC=c0|LFE=0.2*c0|BL=0.5*c0|BR=0.5*c0[aout]",
+            "-map",
+            "0:v:0",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "12",
+            "-c:a",
+            "ac3",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            tmp_fmp4.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run ffmpeg fmp4");
+    assert!(status.success(), "ffmpeg fMP4 mux failed");
+    {
+        let mut demux = Demuxer::open(&tmp_fmp4).expect("open fmp4");
+        let info = demux.info().clone();
+        assert_eq!(info.container, ContainerFormat::Mp4);
+        assert!(info.duration_us >= 2_300_000, "fmp4 dur={}", info.duration_us);
+        assert!((info.fps - 24.0).abs() < 1.0, "fmp4 fps={}", info.fps);
+        let ainfo = info.audio.clone().expect("fmp4 ac3 track");
+        assert_eq!(ainfo.codec, AudioCodec::Ac3);
+        match AudioPacketDecoder::new(&ainfo) {
+            Ok(mut adec) => {
+                let mut decoded_audio_frames = 0usize;
+                for _ in 0..8 {
+                    if let Some(ap) = demux.next_audio_packet().expect("apkt") {
+                        if let Some(dec) = adec.decode_packet(&ap).expect("decode ac3") {
+                            decoded_audio_frames += dec.frames;
+                        }
+                    }
+                }
+                assert!(decoded_audio_frames > 0, "MF AC-3 decoder output zero frames");
+            }
+            Err(nvdec::NvdecError::Unsupported(_)) => {}
+            Err(err) => panic!("unexpected AC-3 decoder error: {err}"),
+        }
+
+        // Seek near 0, mid, and near EOF
+        assert_eq!(demux.seek(0).expect("seek 0"), 0);
+        let mid = demux.seek(1_200_000).expect("seek 1.2s");
+        assert!(mid <= 1_200_000);
+        let eof_land = demux.seek(10_000_000).expect("seek past EOF");
+        assert!(eof_land >= mid);
+    }
+    let _ = std::fs::remove_file(&tmp_fmp4);
+
+    // 2. VP9 + E-AC-3 MKV (seeking between keyframes + keyframe detection without Cluster cues only)
+    let tmp_mkv = std::env::temp_dir().join("nvdec_test_vp9_eac3.mkv");
+    let status2 = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=30:duration=2.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:sample_rate=48000:duration=2.5",
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "30",
+            "-c:a",
+            "eac3",
+            "-b:a",
+            "192k",
+            tmp_mkv.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run ffmpeg vp9+eac3");
+    if status2.success() {
+        let mut demux = Demuxer::open(&tmp_mkv).expect("open vp9+eac3 mkv");
+        let info = demux.info().clone();
+        assert_eq!(info.container, ContainerFormat::Mkv);
+        assert_eq!(info.codec, VideoCodec::Vp9);
+        let ainfo = info.audio.clone().expect("eac3 audio");
+        assert_eq!(ainfo.codec, AudioCodec::Eac3);
+
+        // Seek between 1.0s and 2.0s keyframes (1.4s -> must land <= 1.4s, never 2.0s!)
+        let landed = demux.seek(1_400_000).expect("seek mkv 1.4s");
+        assert!(landed <= 1_400_000, "MKV seek jumped forward past target: landed={landed}us");
+
+        match AudioPacketDecoder::new(&ainfo) {
+            Ok(mut adec) => {
+                let mut got_audio = false;
+                for _ in 0..8 {
+                    if let Some(ap) = demux.next_audio_packet().expect("mkv eac3 apkt") {
+                        if let Some(dec) = adec.decode_packet(&ap).expect("decode eac3") {
+                            if dec.frames > 0 {
+                                got_audio = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert!(got_audio, "MF E-AC-3 decoder produced no audio");
+            }
+            Err(nvdec::NvdecError::Unsupported(_)) => {}
+            Err(err) => panic!("unexpected E-AC-3 decoder error: {err}"),
+        }
+
+        let mut vdec = NvdecDecoder::new(NvdecConfig::new(VideoCodec::Vp9)).expect("VP9 decoder");
+        let mut vframes = 0usize;
+        for _ in 0..16 {
+            if let Some(vp) = demux.next_video_packet().expect("vp9 pkt") {
+                vframes += vdec.decode_packet(&vp).expect("decode vp9").len();
+                if vframes >= 4 {
+                    break;
+                }
+            }
+        }
+        assert!(vframes > 0, "NVDEC VP9 decoded 0 frames");
+    }
+    let _ = std::fs::remove_file(&tmp_mkv);
+
+    // 3. Corrupt packet recovery & mid-stream resolution change (320x180 -> 640x360) + VramPool reuse
+    let mut cfg = NvdecConfig::new(VideoCodec::H264);
+    cfg.max_pool_buffers = 4;
+    let mut dec = NvdecDecoder::new(cfg).expect("nvdec h264");
+
+    // Feed corrupt junk packet cleanly -> should error or ignore, then still decode valid stream on flush+valid
+    let _ = dec.decode_raw(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xFF, 0xFF, 0x00], 0, true);
+    dec.flush().expect("flush after corrupt packet");
+
+    // Generate two H264 Annex-B bitstreams at 320x180 then 640x360 and feed back-to-back
+    let h264_a = std::env::temp_dir().join("nvdec_res_a.h264");
+    let h264_b = std::env::temp_dir().join("nvdec_res_b.h264");
+    let ok_a = std::process::Command::new(&ffmpeg)
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=320x180:r=24:d=0.25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "h264", h264_a.to_str().unwrap()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let ok_b = std::process::Command::new(&ffmpeg)
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=640x360:r=24:d=0.25", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "h264", h264_b.to_str().unwrap()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok_a && ok_b {
+        let bytes_a = std::fs::read(&h264_a).unwrap();
+        let bytes_b = std::fs::read(&h264_b).unwrap();
+        let mut sizes = Vec::new();
+        {
+            let frames_a = dec.decode_raw(&bytes_a, 0, true).expect("decode 320x180");
+            sizes.extend(frames_a.iter().map(|f| (f.width, f.height)));
+        }
+        {
+            let frames_b = dec.decode_raw(&bytes_b, 250_000, true).expect("decode 640x360");
+            sizes.extend(frames_b.iter().map(|f| (f.width, f.height)));
+        }
+        {
+            let drained = dec.drain().expect("drain");
+            sizes.extend(drained.iter().map(|f| (f.width, f.height)));
+        }
+        assert!(sizes.contains(&(320, 180)), "missing 320x180 frames: {sizes:?}");
+        assert!(sizes.contains(&(640, 360)), "missing 640x360 mid-stream resize frames: {sizes:?}");
+    }
+    let _ = std::fs::remove_file(&h264_a);
+    let _ = std::fs::remove_file(&h264_b);
 }
 

@@ -10,9 +10,11 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetParent, GetWindow, GetWindowLongW,
-    IsWindowVisible, RegisterClassExW, SendMessageW, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
-    GW_HWNDNEXT, HTTRANSPARENT, SW_HIDE, SW_SHOWNA, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    GetWindowRect, IsIconic, IsWindowVisible, RegisterClassExW, SendMessageW, SetWindowPos,
+    ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNA, SW_SHOWNOACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
@@ -392,12 +394,31 @@ fn embedded_directcomposition_child_hwnd_behind_webview2_smoke() {
         .present_cuda_rgba8(dptr, 640, 360, 640 * 4, stream, 0)
         .expect("present CUDA buffer via DirectComposition Flip-Model SwapChain");
 
-    // Resize swapchain & child HWND and verify Z-order and re-present remain intact.
+    // Resize swapchain & child HWND and verify Z-order, re_present_last, and Composition
+    // screenshot readback (despite DXGI_SWAP_EFFECT_FLIP_DISCARD rotation) remain intact.
     presenter.resize(1024, 576).expect("resize DirectComposition host");
     assert_eq!(presenter.viewport_size(), (1024, 576));
-    presenter
-        .present_cuda_rgba8(dptr, 640, 360, 640 * 4, stream, 0)
-        .expect("present after composition resize");
+    assert!(
+        presenter.re_present_last(0).expect("re_present_last after composition resize"),
+        "re_present_last returns true when last texture exists"
+    );
+
+    let comp_out_shot = presenter
+        .capture_output_screenshot()
+        .expect("capture composition output screenshot after FLIP_DISCARD present");
+    assert_eq!((comp_out_shot.width, comp_out_shot.height), (1024, 576));
+    assert_near_rgb(
+        sample_rgba(&comp_out_shot.rgba, 1024, 256, 144),
+        [255, 0, 0, 255],
+        3,
+        "composition output TL red",
+    );
+    assert_near_rgb(
+        sample_rgba(&comp_out_shot.rgba, 1024, 768, 432),
+        [255, 255, 255, 255],
+        3,
+        "composition output BR opaque white",
+    );
 
     let next_after_resize = unsafe { GetWindow(parent_hwnd, GW_HWNDNEXT) }.expect("GW_HWNDNEXT");
     assert_eq!(
@@ -405,17 +426,116 @@ fn embedded_directcomposition_child_hwnd_behind_webview2_smoke() {
         "video backdrop HWND stays directly behind parent after resize"
     );
     unsafe {
+        // Test parent move + topmost toggle + minimize/restore synchronization.
+        let _ = SetWindowPos(
+            parent_hwnd,
+            Some(HWND_TOPMOST),
+            -15900,
+            -15900,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let child_ex = GetWindowLongW(child_hwnd, GWL_EXSTYLE) as u32;
+        assert_ne!(
+            child_ex & WS_EX_TOPMOST.0,
+            0,
+            "backdrop must mirror WS_EX_TOPMOST cleanly"
+        );
+        assert_eq!(
+            GetWindow(parent_hwnd, GW_HWNDNEXT).ok(),
+            Some(child_hwnd),
+            "topmost backdrop remains directly behind topmost parent"
+        );
+
+        let _ = SetWindowPos(
+            parent_hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let child_ex_after = GetWindowLongW(child_hwnd, GWL_EXSTYLE) as u32;
+        assert_eq!(
+            child_ex_after & WS_EX_TOPMOST.0,
+            0,
+            "backdrop clears WS_EX_TOPMOST when parent exits topmost"
+        );
+        assert_eq!(
+            GetWindow(parent_hwnd, GW_HWNDNEXT).ok(),
+            Some(child_hwnd),
+            "non-topmost backdrop remains directly behind parent"
+        );
+
+        let _ = ShowWindow(parent_hwnd, SW_MINIMIZE);
+        if IsIconic(parent_hwnd).as_bool() {
+            assert!(
+                !IsWindowVisible(child_hwnd).as_bool(),
+                "backdrop hides while owner is minimized"
+            );
+            let _ = ShowWindow(parent_hwnd, SW_RESTORE);
+            let _ = ShowWindow(parent_hwnd, SW_SHOWNOACTIVATE);
+            assert!(
+                IsWindowVisible(child_hwnd).as_bool(),
+                "backdrop becomes visible again after restore"
+            );
+        }
+
+        let mut p_rect = windows::Win32::Foundation::RECT::default();
+        let mut c_rect = windows::Win32::Foundation::RECT::default();
+        if windows::Win32::UI::WindowsAndMessaging::GetClientRect(parent_hwnd, &mut p_rect).is_ok()
+            && GetWindowRect(child_hwnd, &mut c_rect).is_ok()
+        {
+            assert_eq!(
+                (c_rect.right - c_rect.left, c_rect.bottom - c_rect.top),
+                (p_rect.right - p_rect.left, p_rect.bottom - p_rect.top),
+                "backdrop window dimensions track owner client rect"
+            );
+        }
+
         let _ = ShowWindow(parent_hwnd, SW_HIDE);
         assert!(
             !IsWindowVisible(child_hwnd).as_bool(),
             "video backdrop HWND hides automatically when parent hides"
         );
+
+        // Restore visible state offscreen before testing device-lost recovery in composition mode.
+        let _ = ShowWindow(parent_hwnd, SW_SHOWNA);
     }
 
     let video_shot = presenter
         .capture_video_screenshot()
         .expect("capture native video texture in composition mode");
     assert_eq!(sample_rgba(&video_shot.rgba, 640, 100, 90), [255, 0, 0, 255]);
+
+    presenter
+        .recover_after_device_lost()
+        .expect("recover DirectComposition presenter cleanly");
+    let recovered_child_hwnd = HWND(
+        presenter
+            .host()
+            .child_hwnd()
+            .expect("recovered composition child HWND") as *mut core::ffi::c_void,
+    );
+    presenter
+        .present_cuda_rgba8(dptr, 640, 360, 640 * 4, stream, 0)
+        .expect("present succeeds after device-lost recovery");
+    let after_recovery = presenter
+        .capture_output_screenshot()
+        .expect("screenshot succeeds after device-lost recovery");
+    assert_near_rgb(
+        sample_rgba(&after_recovery.rgba, after_recovery.width, 100, 100),
+        [255, 0, 0, 255],
+        3,
+        "output intact after device-lost recovery",
+    );
+    assert_eq!(
+        unsafe { GetWindow(parent_hwnd, GW_HWNDNEXT) }.ok(),
+        Some(recovered_child_hwnd),
+        "recovered child HWND sits behind parent"
+    );
 
     if let d3d11_present::D3D11Host::Composition(comp) = presenter.host() {
         println!(
@@ -481,6 +601,16 @@ fn caller_owned_cuda_context_and_error_guards() {
     assert_eq!(sample_rgba(&cuda_shot.rgba, 320, 40, 40), [255, 0, 0, 255]);
 
     // Validate defensive error paths.
+    assert!(D3d11Error::is_device_lost_hresult(0x887A0005));
+    assert!(D3d11Error::is_device_lost_hresult(0x887A0007));
+    assert!(!D3d11Error::is_device_lost_hresult(0x80070005));
+    let dev_lost = D3d11Error::DeviceLost {
+        hresult: 0x887A0005,
+        reason: 0x887A0006,
+        detail: "simulated".to_string(),
+    };
+    assert!(dev_lost.is_device_lost());
+    assert!(!D3d11Error::InvalidParentWindow(0).is_device_lost());
     assert!(matches!(
         presenter.present_cuda_rgba8(CuDevicePtr(0), 320, 180, 320 * 4, stream, 0),
         Err(D3d11Error::NullDevicePointer)

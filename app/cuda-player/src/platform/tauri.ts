@@ -1,4 +1,5 @@
 import { engineReadFileBytes } from '@/lib/tauriIpc'
+import type { LaunchArgs } from '@/types/ipc'
 import { decodeTextBytes } from './decodeText'
 import {
   extOf,
@@ -27,6 +28,40 @@ let miniRestore: {
   size: { width: number; height: number }
   position: { x: number; y: number }
 } | null = null
+
+const normalizePathKey = (p: string): string =>
+  p
+    .trim()
+    .replace(/[\\/]+/g, '\\')
+    .toLowerCase()
+
+export function mergeLaunchPaths(
+  launchFiles: string[],
+  args?: LaunchArgs | null
+): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (raw: string | null | undefined): void => {
+    if (!raw) return
+    let trimmed = raw.trim()
+    if (!trimmed) return
+    if (trimmed === '--muted' || trimmed === '-m') return
+    if (trimmed.startsWith('--video=')) {
+      trimmed = trimmed.slice('--video='.length).trim()
+    } else if (trimmed.startsWith('--danmaku=')) {
+      trimmed = trimmed.slice('--danmaku='.length).trim()
+    }
+    if (!trimmed) return
+    const key = normalizePathKey(trimmed)
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(trimmed)
+  }
+  push(args?.videoPath)
+  push(args?.danmakuPath)
+  for (const p of launchFiles) push(p)
+  return out
+}
 
 const basename = (p: string): string => {
   const parts = p.split(/[\\/]/)
@@ -495,7 +530,8 @@ export const tauriPlatform: Platform = {
       // Subscribe before taking the launch files so a second launch racing
       // the first one's startup is not lost.
       const fn = await listen<string[]>('open-files', (event) => {
-        if (event.payload.length) cb(event.payload)
+        const paths = mergeLaunchPaths(event.payload)
+        if (paths.length) cb(paths)
       })
       if (cancelled) {
         fn()
@@ -504,7 +540,16 @@ export const tauriPlatform: Platform = {
       unlisten = fn
       // Taken once per process: once taken they are delivered even if this
       // subscription is torn down meanwhile, or they would be lost.
-      const launched = await invoke<string[]>('launch_files_take')
+      const [launchRes, argsRes] = await Promise.allSettled([
+        invoke<string[]>('launch_files_take'),
+        invoke<LaunchArgs>('engine_take_launch_args'),
+      ])
+      const launched = mergeLaunchPaths(
+        launchRes.status === 'fulfilled' && Array.isArray(launchRes.value)
+          ? launchRes.value
+          : [],
+        argsRes.status === 'fulfilled' ? argsRes.value : null
+      )
       if (!launched.length) return
       // On cold launch (Explorer 「打开方式」 / file association), WebView2's
       // renderer, GPU process and font/layout sub-systems are still settling.

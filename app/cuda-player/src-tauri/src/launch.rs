@@ -23,21 +23,42 @@ impl LaunchFiles {
 }
 
 /// Existing files among `args` (argv without the exe), resolved against `cwd`.
-/// Flags (`--foo`) and anything that is not a file are ignored.
+/// Recognizes positional paths as well as `--video`/`--danmaku` (`=path` or
+/// space-separated), ignoring other flags and anything that is not a file.
 pub fn files_from_args<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Vec<String> {
-    args.into_iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .map(|arg| {
-            let path = PathBuf::from(&arg);
-            if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            }
-        })
-        .filter(|path| path.is_file())
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
+    let mut out = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let candidate = if arg == "--video" || arg == "--danmaku" {
+            iter.next()
+        } else if let Some(val) = arg
+            .strip_prefix("--video=")
+            .or_else(|| arg.strip_prefix("--danmaku="))
+        {
+            Some(val.to_string())
+        } else if arg.starts_with('-') {
+            None
+        } else {
+            Some(arg)
+        };
+        let Some(raw) = candidate else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        };
+        if resolved.is_file() {
+            out.push(resolved.to_string_lossy().into_owned());
+        }
+    }
+    out
 }
 
 /// The first instance's command-line files; empty on every later call.
@@ -48,7 +69,15 @@ pub fn launch_files_take(state: tauri::State<'_, LaunchFiles>) -> Vec<String> {
 
 /// A second launch while running: open its files here and surface the window.
 pub fn forward(app: &AppHandle, argv: Vec<String>, cwd: String) {
-    let files = files_from_args(argv.into_iter().skip(1), Path::new(&cwd));
+    let cwd_path = Path::new(&cwd);
+    let args: Vec<String> = argv.into_iter().skip(1).collect();
+    let parsed = crate::types::parse_launch_args(args.iter().cloned(), cwd_path);
+    if parsed.muted {
+        if let Some(engine) = app.try_state::<crate::SharedEngine>() {
+            let _ = engine.set_muted(true);
+        }
+    }
+    let files = files_from_args(args, cwd_path);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -66,22 +95,30 @@ mod tests {
     #[test]
     fn keeps_existing_files_and_drops_flags_and_missing() {
         let dir = std::env::temp_dir().join("danmaku-launch-test");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("ep1.mkv");
+        let danmaku = dir.join("第01集 魔法使.xml");
         std::fs::write(&file, b"x").unwrap();
+        std::fs::write(&danmaku, b"<i/>").unwrap();
 
         let got = files_from_args(
             [
                 "--flag".to_string(),
-                "ep1.mkv".to_string(),
+                "--muted".to_string(),
+                "--video=ep1.mkv".to_string(),
+                "--danmaku".to_string(),
+                "第01集 魔法使.xml".to_string(),
                 file.to_string_lossy().into_owned(),
                 "missing.mkv".to_string(),
                 dir.to_string_lossy().into_owned(),
             ],
             &dir,
         );
-        assert_eq!(got.len(), 2);
-        assert!(got.iter().all(|p| p.ends_with("ep1.mkv")));
+        assert_eq!(got.len(), 3);
+        assert!(got[0].ends_with("ep1.mkv"));
+        assert!(got[1].ends_with("第01集 魔法使.xml"));
+        assert!(got[2].ends_with("ep1.mkv"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

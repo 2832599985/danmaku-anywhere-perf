@@ -1,5 +1,5 @@
 import { Box, Typography } from '@mui/material'
-import type { PointerEvent } from 'react'
+import { type PointerEvent, useEffect, useRef, useState } from 'react'
 import { usePlayerStore } from '@/store/playerStore'
 import {
   hardShadow,
@@ -14,15 +14,68 @@ import { CompareIcon } from './icons'
 
 const clamp = (n: number) => Math.min(0.98, Math.max(0.02, n))
 
+const getPictureSpan = (
+  stageWidth: number,
+  stageHeight: number,
+  videoWidth: number,
+  videoHeight: number
+) => {
+  if (
+    stageWidth > 0 &&
+    stageHeight > 0 &&
+    videoWidth > 0 &&
+    videoHeight > 0 &&
+    stageWidth / stageHeight > videoWidth / videoHeight
+  ) {
+    const picWidth = (stageHeight * videoWidth) / videoHeight
+    return { left: (stageWidth - picWidth) / 2, width: picWidth }
+  }
+  return { left: 0, width: stageWidth }
+}
+
 /**
- * A/B compare handle: the upscale canvas is clipped by `compareRatio`, but
- * without a visible divider the setting's "拖动分割线" promise was empty.
- * Pointer events are swallowed so dragging never pauses or fullscreens.
+ * A/B compare handle: the CUDA/D3D11 pipeline splits along `compareRatio` in
+ * picture-space coordinates, so align the visible divider and drag range with
+ * the active `contain` video span rather than raw pillarboxed stage edges.
  */
 export const CompareDivider = () => {
   const ratio = usePlayerStore((s) => s.compareRatio)
   const setRatio = usePlayerStore((s) => s.setCompareRatio)
+  const videoWidth = usePlayerStore((s) => s.playback.videoWidth)
+  const videoHeight = usePlayerStore((s) => s.playback.videoHeight)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 })
+
+  const active = ratio !== null
+  useEffect(() => {
+    if (!active) return
+    const stage =
+      rootRef.current?.closest('[data-player-stage]') ??
+      rootRef.current?.parentElement
+    if (!stage) return
+    const measure = () => {
+      const rect = stage.getBoundingClientRect()
+      setStageSize({ width: rect.width, height: rect.height })
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(stage)
+    return () => observer.disconnect()
+  }, [active])
+
   if (ratio === null) return null
+
+  const pictureSpan = getPictureSpan(
+    stageSize.width,
+    stageSize.height,
+    videoWidth,
+    videoHeight
+  )
+  const dividerLeft =
+    pictureSpan.width > 0
+      ? `${pictureSpan.left + ratio * pictureSpan.width}px`
+      : `${ratio * 100}%`
 
   const drag = (event: PointerEvent<HTMLDivElement>) => {
     const stage = event.currentTarget.closest('[data-player-stage]')
@@ -30,17 +83,25 @@ export const CompareDivider = () => {
       stage ?? event.currentTarget.parentElement
     )?.getBoundingClientRect()
     if (!rect || rect.width <= 0) return
-    setRatio(clamp((event.clientX - rect.left) / rect.width))
+    const span = getPictureSpan(
+      rect.width,
+      rect.height,
+      videoWidth,
+      videoHeight
+    )
+    if (span.width <= 0) return
+    setRatio(clamp((event.clientX - (rect.left + span.left)) / span.width))
   }
 
   return (
     <Box
+      ref={rootRef}
       data-compare-divider
       sx={{
         position: 'absolute',
         top: 0,
         bottom: 0,
-        left: `${ratio * 100}%`,
+        left: dividerLeft,
         width: 0,
         zIndex: STAGE_Z.COMPARE,
         pointerEvents: 'none',
@@ -112,8 +173,16 @@ export const CompareDivider = () => {
         aria-valuemax={100}
         aria-valuenow={Math.round(ratio * 100)}
         onKeyDown={(event) => {
-          if (event.key === 'ArrowLeft') setRatio(clamp(ratio - 0.02))
-          if (event.key === 'ArrowRight') setRatio(clamp(ratio + 0.02))
+          if (event.key === 'ArrowLeft') {
+            event.preventDefault()
+            event.stopPropagation()
+            setRatio(clamp(ratio - 0.02))
+          }
+          if (event.key === 'ArrowRight') {
+            event.preventDefault()
+            event.stopPropagation()
+            setRatio(clamp(ratio + 0.02))
+          }
         }}
       >
         <CompareIcon size={14} />

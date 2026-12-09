@@ -46,6 +46,9 @@ enum CachedNchwBuf {
     SrOut,
     RifeMid,
     RifePrev,
+    RifeQ1,
+    RifeQ3,
+    RifeBlend,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +56,8 @@ struct CachedNchwRender {
     sr_enabled: bool,
     sr_mode: SrMode,
     sr_quality: SrQuality,
+    fi_enabled: bool,
+    fi_resolution: FiResolution,
     out_w: u32,
     out_h: u32,
     buf: CachedNchwBuf,
@@ -292,14 +297,54 @@ impl GpuVideoPipeline {
     pub fn clear_black(&mut self) {
         let _ = self.presenter.clear_black(0);
         self.cached_render = None;
+        self.last_output_width = 0;
+        self.last_output_height = 0;
+        self.last_active_ep = "CUDA Native".to_string();
+    }
+
+    fn present_rgba_out(&mut self, out_w: u32, out_h: u32, sync_interval: u32) -> Result<f32, String> {
+        let t_pres = Instant::now();
+        let ptr = self.rgba_out_buf.ptr();
+        let pitch = (out_w * 4) as usize;
+        let stream = self.stream.handle();
+        if let Err(err) = self
+            .presenter
+            .present_cuda_rgba8(ptr, out_w, out_h, pitch, stream, sync_interval)
+        {
+            if err.is_device_lost() {
+                tracing::warn!(error = %err, "DXGI device lost during present; recovering presenter");
+                self.presenter
+                    .recover_after_device_lost()
+                    .map_err(|re| format!("D3D11 device recovery failed: {re}"))?;
+                self.presenter
+                    .present_cuda_rgba8(ptr, out_w, out_h, pitch, stream, sync_interval)
+                    .map_err(|re| re.to_string())?;
+            } else {
+                return Err(err.to_string());
+            }
+        }
+        Ok(t_pres.elapsed().as_secs_f32() * 1000.0)
     }
 
     pub fn resize_presenter(&mut self, width: u32, height: u32, re_present: bool) -> Result<(), String> {
-        self.presenter
-            .resize(width, height)
-            .map_err(|e| e.to_string())?;
+        if let Err(err) = self.presenter.resize(width, height) {
+            if err.is_device_lost() {
+                tracing::warn!(error = %err, "DXGI device lost during resize; recovering presenter");
+                self.presenter
+                    .recover_after_device_lost()
+                    .map_err(|re| format!("D3D11 device recovery failed: {re}"))?;
+                self.presenter.resize(width, height).map_err(|re| re.to_string())?;
+            } else {
+                return Err(err.to_string());
+            }
+        }
         if re_present {
-            let _ = self.presenter.re_present_last(0);
+            if let Err(err) = self.presenter.re_present_last(0) {
+                if err.is_device_lost() {
+                    tracing::warn!(error = %err, "DXGI device lost during re_present_last; recovering presenter");
+                    let _ = self.presenter.recover_after_device_lost();
+                }
+            }
         }
         Ok(())
     }
@@ -318,37 +363,37 @@ impl GpuVideoPipeline {
         current_frame: Option<&DecodedGpuFrame>,
         sr_enabled: bool,
     ) -> Result<(u32, u32, bool, Vec<u8>), String> {
+        let Some(decoded) = current_frame else {
+            return Err("no active video frame".to_string());
+        };
         if want_original {
-            if let Some(decoded) = current_frame {
-                let w = decoded.width.max(1);
-                let h = decoded.height.max(1);
-                let pitch = w * 4;
-                let needed = (pitch as usize) * (h as usize);
-                self.ctx.make_current().map_err(|e| e.to_string())?;
-                self.rgba_orig_buf
-                    .ensure_size(needed)
-                    .map_err(|e| e.to_string())?;
-                self.kernels
-                    .decoded_to_rgba8(
-                        decoded,
-                        self.rgba_orig_buf.ptr(),
-                        pitch,
-                        w,
-                        h,
-                        self.stream.handle(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-                let bytes = self
-                    .rgba_orig_buf
-                    .download_to_vec()
-                    .map_err(|e| e.to_string())?;
-                return Ok((w, h, false, bytes[..needed].to_vec()));
-            }
+            let w = decoded.width.max(1);
+            let h = decoded.height.max(1);
+            let pitch = w * 4;
+            let needed = (pitch as usize) * (h as usize);
+            self.ctx.make_current().map_err(|e| e.to_string())?;
+            self.rgba_orig_buf
+                .ensure_size(needed)
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .decoded_to_rgba8(
+                    decoded,
+                    self.rgba_orig_buf.ptr(),
+                    pitch,
+                    w,
+                    h,
+                    self.stream.handle(),
+                )
+                .map_err(|e| e.to_string())?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+            let bytes = self
+                .rgba_orig_buf
+                .download_to_vec()
+                .map_err(|e| e.to_string())?;
+            return Ok((w, h, false, bytes[..needed].to_vec()));
         }
         let frame = self.capture_screenshot()?;
-        let upscaled = sr_enabled
-            || current_frame.is_some_and(|d| frame.width > d.width || frame.height > d.height);
+        let upscaled = sr_enabled || frame.width > decoded.width || frame.height > decoded.height;
         Ok((frame.width, frame.height, upscaled, frame.rgba))
     }
 
@@ -480,6 +525,8 @@ impl GpuVideoPipeline {
             if cached.sr_enabled == eff.sr_enabled
                 && cached.sr_mode == eff.sr_mode
                 && cached.sr_quality == eff.sr_quality
+                && cached.fi_enabled == eff.fi_enabled
+                && cached.fi_resolution == eff.fi_resolution
                 && cached.out_w == out_w
                 && cached.out_h == out_h
             {
@@ -487,6 +534,9 @@ impl GpuVideoPipeline {
                     CachedNchwBuf::SrOut => self.sr_out_buf.ptr(),
                     CachedNchwBuf::RifeMid => self.rife_mid_buf.ptr(),
                     CachedNchwBuf::RifePrev => self.rife_prev_buf.ptr(),
+                    CachedNchwBuf::RifeQ1 => self.rife_q1_buf.ptr(),
+                    CachedNchwBuf::RifeQ3 => self.rife_q3_buf.ptr(),
+                    CachedNchwBuf::RifeBlend => self.rife_blend_buf.ptr(),
                 };
                 self.ctx.make_current().map_err(|e| e.to_string())?;
                 self.ev0
@@ -512,18 +562,7 @@ impl GpuVideoPipeline {
                 self.ev1.synchronize().map_err(|e| e.to_string())?;
                 let post_ms = CudaEvent::elapsed_ms(&self.ev0, &self.ev1).unwrap_or(0.0);
 
-                let t_pres = Instant::now();
-                self.presenter
-                    .present_cuda_rgba8(
-                        self.rgba_out_buf.ptr(),
-                        cached.out_w,
-                        cached.out_h,
-                        (cached.out_w * 4) as usize,
-                        self.stream.handle(),
-                        sync_interval,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let present_ms = t_pres.elapsed().as_secs_f32() * 1000.0;
+                let present_ms = self.present_rgba_out(cached.out_w, cached.out_h, sync_interval)?;
                 self.last_output_width = cached.out_w;
                 self.last_output_height = cached.out_h;
                 self.last_active_ep = cached.active_ep.clone();
@@ -733,18 +772,7 @@ impl GpuVideoPipeline {
                     });
                 }
 
-                let t_pres = Instant::now();
-                self.presenter
-                    .present_cuda_rgba8(
-                        self.rgba_out_buf.ptr(),
-                        out_w,
-                        out_h,
-                        pitch as usize,
-                        stream,
-                        sync_interval,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let present_ms = t_pres.elapsed().as_secs_f32() * 1000.0;
+                let present_ms = self.present_rgba_out(out_w, out_h, sync_interval)?;
                 let ep = fallback_label.unwrap_or("CUDA Native").to_string();
                 self.cached_render = None;
                 self.last_output_width = out_w;
@@ -835,18 +863,7 @@ impl GpuVideoPipeline {
                     });
                 }
 
-                let t_pres = Instant::now();
-                self.presenter
-                    .present_cuda_rgba8(
-                        self.rgba_out_buf.ptr(),
-                        out_w,
-                        out_h,
-                        pitch as usize,
-                        stream,
-                        sync_interval,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let present_ms = t_pres.elapsed().as_secs_f32() * 1000.0;
+                let present_ms = self.present_rgba_out(out_w, out_h, sync_interval)?;
                 let ep = fallback_label.unwrap_or("CUDA Native").to_string();
                 self.cached_render = None;
                 self.last_output_width = out_w;
@@ -956,24 +973,8 @@ impl GpuVideoPipeline {
             let post_ms = CudaEvent::elapsed_ms(&self.ev2, &self.ev3).unwrap_or(0.0);
             let cuda_pre_ms = pre_ms + post_ms;
 
-            self.cached_render = Some(CachedNchwRender {
-                sr_enabled: eff.sr_enabled,
-                sr_mode: eff.sr_mode,
-                sr_quality: eff.sr_quality,
-                out_w,
-                out_h,
-                buf: CachedNchwBuf::SrOut,
-                dtype: out_dtype,
-                order,
-                tensor_w: out_pad_w,
-                tensor_h: out_pad_h,
-                content_w: sr_content_w,
-                content_h: sr_content_h,
-                sharpen,
-                active_ep: sr_ep.clone(),
-            });
-
             if matches!(pace_fn(decoded.pts_us, false, true), PaceAction::Interrupt) {
+                self.cached_render = None;
                 return Ok(FrameStepMetrics {
                     cuda_pre_ms,
                     rife_ms: 0.0,
@@ -990,18 +991,25 @@ impl GpuVideoPipeline {
                 });
             }
 
-            let t_pres = Instant::now();
-            self.presenter
-                .present_cuda_rgba8(
-                    self.rgba_out_buf.ptr(),
-                    out_w,
-                    out_h,
-                    (out_w * 4) as usize,
-                    stream,
-                    sync_interval,
-                )
-                .map_err(|e| e.to_string())?;
-            let present_ms = t_pres.elapsed().as_secs_f32() * 1000.0;
+            let present_ms = self.present_rgba_out(out_w, out_h, sync_interval)?;
+            self.cached_render = Some(CachedNchwRender {
+                sr_enabled: eff.sr_enabled,
+                sr_mode: eff.sr_mode,
+                sr_quality: eff.sr_quality,
+                fi_enabled: eff.fi_enabled,
+                fi_resolution: eff.fi_resolution,
+                out_w,
+                out_h,
+                buf: CachedNchwBuf::SrOut,
+                dtype: out_dtype,
+                order,
+                tensor_w: out_pad_w,
+                tensor_h: out_pad_h,
+                content_w: sr_content_w,
+                content_h: sr_content_h,
+                sharpen,
+                active_ep: sr_ep.clone(),
+            });
             self.last_output_width = out_w;
             self.last_output_height = out_h;
             self.last_active_ep = sr_ep.clone();
@@ -1084,8 +1092,10 @@ impl GpuVideoPipeline {
                     .as_ref()
                     .ok_or_else(|| "SrRunner not initialized".to_string())?;
                 let sr_align = sr.align_multiple().max(1);
-                pw = align_up(pw, sr_align);
-                ph = align_up(ph, sr_align);
+                let rife_align = rife.align_multiple().max(1);
+                let combined_align = lcm_u32(rife_align, sr_align);
+                pw = align_up(pw, combined_align);
+                ph = align_up(ph, combined_align);
                 (
                     pw_content,
                     ph_content,
@@ -1266,6 +1276,7 @@ impl GpuVideoPipeline {
                         out_h,
                         post_sharpen,
                         eff,
+                        fi_mult,
                         compare,
                         prev_pts + dt / 2,
                         true,
@@ -1314,7 +1325,7 @@ impl GpuVideoPipeline {
                             let act1 = self.emit_rife_tensor(
                                 decoded,
                                 blend_ptr,
-                                CachedNchwBuf::RifeMid,
+                                CachedNchwBuf::RifeBlend,
                                 rife_out_dtype,
                                 rife_order,
                                 pad_w,
@@ -1330,6 +1341,7 @@ impl GpuVideoPipeline {
                                 out_h,
                                 post_sharpen,
                                 eff,
+                                fi_mult,
                                 compare,
                                 pts1,
                                 true,
@@ -1380,7 +1392,7 @@ impl GpuVideoPipeline {
                                 let act2 = self.emit_rife_tensor(
                                     decoded,
                                     blend_ptr,
-                                    CachedNchwBuf::RifeMid,
+                                    CachedNchwBuf::RifeBlend,
                                     rife_out_dtype,
                                     rife_order,
                                     pad_w,
@@ -1396,6 +1408,7 @@ impl GpuVideoPipeline {
                                     out_h,
                                     post_sharpen,
                                     eff,
+                                    fi_mult,
                                     compare,
                                     pts2,
                                     true,
@@ -1436,7 +1449,7 @@ impl GpuVideoPipeline {
                             let act1 = self.emit_rife_tensor(
                                 decoded,
                                 q1_ptr,
-                                CachedNchwBuf::RifeMid,
+                                CachedNchwBuf::RifeQ1,
                                 rife_out_dtype,
                                 rife_order,
                                 pad_w,
@@ -1452,6 +1465,7 @@ impl GpuVideoPipeline {
                                 out_h,
                                 post_sharpen,
                                 eff,
+                                fi_mult,
                                 compare,
                                 pts_q1,
                                 true,
@@ -1490,6 +1504,7 @@ impl GpuVideoPipeline {
                             out_h,
                             post_sharpen,
                             eff,
+                            fi_mult,
                             compare,
                             pts_mid,
                             true,
@@ -1527,7 +1542,7 @@ impl GpuVideoPipeline {
                                 let act3 = self.emit_rife_tensor(
                                     decoded,
                                     q3_ptr,
-                                    CachedNchwBuf::RifeMid,
+                                    CachedNchwBuf::RifeQ3,
                                     rife_out_dtype,
                                     rife_order,
                                     pad_w,
@@ -1543,6 +1558,7 @@ impl GpuVideoPipeline {
                                     out_h,
                                     post_sharpen,
                                     eff,
+                                    fi_mult,
                                     compare,
                                     pts_q3,
                                     true,
@@ -1587,6 +1603,7 @@ impl GpuVideoPipeline {
                 out_h,
                 post_sharpen,
                 eff,
+                fi_mult,
                 compare,
                 decoded.pts_us,
                 false,
@@ -1604,10 +1621,22 @@ impl GpuVideoPipeline {
             }
         }
 
-        // 5. Swap curr -> prev for next temporal pair.
-        std::mem::swap(&mut self.rife_prev_buf, &mut self.rife_curr_buf);
-        self.has_prev_rife = true;
-        self.prev_pts_us = Some(decoded.pts_us);
+        if !interrupted {
+            // 5. Swap curr -> prev only once the decoded source frame was presented.
+            std::mem::swap(&mut self.rife_prev_buf, &mut self.rife_curr_buf);
+            self.has_prev_rife = true;
+            self.prev_pts_us = Some(decoded.pts_us);
+        } else if frames_presented > 0 {
+            self.has_prev_rife = false;
+            self.prev_pts_us = None;
+            self.cached_render = None;
+        } else if self
+            .cached_render
+            .as_ref()
+            .is_some_and(|c| c.buf != CachedNchwBuf::RifePrev)
+        {
+            self.cached_render = None;
+        }
 
         let ep_final = format_enhance_ep(
             eff,
@@ -1656,6 +1685,7 @@ impl GpuVideoPipeline {
         out_h: u32,
         sharpen: AnimeSharpenConfig,
         eff: EnhanceConfig,
+        fi_mult: u8,
         compare: CompareConfig,
         target_pts_us: i64,
         is_subframe: bool,
@@ -1717,26 +1747,20 @@ impl GpuVideoPipeline {
 
         match pace_fn(target_pts_us, is_subframe, true) {
             PaceAction::Present => {}
-            other => return Ok(other),
+            other => {
+                if use_ai_sr {
+                    self.cached_render = None;
+                }
+                return Ok(other);
+            }
         }
 
-        let t_pres = Instant::now();
-        self.presenter
-            .present_cuda_rgba8(
-                self.rgba_out_buf.ptr(),
-                out_w,
-                out_h,
-                (out_w * 4) as usize,
-                stream,
-                sync_interval,
-            )
-            .map_err(|e| e.to_string())?;
-        *present_ms += t_pres.elapsed().as_secs_f32() * 1000.0;
+        *present_ms += self.present_rgba_out(out_w, out_h, sync_interval)?;
         *frames_presented += 1;
 
         let ep_now = format_enhance_ep(
             eff,
-            eff.fi_multiplier,
+            fi_mult,
             active_ep_rife.or_else(|| self.rife_runner.as_ref().map(|r| r.active_ep())),
             active_ep_sr.or_else(|| self.sr_runner.as_ref().map(|s| s.active_ep())),
         );
@@ -1744,6 +1768,8 @@ impl GpuVideoPipeline {
             sr_enabled: eff.sr_enabled,
             sr_mode: eff.sr_mode,
             sr_quality: eff.sr_quality,
+            fi_enabled: eff.fi_enabled,
+            fi_resolution: eff.fi_resolution,
             out_w,
             out_h,
             buf: cache_tag,
@@ -1940,10 +1966,291 @@ fn dtype_bytes(dtype: TensorDtype) -> usize {
 }
 
 #[inline]
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+#[inline]
+fn lcm_u32(a: u32, b: u32) -> u32 {
+    let a = a.max(1);
+    let b = b.max(1);
+    (a / gcd_u32(a, b)).saturating_mul(b)
+}
+
+#[inline]
 fn map_channel_order(order: ai_pipeline::ChannelOrder) -> ChannelOrder {
     match order {
         ai_pipeline::ChannelOrder::Rgb => ChannelOrder::Rgb,
         ai_pipeline::ChannelOrder::Bgr => ChannelOrder::Bgr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuda_types::{FiMode, TargetScale};
+    use nvdec::{Demuxer, GpuFrame, NvdecConfig, NvdecDecoder};
+    use std::path::Path;
+
+    fn decode_sample_frames(
+        cuda_ctx: cuda_types::CuContextHandle,
+        max_frames: usize,
+    ) -> Option<(u32, u32, f32, NvdecDecoder, Vec<GpuFrame>)> {
+        let test_mp4 = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../player/e2e/fixtures/test.mp4");
+        if !test_mp4.is_file() {
+            return None;
+        }
+        let mut demuxer = Demuxer::open(&test_mp4).ok()?;
+        let info = demuxer.info().clone();
+        let mut cfg = NvdecConfig::new(info.codec);
+        cfg.cuda_context = Some(cuda_ctx);
+        cfg.color_override = Some(info.color);
+        cfg.default_duration_us = (1_000_000.0 / info.fps.max(1.0)).round() as i64;
+        let mut decoder = NvdecDecoder::new(cfg).ok()?;
+        let mut frames = Vec::new();
+        while frames.len() < max_frames {
+            match demuxer.next_video_packet().ok()? {
+                Some(pkt) => {
+                    for f in decoder.decode_packet(&pkt).ok()? {
+                        frames.push(f);
+                        if frames.len() >= max_frames {
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    frames.extend(decoder.drain().ok()?);
+                    break;
+                }
+            }
+        }
+        if frames.is_empty() {
+            return None;
+        }
+        Some((info.width, info.height, info.fps as f32, decoder, frames))
+    }
+
+    #[test]
+    fn lcm_u32_aligns_both_factors() {
+        assert_eq!(lcm_u32(64, 16), 64);
+        assert_eq!(lcm_u32(64, 48), 192);
+        assert_eq!(lcm_u32(16, 24), 48);
+    }
+
+    #[test]
+    fn offscreen_enhance_matrix_and_rife_cache_and_compare() {
+        let Ok(mut pipeline) = GpuVideoPipeline::new_offscreen(1280, 720) else {
+            return;
+        };
+        let Some((w, h, fps, _decoder, frames)) =
+            decode_sample_frames(pipeline.cuda_context().handle(), 4)
+        else {
+            return;
+        };
+
+        // Guard against capturing when no active video frame is present.
+        assert!(pipeline.capture_frame_rgba(true, None, false).is_err());
+        assert!(pipeline.capture_frame_rgba(false, None, false).is_err());
+
+        let f0 = &frames[0];
+        let cmp_half = CompareConfig {
+            enabled: true,
+            split_ratio: 0.5,
+        };
+
+        // Test every SrQuality, SrMode, and TargetScale variant during play & paused compare redraw.
+        for quality in [
+            SrQuality::Fast,
+            SrQuality::Balanced,
+            SrQuality::Quality,
+            SrQuality::Ultra,
+        ] {
+            for mode in [
+                SrMode::A,
+                SrMode::B,
+                SrMode::C,
+                SrMode::Aa,
+                SrMode::Bb,
+                SrMode::Ca,
+            ] {
+                let cfg = EnhanceConfig {
+                    sr_enabled: true,
+                    sr_mode: mode,
+                    sr_quality: quality,
+                    target_scale: TargetScale::X2,
+                    fi_enabled: false,
+                    fi_resolution: FiResolution::P720,
+                    fi_mode: FiMode::Multiplier,
+                    fi_multiplier: 2,
+                    fi_target_fps: 60,
+                };
+                let (ew, eh) = cfg.resolve_output_dims(w, h);
+                let step = pipeline
+                    .process_and_present_enhance(
+                        f0,
+                        cfg,
+                        fps,
+                        CompareConfig::default(),
+                        0,
+                        false,
+                        |_| true,
+                    )
+                    .unwrap_or_else(|e| panic!("SR step failed at {quality:?}/{mode:?}: {e}"));
+                assert_eq!((step.output_width, step.output_height), (ew, eh));
+                assert_eq!(pipeline.last_output_dims(), (ew, eh));
+
+                let redraw = pipeline
+                    .redraw_paused_enhance(f0, cfg, cmp_half, 0)
+                    .unwrap_or_else(|e| panic!("paused redraw failed at {quality:?}/{mode:?}: {e}"));
+                assert_eq!((redraw.output_width, redraw.output_height), (ew, eh));
+            }
+        }
+
+        for scale in [
+            TargetScale::Native,
+            TargetScale::X2,
+            TargetScale::X4,
+            TargetScale::X8,
+            TargetScale::P720,
+            TargetScale::P1080,
+            TargetScale::P1440,
+            TargetScale::P2160,
+        ] {
+            let cfg = EnhanceConfig {
+                sr_enabled: true,
+                sr_mode: SrMode::A,
+                sr_quality: SrQuality::Balanced,
+                target_scale: scale,
+                fi_enabled: false,
+                fi_resolution: FiResolution::P720,
+                fi_mode: FiMode::Multiplier,
+                fi_multiplier: 2,
+                fi_target_fps: 60,
+            };
+            let (ew, eh) = cfg.resolve_output_dims(w, h);
+            let step = pipeline
+                .process_and_present_enhance(f0, cfg, fps, cmp_half, 0, false, |_| true)
+                .expect("scale step");
+            assert_eq!((step.output_width, step.output_height), (ew, eh));
+        }
+
+        // Original vs upscaled capture_frame_rgba sanity.
+        let (orig_w, orig_h, orig_up, orig_rgba) = pipeline
+            .capture_frame_rgba(true, Some(f0), true)
+            .expect("capture original");
+        assert_eq!((orig_w, orig_h, orig_up), (w, h, false));
+        assert_eq!(orig_rgba.len(), (w * h * 4) as usize);
+
+        // Present 2x upscaled frame cleanly without compare overlay.
+        let up_cfg = EnhanceConfig {
+            sr_enabled: true,
+            sr_mode: SrMode::Aa,
+            sr_quality: SrQuality::Quality,
+            target_scale: TargetScale::X2,
+            fi_enabled: false,
+            fi_resolution: FiResolution::P720,
+            fi_mode: FiMode::Multiplier,
+            fi_multiplier: 2,
+            fi_target_fps: 60,
+        };
+        let (up_ew, up_eh) = up_cfg.resolve_output_dims(w, h);
+        pipeline
+            .process_and_present_enhance(f0, up_cfg, fps, CompareConfig::default(), 0, false, |_| {
+                true
+            })
+            .expect("present 2x");
+        let (cap_w, cap_h, cap_up, cap_rgba) = pipeline
+            .capture_frame_rgba(false, Some(f0), true)
+            .expect("capture upscaled");
+        assert_eq!((cap_w, cap_h, cap_up), (up_ew, up_eh, true));
+        assert!(cap_rgba.chunks_exact(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
+
+        // Frame Interpolation modes: Multiplier 2/3/4 + TargetFps 60/120/144/170 + Resolutions 480p/720p/1080p.
+        if frames.len() >= 3 {
+            let fi_configs = [
+                (FiMode::Multiplier, 2, 60, FiResolution::P480),
+                (FiMode::Multiplier, 3, 60, FiResolution::P720),
+                (FiMode::Multiplier, 4, 60, FiResolution::P1080),
+                (FiMode::TargetFps, 2, 60, FiResolution::P720),
+                (FiMode::TargetFps, 2, 120, FiResolution::P720),
+                (FiMode::TargetFps, 2, 144, FiResolution::P720),
+                (FiMode::TargetFps, 2, 170, FiResolution::P720),
+            ];
+            for (fi_mode, fi_mult, fi_target_fps, fi_res) in fi_configs {
+                pipeline.reset_temporal();
+                let mut cfg = EnhanceConfig {
+                    sr_enabled: true,
+                    sr_mode: SrMode::A,
+                    sr_quality: SrQuality::Balanced,
+                    target_scale: TargetScale::X2,
+                    fi_enabled: true,
+                    fi_resolution: fi_res,
+                    fi_mode,
+                    fi_multiplier: fi_mult,
+                    fi_target_fps,
+                };
+                let _ = pipeline
+                    .process_and_present_enhance(&frames[0], cfg, fps, CompareConfig::default(), 0, true, |_| true)
+                    .expect("FI frame 0");
+                let m1 = pipeline
+                    .process_and_present_enhance(&frames[1], cfg, fps, CompareConfig::default(), 0, true, |_| true)
+                    .expect("FI frame 1");
+                assert!(m1.frames_presented >= 1);
+
+                // Paused compare drag + turning FI off while paused must recompute cleanly.
+                let cmp = pipeline
+                    .redraw_paused_enhance(&frames[1], cfg, cmp_half, 0)
+                    .expect("paused FI compare");
+                assert_eq!(cmp.frames_presented, 1);
+
+                cfg.fi_enabled = false;
+                let off_redraw = pipeline
+                    .redraw_paused_enhance(&frames[1], cfg, cmp_half, 0)
+                    .expect("paused FI off redraw");
+                assert!(!off_redraw.active_ep.contains("FI"));
+            }
+
+            // Interrupt before presentation must not leak frames_presented or corrupt state.
+            pipeline.reset_temporal();
+            let int_cfg = EnhanceConfig {
+                sr_enabled: true,
+                sr_mode: SrMode::A,
+                sr_quality: SrQuality::Balanced,
+                target_scale: TargetScale::X2,
+                fi_enabled: true,
+                fi_resolution: FiResolution::P720,
+                fi_mode: FiMode::Multiplier,
+                fi_multiplier: 2,
+                fi_target_fps: 60,
+            };
+            let _ = pipeline
+                .process_and_present_enhance(&frames[0], int_cfg, fps, CompareConfig::default(), 0, true, |_| true)
+                .expect("pre-interrupt frame");
+            let int_res = pipeline
+                .process_and_present_enhance_paced(
+                    &frames[1],
+                    int_cfg,
+                    fps,
+                    CompareConfig::default(),
+                    0,
+                    true,
+                    |_, _, _| PaceAction::Interrupt,
+                )
+                .expect("interrupted step");
+            assert!(int_res.interrupted);
+            assert_eq!(int_res.frames_presented, 0);
+        }
+
+        pipeline.clear_black();
+        assert_eq!(pipeline.last_output_dims(), (0, 0));
+        assert_eq!(pipeline.last_active_ep(), "CUDA Native");
+        drop(frames);
     }
 }
 

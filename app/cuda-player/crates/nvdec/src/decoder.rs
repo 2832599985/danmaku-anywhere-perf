@@ -17,7 +17,7 @@ use crate::cuvid_ffi::{
     CUVID_PKT_TIMESTAMP, CU_MEMORYTYPE_DEVICE, CU_STREAM_NON_BLOCKING, CudaApi, CuvidApi,
     DisplayRect16,
 };
-use crate::demux::{DemuxPacket, VideoCodec};
+use crate::demux::{color_matrix_from_cicp, DemuxPacket, VideoCodec};
 use crate::error::{NvdecError, Result};
 
 #[derive(Debug, Clone)]
@@ -40,7 +40,7 @@ impl NvdecConfig {
             default_duration_us: 33_333,
             pool_capacity: 8,
             max_pool_buffers: 24,
-            max_display_delay: 2,
+            max_display_delay: 4,
         }
     }
 }
@@ -316,11 +316,15 @@ struct ActiveDecoderParams {
     codec: u32,
     chroma_format: u32,
     bit_depth_minus8: u8,
+    progressive_sequence: u8,
     coded_width: u32,
     coded_height: u32,
+    max_coded_width: u32,
+    max_coded_height: u32,
     target_width: u32,
     target_height: u32,
-    num_decode_surfaces: u32,
+    display_rect: (i32, i32, i32, i32),
+    max_decode_surfaces: u32,
     output_format: u32,
     pixel_format: PixelFormat,
     color: ColorMatrix,
@@ -741,36 +745,26 @@ fn format_color_matrix(fmt: &CUVIDEOFORMAT, override_color: Option<ColorMatrix>,
     if let Some(c) = override_color {
         return c;
     }
-    let full = fmt.video_signal_description.full_range();
-    match fmt.video_signal_description.matrix_coefficients {
-        5 | 6 => {
-            if full {
-                ColorMatrix::Bt601Full
-            } else {
-                ColorMatrix::Bt601Limited
-            }
-        }
-        1 | 9 | 10 => {
-            if full {
-                ColorMatrix::Bt709Full
-            } else {
-                ColorMatrix::Bt709Limited
-            }
-        }
-        _ => {
-            if height < 720 {
-                if full {
-                    ColorMatrix::Bt601Full
-                } else {
-                    ColorMatrix::Bt601Limited
-                }
-            } else if full {
-                ColorMatrix::Bt709Full
-            } else {
-                ColorMatrix::Bt709Limited
-            }
-        }
+    let vsd = &fmt.video_signal_description;
+    let full = vsd.full_range();
+    if fmt.bit_depth_luma_minus8 > 0
+        && vsd.color_primaries == 0
+        && vsd.transfer_characteristics == 0
+        && vsd.matrix_coefficients == 0
+    {
+        return if full {
+            ColorMatrix::Bt709Full
+        } else {
+            ColorMatrix::Bt709Limited
+        };
     }
+    color_matrix_from_cicp(
+        u16::from(vsd.color_primaries),
+        u16::from(vsd.transfer_characteristics),
+        u16::from(vsd.matrix_coefficients),
+        full,
+        height,
+    )
 }
 
 unsafe extern "system" fn on_sequence_callback(
@@ -787,8 +781,10 @@ unsafe extern "system" fn on_sequence_callback(
     let disp_h = (fmt.display_area.bottom - fmt.display_area.top).max(0) as u32;
     let raw_w = if disp_w > 0 { disp_w } else { fmt.coded_width };
     let raw_h = if disp_h > 0 { disp_h } else { fmt.coded_height };
-    let target_w = ((raw_w + 1) & !1).min(fmt.coded_width.max(2));
-    let target_h = ((raw_h + 1) & !1).min(fmt.coded_height.max(2));
+    let max_even_w = (fmt.coded_width & !1).max(2);
+    let max_even_h = (fmt.coded_height & !1).max(2);
+    let target_w = ((raw_w + 1) & !1).min(max_even_w).max(2);
+    let target_h = ((raw_h + 1) & !1).min(max_even_h).max(2);
 
     let bit_depth_minus8 = fmt.bit_depth_luma_minus8;
     let (output_format, pixel_format) = if bit_depth_minus8 > 0 {
@@ -831,10 +827,11 @@ unsafe extern "system" fn on_sequence_callback(
             prev.codec == fmt.codec
                 && prev.chroma_format == fmt.chroma_format
                 && prev.bit_depth_minus8 == bit_depth_minus8
+                && prev.progressive_sequence == fmt.progressive_sequence
                 && prev.output_format == output_format
-                && fmt.coded_width <= prev.coded_width
-                && fmt.coded_height <= prev.coded_height
-                && num_decode_surfaces <= prev.num_decode_surfaces
+                && fmt.coded_width <= prev.max_coded_width
+                && fmt.coded_height <= prev.max_coded_height
+                && num_decode_surfaces <= prev.max_decode_surfaces
         })
     } else {
         false
@@ -852,13 +849,28 @@ unsafe extern "system" fn on_sequence_callback(
     } else {
         target_h as i16
     };
+    let disp_tuple = (
+        i32::from(disp_left),
+        i32::from(disp_top),
+        i32::from(disp_right),
+        i32::from(disp_bottom),
+    );
+
+    let mut reconfigured_ok = false;
+    let mut max_coded_w = fmt.coded_width;
+    let mut max_coded_h = fmt.coded_height;
+    let mut max_surfs = num_decode_surfaces;
 
     if can_reuse_or_reconfig {
         let prev = inner.active_params.unwrap();
+        max_coded_w = prev.max_coded_width;
+        max_coded_h = prev.max_coded_height;
+        max_surfs = prev.max_decode_surfaces;
         if prev.coded_width != fmt.coded_width
             || prev.coded_height != fmt.coded_height
             || prev.target_width != target_w
             || prev.target_height != target_h
+            || prev.display_rect != disp_tuple
         {
             let mut reconfig = CUVIDRECONFIGUREDECODERINFO {
                 ulWidth: fmt.coded_width,
@@ -881,18 +893,24 @@ unsafe extern "system" fn on_sequence_callback(
                 ..Default::default()
             };
             let r = unsafe { (inner.cuvid.cuvidReconfigureDecoder)(inner.decoder, &mut reconfig) };
-            if let Err(err) = inner.cuda.check_cuvid("cuvidReconfigureDecoder", r) {
-                inner.last_error = Some(err);
-                return 0;
+            if inner.cuda.check_cuvid("cuvidReconfigureDecoder", r).is_ok() {
+                reconfigured_ok = true;
             }
+        } else {
+            reconfigured_ok = true;
         }
-    } else {
+    }
+
+    if !reconfigured_ok {
         if !inner.decoder.is_null() {
             unsafe {
                 (inner.cuvid.cuvidDestroyDecoder)(inner.decoder);
             }
             inner.decoder = std::ptr::null_mut();
         }
+        max_coded_w = fmt.coded_width;
+        max_coded_h = fmt.coded_height;
+        max_surfs = num_decode_surfaces;
 
         let deinterlace = if fmt.progressive_sequence != 0 {
             cudaVideoDeinterlaceMode_Weave
@@ -949,11 +967,15 @@ unsafe extern "system" fn on_sequence_callback(
         codec: fmt.codec,
         chroma_format: fmt.chroma_format,
         bit_depth_minus8,
+        progressive_sequence: fmt.progressive_sequence,
         coded_width: fmt.coded_width,
         coded_height: fmt.coded_height,
+        max_coded_width: max_coded_w,
+        max_coded_height: max_coded_h,
         target_width: target_w,
         target_height: target_h,
-        num_decode_surfaces,
+        display_rect: disp_tuple,
+        max_decode_surfaces: max_surfs,
         output_format,
         pixel_format,
         color,

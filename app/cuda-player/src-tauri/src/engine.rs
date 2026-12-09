@@ -2,7 +2,7 @@ use crate::pipeline::{FrameStepMetrics, GpuVideoPipeline, PaceAction};
 use crate::types::ScreenshotResult;
 use cuda_core::CudaContext;
 use cuda_types::{
-    AiMode, CompareConfig, EnhanceConfig, PipelineTelemetry, PixelFormat, PlaybackStateSnapshot,
+    AiMode, CompareConfig, EnhanceConfig, PipelineTelemetry, PlaybackStateSnapshot,
 };
 use d3d11_present::{CapturedFrame, CudaD3D11Presenter};
 use nvdec::{AudioPacketDecoder, AudioPlayer, Demuxer, GpuFrame, MasterClock, NvdecConfig, NvdecDecoder};
@@ -81,6 +81,30 @@ impl ActiveMedia {
         self.current_frame = None;
         self.decoded_queue.clear();
     }
+}
+
+impl Drop for ActiveMedia {
+    fn drop(&mut self) {
+        self.drop_frames();
+    }
+}
+
+#[inline]
+fn sync_snapshot_time(st: &mut PlaybackStateSnapshot, clock: &MasterClock) {
+    if st.file_path.is_none() {
+        st.current_time = 0.0;
+        return;
+    }
+    if st.ended && st.duration > 0.0 {
+        st.current_time = st.duration;
+        return;
+    }
+    let pos = clock.position_secs().max(0.0);
+    st.current_time = if st.duration > 0.0 {
+        pos.min(st.duration)
+    } else {
+        pos
+    };
 }
 
 pub struct PlaybackEngine {
@@ -189,14 +213,7 @@ impl PlaybackEngine {
 
     pub fn get_state(&self) -> PlaybackStateSnapshot {
         let mut snap = self.state.read().clone();
-        if snap.file_path.is_some() {
-            let pos = self.shared.clock.position_secs();
-            snap.current_time = if snap.duration > 0.0 {
-                pos.clamp(0.0, snap.duration)
-            } else {
-                pos.max(0.0)
-            };
-        }
+        sync_snapshot_time(&mut snap, &self.shared.clock);
         snap
     }
 
@@ -293,9 +310,7 @@ impl PlaybackEngine {
         let snap = {
             let mut st = self.state.write();
             st.volume = v;
-            if st.file_path.is_some() {
-                st.current_time = self.shared.clock.position_secs().max(0.0);
-            }
+            sync_snapshot_time(&mut st, &self.shared.clock);
             st.clone()
         };
         let _ = self.app.emit(PLAYBACK_STATE_EVENT, &snap);
@@ -307,9 +322,7 @@ impl PlaybackEngine {
         let snap = {
             let mut st = self.state.write();
             st.muted = muted;
-            if st.file_path.is_some() {
-                st.current_time = self.shared.clock.position_secs().max(0.0);
-            }
+            sync_snapshot_time(&mut st, &self.shared.clock);
             st.clone()
         };
         let _ = self.app.emit(PLAYBACK_STATE_EVENT, &snap);
@@ -326,9 +339,7 @@ impl PlaybackEngine {
         let snap = {
             let mut st = self.state.write();
             st.rate = r;
-            if st.file_path.is_some() {
-                st.current_time = self.shared.clock.position_secs().max(0.0);
-            }
+            sync_snapshot_time(&mut st, &self.shared.clock);
             st.clone()
         };
         let _ = self.app.emit(PLAYBACK_STATE_EVENT, &snap);
@@ -375,9 +386,7 @@ impl PlaybackEngine {
         let snap = {
             let mut st = self.state.write();
             st.compare = cfg;
-            if st.file_path.is_some() {
-                st.current_time = self.shared.clock.position_secs().max(0.0);
-            }
+            sync_snapshot_time(&mut st, &self.shared.clock);
             st.clone()
         };
         let _ = self.cmd_tx.send(EngineCmd::Wake);
@@ -528,18 +537,27 @@ impl TelemetryTracker {
         self.rife_dup_skipped = 0;
     }
 
+    fn reset_all(&mut self) {
+        self.reset_counters();
+        self.nvdec_ms = 0.0;
+        self.cuda_pre_ms = 0.0;
+        self.rife_ms = 0.0;
+        self.sr_ms = 0.0;
+        self.present_ms = 0.0;
+    }
+
     fn record_nvdec(&mut self, ms: f32) {
         self.nvdec_ms = smooth(self.nvdec_ms, ms);
     }
 
-    fn record_step(&mut self, m: &FrameStepMetrics, mode: AiMode) {
+    fn record_step(&mut self, m: &FrameStepMetrics, enhance: EnhanceConfig) {
         self.cuda_pre_ms = smooth(self.cuda_pre_ms, m.cuda_pre_ms);
-        self.rife_ms = if matches!(mode, AiMode::Rife2x | AiMode::RifePlusSpan2x) {
+        self.rife_ms = if enhance.fi_enabled {
             smooth(self.rife_ms, m.rife_ms)
         } else {
             0.0
         };
-        self.sr_ms = if matches!(mode, AiMode::Span2x | AiMode::RifePlusSpan2x) {
+        self.sr_ms = if enhance.uses_ai_sr() {
             smooth(self.sr_ms, m.sr_ms)
         } else {
             0.0
@@ -552,11 +570,26 @@ impl TelemetryTracker {
             }
             self.prune_fps_window(now);
         }
-        if matches!(mode, AiMode::Rife2x | AiMode::RifePlusSpan2x) {
+        if enhance.fi_enabled {
             self.rife_pairs_total += 1;
             if m.dup_skipped {
                 self.rife_dup_skipped += 1;
             }
+        }
+    }
+
+    fn record_paused_redraw(&mut self, m: &FrameStepMetrics, enhance: EnhanceConfig) {
+        self.cuda_pre_ms = smooth(self.cuda_pre_ms, m.cuda_pre_ms);
+        if !enhance.uses_ai_sr() {
+            self.sr_ms = 0.0;
+        } else if m.sr_ms > 0.0 {
+            self.sr_ms = smooth(self.sr_ms, m.sr_ms);
+        }
+        if !enhance.fi_enabled {
+            self.rife_ms = 0.0;
+        }
+        if m.present_ms > 0.0 {
+            self.present_ms = smooth(self.present_ms, m.present_ms);
         }
     }
 
@@ -594,14 +627,12 @@ impl TelemetryTracker {
         pipeline: &GpuVideoPipeline,
         source_fps: f32,
         playing: bool,
-        mode: AiMode,
+        enhance: EnhanceConfig,
     ) -> PipelineTelemetry {
         let fps = self.current_fps(playing);
         let (vram_used_mb, vram_total_mb) = pipeline.vram_mb();
         let (out_w, out_h) = pipeline.last_output_dims();
-        let dup_skip_pct = if matches!(mode, AiMode::Rife2x | AiMode::RifePlusSpan2x)
-            && self.rife_pairs_total > 0
-        {
+        let dup_skip_pct = if enhance.fi_enabled && self.rife_pairs_total > 0 {
             (self.rife_dup_skipped as f32 / self.rife_pairs_total as f32) * 100.0
         } else {
             0.0
@@ -611,13 +642,13 @@ impl TelemetryTracker {
         tel.fps = fps;
         tel.source_fps = source_fps;
         tel.nvdec_ms = self.nvdec_ms;
-        tel.cuda_pre_ms = if playing { self.cuda_pre_ms } else { tel.cuda_pre_ms };
-        tel.rife_ms = if matches!(mode, AiMode::Rife2x | AiMode::RifePlusSpan2x) {
+        tel.cuda_pre_ms = self.cuda_pre_ms;
+        tel.rife_ms = if enhance.fi_enabled {
             self.rife_ms
         } else {
             0.0
         };
-        tel.sr_ms = if matches!(mode, AiMode::Span2x | AiMode::RifePlusSpan2x) {
+        tel.sr_ms = if enhance.uses_ai_sr() {
             self.sr_ms
         } else {
             0.0
@@ -697,18 +728,17 @@ fn playback_thread_main(
                 if let Some(m) = media.as_ref() {
                     if let Some(frame) = m.current_frame.as_ref() {
                         let enhance = *shared.enhance.lock();
-                        let mode = enhance.to_legacy_ai_mode();
                         let compare = *shared.compare.lock();
                         if let Ok(metrics) =
                             pipeline.redraw_paused_enhance(frame, enhance, compare, 0)
                         {
-                            tracker.record_step(&metrics, mode);
+                            tracker.record_paused_redraw(&metrics, enhance);
                             let tel = tracker.sync_snapshot(
                                 &telemetry,
                                 &pipeline,
                                 m.demuxer.fps() as f32,
                                 false,
-                                mode,
+                                enhance,
                             );
                             let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
                             tracker.last_tel_emit = Instant::now();
@@ -728,8 +758,8 @@ fn playback_thread_main(
         }
         if now.saturating_duration_since(tracker.last_tel_emit) >= Duration::from_millis(500) {
             let src_fps = media.as_ref().map(|m| m.demuxer.fps() as f32).unwrap_or(0.0);
-            let mode = shared.enhance.lock().to_legacy_ai_mode();
-            let tel = tracker.sync_snapshot(&telemetry, &pipeline, src_fps, is_playing, mode);
+            let enhance = *shared.enhance.lock();
+            let tel = tracker.sync_snapshot(&telemetry, &pipeline, src_fps, is_playing, enhance);
             let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
             tracker.last_tel_emit = now;
         }
@@ -795,12 +825,19 @@ fn playback_thread_main(
                     continue;
                 }
                 m.at_eof = true;
-                shared.clock.pause();
+                audio_player.pause();
+                if duration_secs > 0.0 {
+                    audio_player.seek(duration_secs);
+                }
                 let snap = {
                     let mut st = state.write();
                     st.playing = false;
                     st.ended = true;
-                    st.current_time = st.duration;
+                    st.current_time = if duration_secs > 0.0 {
+                        duration_secs
+                    } else {
+                        shared.clock.position_secs().max(0.0)
+                    };
                     st.clone()
                 };
                 let _ = app.emit(PLAYBACK_STATE_EVENT, &snap);
@@ -833,7 +870,7 @@ fn playback_thread_main(
         ) {
             CatchUpOutcome::Ready { frame, dropped } => (frame, dropped),
             CatchUpOutcome::Interrupted { frame, cmd } => {
-                m.current_frame = Some(frame);
+                m.decoded_queue.push_front(frame);
                 if handle_command(
                     cmd,
                     &app,
@@ -871,12 +908,11 @@ fn playback_thread_main(
             pipeline.reset_temporal();
         }
         if !shared.clock.is_playing() {
-            m.current_frame = Some(next_frame);
+            m.decoded_queue.push_front(next_frame);
             continue;
         }
 
         let enhance = *shared.enhance.lock();
-        let mode = enhance.to_legacy_ai_mode();
         let compare = *shared.compare.lock();
         let clock_pos_us = (shared.clock.pacing_position_secs() * 1_000_000.0) as i64;
         let rate_f64 = f64::from(shared.clock.rate()).clamp(0.25, 4.0);
@@ -905,19 +941,28 @@ fn playback_thread_main(
             },
         );
 
-        m.current_frame = Some(next_frame);
-
         match step_res {
             Ok(metrics) => {
-                tracker.record_step(&metrics, mode);
-                let now = Instant::now();
-                if now.saturating_duration_since(tracker.last_tel_emit) >= Duration::from_millis(500) {
-                    let tel = tracker.sync_snapshot(&telemetry, &pipeline, src_fps, true, mode);
-                    let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
-                    tracker.last_tel_emit = now;
+                if metrics.interrupted {
+                    m.decoded_queue.push_front(next_frame);
+                } else {
+                    m.current_frame = Some(next_frame);
+                }
+                if metrics.frames_presented > 0 || metrics.dup_skipped {
+                    tracker.record_step(&metrics, enhance);
+                    let now = Instant::now();
+                    if now.saturating_duration_since(tracker.last_tel_emit)
+                        >= Duration::from_millis(500)
+                    {
+                        let tel =
+                            tracker.sync_snapshot(&telemetry, &pipeline, src_fps, true, enhance);
+                        let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
+                        tracker.last_tel_emit = now;
+                    }
                 }
             }
             Err(err) => {
+                m.current_frame = Some(next_frame);
                 tracing::error!(error = %err, "GPU pipeline step error");
                 let mut st = state.write();
                 st.error = Some(err);
@@ -984,40 +1029,40 @@ fn handle_command(
                 tracker.last_state_emit = Instant::now();
                 tracker.last_tel_emit = Instant::now();
             } else if let Err(ref err) = res {
-                let mut st = state.write();
-                st.playing = false;
-                st.error = Some(err.clone());
-                let _ = app.emit(PLAYBACK_STATE_EVENT, &*st);
+                let (snap, tel) = reset_closed_state(
+                    pipeline,
+                    audio_player,
+                    media,
+                    state,
+                    telemetry,
+                    shared,
+                    tracker,
+                    Some(err.clone()),
+                );
+                let _ = app.emit(PLAYBACK_STATE_EVENT, &snap);
+                let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
+                tracker.last_state_emit = Instant::now();
+                tracker.last_tel_emit = Instant::now();
             }
             let _ = reply.send(res);
             true
         }
 
         EngineCmd::Close { reply } => {
-            if let Some(mut old) = media.take() {
-                old.drop_frames();
-            }
-            audio_player.pause();
-            audio_player.seek(0.0);
-            pipeline.reset_temporal();
-            pipeline.clear_black();
-            tracker.reset_counters();
-            let snap = {
-                let mut st = state.write();
-                st.playing = false;
-                st.ended = false;
-                st.current_time = 0.0;
-                st.duration = 0.0;
-                st.video_width = 0;
-                st.video_height = 0;
-                st.is_hdr = false;
-                st.hdr_transfer = None;
-                st.file_path = None;
-                st.file_name = None;
-                st.error = None;
-                st.clone()
-            };
+            let (snap, tel) = reset_closed_state(
+                pipeline,
+                audio_player,
+                media,
+                state,
+                telemetry,
+                shared,
+                tracker,
+                None,
+            );
             let _ = app.emit(PLAYBACK_STATE_EVENT, &snap);
+            let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
+            tracker.last_state_emit = Instant::now();
+            tracker.last_tel_emit = Instant::now();
             let _ = reply.send(snap);
             true
         }
@@ -1087,6 +1132,7 @@ fn handle_command(
                 let tel = telemetry.read().clone();
                 let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
                 tracker.last_state_emit = Instant::now();
+                tracker.last_tel_emit = Instant::now();
             }
             let _ = reply.send(res);
             true
@@ -1108,7 +1154,7 @@ fn handle_command(
                     if let Ok(metrics) =
                         pipeline.redraw_paused_enhance(frame, enhance, compare, 0)
                     {
-                        tracker.record_step(&metrics, mode);
+                        tracker.record_paused_redraw(&metrics, enhance);
                     }
                 }
             }
@@ -1120,9 +1166,7 @@ fn handle_command(
                 st.enhance = enhance;
                 st.ai_mode = mode;
                 st.playing = shared.clock.is_playing();
-                if st.file_path.is_some() {
-                    st.current_time = shared.clock.position_secs().max(0.0);
-                }
+                sync_snapshot_time(&mut st, &shared.clock);
                 st.clone()
             };
             let src_fps = media.as_ref().map(|m| m.demuxer.fps() as f32).unwrap_or(0.0);
@@ -1131,7 +1175,7 @@ fn handle_command(
                 pipeline,
                 src_fps,
                 shared.clock.is_playing(),
-                mode,
+                enhance,
             );
             let _ = app.emit(PLAYBACK_STATE_EVENT, &snap);
             let _ = app.emit(GPU_TELEMETRY_EVENT, &tel);
@@ -1141,7 +1185,12 @@ fn handle_command(
         }
 
         EngineCmd::Screenshot { reply } => {
-            let _ = reply.send(pipeline.capture_screenshot());
+            let res = if media.as_ref().and_then(|m| m.current_frame.as_ref()).is_some() {
+                pipeline.capture_screenshot()
+            } else {
+                Err("no active video frame".to_string())
+            };
+            let _ = reply.send(res);
             false
         }
 
@@ -1164,6 +1213,45 @@ fn handle_command(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn reset_closed_state(
+    pipeline: &mut GpuVideoPipeline,
+    audio_player: &AudioPlayer,
+    media_slot: &mut Option<ActiveMedia>,
+    state: &Arc<RwLock<PlaybackStateSnapshot>>,
+    telemetry: &Arc<RwLock<PipelineTelemetry>>,
+    shared: &Arc<SharedControls>,
+    tracker: &mut TelemetryTracker,
+    err: Option<String>,
+) -> (PlaybackStateSnapshot, PipelineTelemetry) {
+    if let Some(mut old) = media_slot.take() {
+        old.drop_frames();
+    }
+    audio_player.pause();
+    audio_player.seek(0.0);
+    pipeline.reset_temporal();
+    pipeline.clear_black();
+    tracker.reset_all();
+    let enhance = *shared.enhance.lock();
+    let snap = {
+        let mut st = state.write();
+        st.playing = false;
+        st.ended = false;
+        st.current_time = 0.0;
+        st.duration = 0.0;
+        st.video_width = 0;
+        st.video_height = 0;
+        st.is_hdr = false;
+        st.hdr_transfer = None;
+        st.file_path = None;
+        st.file_name = None;
+        st.error = err;
+        st.clone()
+    };
+    let tel = tracker.sync_snapshot(telemetry, pipeline, 0.0, false, enhance);
+    (snap, tel)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_media_file(
     path: &str,
     pipeline: &mut GpuVideoPipeline,
@@ -1180,7 +1268,7 @@ fn open_media_file(
     audio_player.pause();
     audio_player.seek(0.0);
     pipeline.reset_temporal();
-    tracker.reset_counters();
+    tracker.reset_all();
 
     let p = Path::new(path);
     let demuxer = Demuxer::open(p).map_err(|e| format!("failed to open media `{path}`: {e}"))?;
@@ -1247,13 +1335,18 @@ fn open_media_file(
             false,
             |_| true,
         )?;
-        tracker.record_step(&metrics, mode);
+        tracker.record_paused_redraw(&metrics, enhance);
         active.current_frame = Some(frame);
     } else {
         pipeline.clear_black();
     }
 
     let duration = (info.duration_us.max(0) as f64) / 1_000_000.0;
+    let initial_time = if duration > 0.0 {
+        start_secs.clamp(0.0, duration)
+    } else {
+        start_secs.max(0.0)
+    };
     let file_name = p
         .file_name()
         .and_then(|s| s.to_str())
@@ -1263,15 +1356,9 @@ fn open_media_file(
     // after pump_audio() because bumping clock epoch would flush the pre-buffered opening audio.
     audio_player.play();
 
-    let is_hdr = active
-        .current_frame
-        .as_ref()
-        .is_some_and(|f| f.format == PixelFormat::P016);
-    let hdr_transfer = if is_hdr {
-        Some("pq".to_string())
-    } else {
-        None
-    };
+    let frame_color = active.current_frame.as_ref().map_or(info.color, |f| f.color);
+    let is_hdr = frame_color.is_hdr();
+    let hdr_transfer = frame_color.hdr_transfer().map(str::to_string);
 
     *media_slot = Some(active);
 
@@ -1279,7 +1366,7 @@ fn open_media_file(
         let mut st = state.write();
         st.playing = true;
         st.ended = false;
-        st.current_time = 0.0;
+        st.current_time = initial_time;
         st.duration = duration;
         st.volume = shared.clock.volume();
         st.muted = shared.clock.is_muted();
@@ -1297,7 +1384,7 @@ fn open_media_file(
         st.clone()
     };
 
-    let _ = tracker.sync_snapshot(telemetry, pipeline, info.fps as f32, true, mode);
+    let _ = tracker.sync_snapshot(telemetry, pipeline, info.fps as f32, true, enhance);
     Ok(snap)
 }
 
@@ -1400,7 +1487,6 @@ fn seek_media(
     }
 
     let enhance = *shared.enhance.lock();
-    let mode = enhance.to_legacy_ai_mode();
     let compare = *shared.compare.lock();
 
     let (landed_secs, sync_target_us) = if let Some(frame) = chosen {
@@ -1415,10 +1501,45 @@ fn seek_media(
             false,
             |_| true,
         )?;
-        tracker.record_step(&metrics, mode);
+        tracker.record_paused_redraw(&metrics, enhance);
         m.current_frame = Some(frame);
         (frame_secs, pts_us)
+    } else if target_us > 0 {
+        let _ = m.decoder.flush();
+        let retry_target = target_us.saturating_sub(500_000);
+        let retry_landed = m
+            .demuxer
+            .seek(retry_target)
+            .map_err(|e| format!("Demuxer seek retry failed: {e}"))?;
+        let mut retry_chosen: Option<GpuFrame> = None;
+        while let Some(frame) = pump_next_video_frame(m, tracker)? {
+            retry_chosen = Some(frame);
+        }
+        m.video_eof = true;
+        if let Some(frame) = retry_chosen {
+            let pts_us = frame.pts_us.max(0);
+            let frame_secs = (pts_us as f64) / 1_000_000.0;
+            let metrics = pipeline.process_and_present_enhance(
+                &frame,
+                enhance,
+                m.demuxer.fps() as f32,
+                compare,
+                0,
+                false,
+                |_| true,
+            )?;
+            tracker.record_paused_redraw(&metrics, enhance);
+            m.current_frame = Some(frame);
+            (frame_secs, pts_us)
+        } else {
+            m.at_eof = true;
+            pipeline.clear_black();
+            let fallback_us = retry_landed.max(target_us).max(0);
+            ((fallback_us as f64) / 1_000_000.0, fallback_us)
+        }
     } else {
+        m.at_eof = true;
+        pipeline.clear_black();
         let fallback_us = landed_us.max(target_us).max(0);
         ((fallback_us as f64) / 1_000_000.0, fallback_us)
     };
@@ -1441,7 +1562,7 @@ fn seek_media(
         pipeline,
         m.demuxer.fps() as f32,
         shared.clock.is_playing(),
-        mode,
+        enhance,
     );
     Ok(snap)
 }
@@ -1462,12 +1583,7 @@ fn sync_state_snapshot(
     st.ai_mode = enhance.to_legacy_ai_mode();
     st.compare = *shared.compare.lock();
     if media.is_some() {
-        let pos = shared.clock.position_secs().max(0.0);
-        st.current_time = if st.duration > 0.0 {
-            pos.min(st.duration)
-        } else {
-            pos
-        };
+        sync_snapshot_time(&mut st, &shared.clock);
     } else {
         st.current_time = 0.0;
     }
@@ -1865,6 +1981,228 @@ mod tests {
             last_delta_us <= 60_000,
             "A/V drifted too far under slow GPU load: {last_delta_us}us"
         );
+    }
+
+    #[test]
+    fn telemetry_tracker_paused_redraw_and_reset_all() {
+        let mut tracker = TelemetryTracker::new();
+        let mut enhance_fi_sr = EnhanceConfig::default();
+        enhance_fi_sr.sr_enabled = true;
+        enhance_fi_sr.sr_quality = cuda_types::SrQuality::Quality;
+        enhance_fi_sr.fi_enabled = true;
+
+        tracker.record_step(
+            &FrameStepMetrics {
+                cuda_pre_ms: 1.5,
+                rife_ms: 4.0,
+                sr_ms: 6.0,
+                present_ms: 0.8,
+                total_gpu_ms: 12.3,
+                output_width: 1920,
+                output_height: 1080,
+                active_ep: "TensorRT FP16 · 2× FI".into(),
+                frames_presented: 2,
+                dup_skipped: true,
+                scene_cut_bypassed: false,
+                interrupted: false,
+            },
+            enhance_fi_sr,
+        );
+        assert_eq!(tracker.rife_pairs_total, 1);
+        assert_eq!(tracker.rife_dup_skipped, 1);
+
+        // Paused compare drag returns sr_ms == 0.0 (cache hit) and must preserve sr_ms / rife_ms / rife_pairs_total.
+        tracker.record_paused_redraw(
+            &FrameStepMetrics {
+                cuda_pre_ms: 0.9,
+                rife_ms: 0.0,
+                sr_ms: 0.0,
+                present_ms: 0.5,
+                total_gpu_ms: 1.4,
+                output_width: 1920,
+                output_height: 1080,
+                active_ep: "TensorRT FP16".into(),
+                frames_presented: 1,
+                dup_skipped: false,
+                scene_cut_bypassed: false,
+                interrupted: false,
+            },
+            enhance_fi_sr,
+        );
+        assert_eq!(tracker.rife_pairs_total, 1);
+        assert!((tracker.rife_ms - 4.0).abs() < 1e-5);
+        assert!((tracker.sr_ms - 6.0).abs() < 1e-5);
+
+        tracker.reset_all();
+        assert_eq!(tracker.cuda_pre_ms, 0.0);
+        assert_eq!(tracker.rife_ms, 0.0);
+        assert_eq!(tracker.sr_ms, 0.0);
+        assert_eq!(tracker.present_ms, 0.0);
+        assert_eq!(tracker.nvdec_ms, 0.0);
+        assert_eq!(tracker.rife_pairs_total, 0);
+        assert_eq!(tracker.rife_dup_skipped, 0);
+    }
+
+    #[test]
+    fn sync_snapshot_time_clamps_eof_and_cleared_state() {
+        let clock = MasterClock::new();
+        clock.seek(15.0);
+        let mut snap = PlaybackStateSnapshot::default();
+        sync_snapshot_time(&mut snap, &clock);
+        assert_eq!(snap.current_time, 0.0);
+
+        snap.file_path = Some("clip.mp4".into());
+        snap.duration = 10.0;
+        snap.ended = true;
+        sync_snapshot_time(&mut snap, &clock);
+        assert_eq!(snap.current_time, 10.0);
+
+        snap.ended = false;
+        clock.seek(3.5);
+        sync_snapshot_time(&mut snap, &clock);
+        assert!((snap.current_time - 3.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn open_switch_close_and_error_clear_state() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../player/e2e/fixtures");
+        let test_mp4 = fixtures.join("test.mp4");
+        if !test_mp4.is_file() {
+            return;
+        }
+        let Ok(mut pipeline) = GpuVideoPipeline::new_offscreen(1280, 720) else {
+            return;
+        };
+
+        let (shared, _cmd_tx, _cmd_rx) = make_test_shared();
+        shared.clock.set_muted(true);
+        let audio_player = AudioPlayer::new_or_headless(shared.clock.clone());
+        let mut media: Option<ActiveMedia> = None;
+        let state = Arc::new(RwLock::new(PlaybackStateSnapshot::default()));
+        let telemetry = Arc::new(RwLock::new(PipelineTelemetry::default()));
+        let mut tracker = TelemetryTracker::new();
+
+        // 1. Open test.mp4 (SDR NV12).
+        let snap1 = open_media_file(
+            &test_mp4.to_string_lossy(),
+            &mut pipeline,
+            &audio_player,
+            &mut media,
+            &state,
+            &telemetry,
+            &shared,
+            &mut tracker,
+        )
+        .expect("open test.mp4");
+        assert!(snap1.file_path.is_some());
+        assert!(!snap1.is_hdr);
+        assert!(snap1.hdr_transfer.is_none());
+        assert!(media.as_ref().and_then(|m| m.current_frame.as_ref()).is_some());
+
+        // 2. Switch to hdr10_test.mp4 if available (HDR10 P016) -> is_hdr flips cleanly.
+        let hdr_mp4 = fixtures.join("hdr10_test.mp4");
+        if hdr_mp4.is_file() {
+            let snap_hdr = open_media_file(
+                &hdr_mp4.to_string_lossy(),
+                &mut pipeline,
+                &audio_player,
+                &mut media,
+                &state,
+                &telemetry,
+                &shared,
+                &mut tracker,
+            )
+            .expect("open hdr10_test.mp4");
+            assert!(snap_hdr.is_hdr);
+            assert_eq!(snap_hdr.hdr_transfer.as_deref(), Some("pq"));
+        }
+
+        // 3. Switch to missing path -> error must clear stale media, HDR flag, dimensions, and telemetry.
+        let missing_err = open_media_file(
+            r"Z:\__does_not_exist__\bad.mkv",
+            &mut pipeline,
+            &audio_player,
+            &mut media,
+            &state,
+            &telemetry,
+            &shared,
+            &mut tracker,
+        )
+        .expect_err("missing media should fail");
+        let (err_snap, err_tel) = reset_closed_state(
+            &mut pipeline,
+            &audio_player,
+            &mut media,
+            &state,
+            &telemetry,
+            &shared,
+            &mut tracker,
+            Some(missing_err),
+        );
+        assert!(media.is_none());
+        assert!(err_snap.file_path.is_none());
+        assert!(!err_snap.is_hdr);
+        assert!(err_snap.hdr_transfer.is_none());
+        assert_eq!(err_snap.video_width, 0);
+        assert_eq!(err_snap.video_height, 0);
+        assert!(err_snap.error.is_some());
+        assert_eq!(pipeline.last_output_dims(), (0, 0));
+        assert_eq!(err_tel.cuda_pre_ms, 0.0);
+
+        // 4. Re-open test.mp4, seek right to duration (must retain a valid frame via retry) & back to 0.0, then close.
+        let snap_reopen = open_media_file(
+            &test_mp4.to_string_lossy(),
+            &mut pipeline,
+            &audio_player,
+            &mut media,
+            &state,
+            &telemetry,
+            &shared,
+            &mut tracker,
+        )
+        .expect("reopen test.mp4");
+        audio_player.pause();
+        let seek_end = seek_media(
+            snap_reopen.duration,
+            &mut pipeline,
+            &audio_player,
+            &mut media,
+            &state,
+            &telemetry,
+            &shared,
+            &mut tracker,
+        )
+        .expect("seek to duration");
+        assert!(!seek_end.playing);
+        assert!(media.as_ref().and_then(|m| m.current_frame.as_ref()).is_some());
+
+        let seek_zero = seek_media(
+            0.0,
+            &mut pipeline,
+            &audio_player,
+            &mut media,
+            &state,
+            &telemetry,
+            &shared,
+            &mut tracker,
+        )
+        .expect("seek back to 0");
+        assert!(!seek_zero.ended);
+        assert!(media.as_ref().and_then(|m| m.current_frame.as_ref()).is_some());
+
+        let (closed_snap, _) = reset_closed_state(
+            &mut pipeline,
+            &audio_player,
+            &mut media,
+            &state,
+            &telemetry,
+            &shared,
+            &mut tracker,
+            None,
+        );
+        assert!(closed_snap.file_path.is_none());
+        assert!(closed_snap.error.is_none());
+        assert!(media.is_none());
     }
 }
 

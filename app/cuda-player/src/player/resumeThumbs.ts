@@ -100,10 +100,13 @@ export const snapshotThumb = async (
   path: string,
   video: HTMLVideoElement
 ): Promise<void> => {
+  if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return
   let canvas: HTMLCanvasElement | null = null
   if (isTauriRuntime()) {
     try {
-      const captured = await engineCaptureRgba(false)
+      // Capture original native-res frame: faster than 4K readback and avoids
+      // baking any A/B compare split divider into the library thumbnail.
+      const captured = await engineCaptureRgba(true)
       if (captured && captured.width > 0 && captured.height > 0) {
         const src = document.createElement('canvas')
         src.width = captured.width

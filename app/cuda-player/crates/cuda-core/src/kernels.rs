@@ -88,6 +88,12 @@ pub const fn color_matrix_id(color: ColorMatrix) -> i32 {
         ColorMatrix::Bt709Full => 1,
         ColorMatrix::Bt601Limited => 2,
         ColorMatrix::Bt601Full => 3,
+        ColorMatrix::Bt2020Limited => 4,
+        ColorMatrix::Bt2020Full => 5,
+        ColorMatrix::Bt2020PqLimited => 6,
+        ColorMatrix::Bt2020PqFull => 7,
+        ColorMatrix::Bt2020HlgLimited => 8,
+        ColorMatrix::Bt2020HlgFull => 9,
     }
 }
 
@@ -675,8 +681,8 @@ impl VideoCudaKernels {
     }
 
     /// Renders a GPU split-screen comparison into packed `RGBA8`:
-    /// - Left of `split_x`: original `DecodedGpuFrame` (`Nv12`/`P016`) bilinear-sampled to `(out_w, out_h)`
-    /// - Right of `split_x`: enhanced NCHW tensor (`Fp16`/`Fp32`) cropped to `(out_w, out_h)`
+    /// - Left of `split_x` (`dx < split_x`): enhanced NCHW tensor (`Fp16`/`Fp32`) cropped to `(out_w, out_h)`
+    /// - Right of `split_x` (`dx >= split_x`): original `DecodedGpuFrame` (`Nv12`/`P016`) sampled to `(out_w, out_h)`
     /// - Crisp 2px pure white divider at `[split_x - 1, split_x]` when `0 < split_x < out_w`.
     #[allow(clippy::too_many_arguments)]
     pub fn compare_split_nchw_to_rgba8(
@@ -1096,6 +1102,12 @@ mod tests {
         assert_eq!(color_matrix_id(ColorMatrix::Bt709Full), 1);
         assert_eq!(color_matrix_id(ColorMatrix::Bt601Limited), 2);
         assert_eq!(color_matrix_id(ColorMatrix::Bt601Full), 3);
+        assert_eq!(color_matrix_id(ColorMatrix::Bt2020Limited), 4);
+        assert_eq!(color_matrix_id(ColorMatrix::Bt2020Full), 5);
+        assert_eq!(color_matrix_id(ColorMatrix::Bt2020PqLimited), 6);
+        assert_eq!(color_matrix_id(ColorMatrix::Bt2020PqFull), 7);
+        assert_eq!(color_matrix_id(ColorMatrix::Bt2020HlgLimited), 8);
+        assert_eq!(color_matrix_id(ColorMatrix::Bt2020HlgFull), 9);
         assert_eq!(ChannelOrder::Rgb.as_bgr_flag(), 0);
         assert_eq!(ChannelOrder::Bgr.as_bgr_flag(), 1);
     }

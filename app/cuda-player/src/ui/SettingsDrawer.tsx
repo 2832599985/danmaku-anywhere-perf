@@ -1,5 +1,6 @@
 import { Box, Button, Modal, Stack, Typography } from '@mui/material'
 import { alpha } from '@mui/material/styles'
+import { useRef } from 'react'
 import { getPlatform } from '@/platform'
 import { usePlayerStore } from '@/store/playerStore'
 import {
@@ -21,6 +22,7 @@ import { DanmakuSettings } from './DanmakuSettings'
 import { ArrowRightIcon, MinusIcon, PlusIcon } from './icons'
 import { InkSwitch } from './ink'
 import { SubtitleSettings } from './SubtitleSettings'
+import { usePreserveModalFocus } from './shared'
 import { UpscaleSettings } from './UpscaleSettings'
 
 type SettingsPage =
@@ -605,10 +607,17 @@ const AboutPage = () => (
 
 export const SettingsDrawer = () => {
   const settingsOpen = usePlayerStore((s) => s.settingsOpen)
+  const playlistOpen = usePlayerStore((s) => s.playlistOpen)
+  const danmakuDialogOpen = usePlayerStore((s) => s.danmakuDialogOpen)
   const setSettingsOpen = usePlayerStore((s) => s.setSettingsOpen)
   // Section lives in the store so the top bar / controls can deep-link here.
   const page = usePlayerStore((s) => s.settingsSection) as SettingsPage
   const setPage = usePlayerStore((s) => s.setSettingsSection)
+  const pageRef = useRef<HTMLDivElement>(null)
+  const handleModalBlurCapture = usePreserveModalFocus(
+    settingsOpen && !playlistOpen && !danmakuDialogOpen,
+    pageRef
+  )
 
   const navItems: Array<{ id: SettingsPage; zh: string; en: string }> = [
     { id: 'playback', zh: '播放', en: 'PLAYBACK' },
@@ -628,11 +637,15 @@ export const SettingsDrawer = () => {
     <Modal
       open={settingsOpen}
       onClose={() => setSettingsOpen(false)}
+      onDoubleClick={(e) => e.stopPropagation()}
       slotProps={{
         backdrop: { sx: { backgroundColor: alpha(INK, 0.8) } },
       }}
     >
       <Box
+        ref={pageRef}
+        tabIndex={-1}
+        onBlurCapture={handleModalBlurCapture}
         data-settings-page
         sx={{
           position: 'absolute',
@@ -640,6 +653,7 @@ export const SettingsDrawer = () => {
           background: INK_STAGE,
           display: 'flex',
           zIndex: 1300,
+          outline: 'none',
           animation: `ink-panel-in ${MOTION_PANEL}`,
           '@media (prefers-reduced-motion: reduce)': { animation: 'none' },
         }}

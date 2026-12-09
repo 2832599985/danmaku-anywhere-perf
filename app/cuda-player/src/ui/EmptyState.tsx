@@ -356,6 +356,7 @@ export const EmptyState = () => {
             component="button"
             type="button"
             onClick={() => void commands.openVideo()}
+            onDoubleClick={(e) => e.stopPropagation()}
             sx={{
               appearance: 'none',
               font: 'inherit',
@@ -497,6 +498,7 @@ export const EmptyState = () => {
                       onClick={() =>
                         item.path && commands.openVideoFromPath(item.path)
                       }
+                      onDoubleClick={(e) => e.stopPropagation()}
                       onKeyDown={(e: React.KeyboardEvent) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault()

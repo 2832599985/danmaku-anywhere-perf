@@ -123,6 +123,11 @@ const THUMB_PERIOD_MS = 15_000
 /** Long enough to rule out a double-click, short enough not to feel late. */
 const SINGLE_CLICK_DELAY_MS = 250
 
+const canAutoOpenDanmakuDialog = (
+  s: ReturnType<typeof usePlayerStore.getState>
+): boolean =>
+  !s.settingsOpen && !s.playlistOpen && !s.miniPlayer && !s.danmakuDialogOpen
+
 const basename = (p: string): string => p.split(/[\\/]/).pop() || p
 
 const formatClock = (input: number): string => {
@@ -572,6 +577,8 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
   }, [upscale, media, video, firstFrameReady])
 
   // --- A/B compare split -> CUDA GPU split kernel ---
+  // CompareDivider aligns with the active `contain` video span in store units,
+  // so `compareRatio` is already picture-space [0..1] matching CUDA's split_x.
   useEffect(() => {
     upscaleCtrlRef.current?.setCompareRatio(compareRatio)
   }, [compareRatio])
@@ -586,9 +593,35 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
     }
   }, [upscale.enabled, upscale.frameInterpolation.enabled, media, compareRatio])
 
-  // --- fullscreen state mirror (browser fallback; Tauri syncs natively) ---
+  // --- fullscreen state mirror (Tauri native window + browser fallback) ---
   useEffect(() => {
-    if (isTauriRuntime()) return
+    if (isTauriRuntime()) {
+      let disposed = false
+      let unlisten: (() => void) | null = null
+      void import('@tauri-apps/api/window')
+        .then(async ({ getCurrentWindow }) => {
+          const win = getCurrentWindow()
+          const syncFs = async () => {
+            if (typeof win.isFullscreen !== 'function') return
+            const fs = await win.isFullscreen()
+            if (!disposed) {
+              usePlayerStore.getState().patchPlayback({ fullscreen: fs })
+            }
+          }
+          await syncFs().catch(() => undefined)
+          if (disposed || typeof win.onResized !== 'function') return
+          const stop = await win.onResized(() => {
+            void syncFs().catch(() => undefined)
+          })
+          if (disposed) stop()
+          else unlisten = stop
+        })
+        .catch(() => undefined)
+      return () => {
+        disposed = true
+        unlisten?.()
+      }
+    }
     const onFs = () =>
       usePlayerStore.getState().patchPlayback({
         fullscreen: document.fullscreenElement === stageRef.current,
@@ -648,8 +681,15 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
             basename(candidate)
           )
           const s = usePlayerStore.getState()
-          // Skip if the video changed meanwhile or danmaku was loaded explicitly.
-          if (stale || s.media?.path !== videoPath || s.danmakuSource) return
+          // Skip if the video changed meanwhile, errored out, or danmaku was loaded explicitly.
+          if (
+            stale ||
+            s.media?.path !== videoPath ||
+            s.mediaError ||
+            s.danmakuSource
+          ) {
+            return
+          }
           if (!parsed.length) continue
           s.setComments(parsed, {
             label: basename(candidate),
@@ -683,6 +723,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       if (
         stale ||
         s.media?.path !== videoPath ||
+        s.mediaError ||
         s.danmakuSource ||
         !s.danmakuSettings.autoOnlineMatch
       ) {
@@ -705,6 +746,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
             if (!resolved) {
               // The shape matched but that number is not in the learned season:
               // ask, prefilled on the season we know — never guess.
+              if (!canAutoOpenDanmakuDialog(s)) return
               s.setDanmakuDialogOpen(true, {
                 keyword: hit.rule.season.title,
                 targetEpisode: hit.episode,
@@ -770,7 +812,10 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         release.title.length > 0 ||
         info !== null
       if (!hasSearchSignal) {
-        if (s.danmakuSettings.autoOpenPickerOnMiss) {
+        if (
+          s.danmakuSettings.autoOpenPickerOnMiss &&
+          canAutoOpenDanmakuDialog(s)
+        ) {
           s.setDanmakuDialogOpen(true, {
             keyword: '',
             targetEpisode: 0,
@@ -799,7 +844,12 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       }
 
       if (outcome.status !== 'matched') {
-        if (!s.danmakuSettings.autoOpenPickerOnMiss) return
+        if (
+          !s.danmakuSettings.autoOpenPickerOnMiss ||
+          !canAutoOpenDanmakuDialog(s)
+        ) {
+          return
+        }
         // If this folder HAS learned rules and none matched, that is almost
         // certainly why we are asking — say so, or "it never learned" is the
         // only thing the user can conclude.
@@ -1070,9 +1120,10 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       resumed = true
       const entry = store().progress[path]
       if (!entry || !(entry.time > 3)) return
-      const dur = Number.isFinite(video.duration)
-        ? video.duration
-        : entry.duration
+      const dur =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : entry.duration
       // Don't resume if we were essentially at the end (let it replay).
       if (dur && entry.time >= dur * 0.95) return
       resumedFromRef.current = { key: path, time: entry.time }
@@ -1219,10 +1270,11 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       },
       seekTo: (seconds) => {
         const v = getVideo()
-        if (!v) return
-        const dur = Number.isFinite(v.duration)
-          ? v.duration
-          : Number.POSITIVE_INFINITY
+        if (!v || v.readyState === 0) return
+        const dur =
+          Number.isFinite(v.duration) && v.duration > 0
+            ? v.duration
+            : Number.POSITIVE_INFINITY
         const next = Math.max(0, Math.min(seconds, dur))
         v.currentTime = next
         // The target's lines go up with this keypress, not after the decoder.
@@ -1231,10 +1283,11 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       },
       seekBy: (delta) => {
         const v = getVideo()
-        if (!v) return
-        const dur = Number.isFinite(v.duration)
-          ? v.duration
-          : Number.POSITIVE_INFINITY
+        if (!v || v.readyState === 0) return
+        const dur =
+          Number.isFinite(v.duration) && v.duration > 0
+            ? v.duration
+            : Number.POSITIVE_INFINITY
         const next = Math.max(0, Math.min(v.currentTime + delta, dur))
         v.currentTime = next
         subtitleCtrlRef.current?.seekTo(next)
@@ -1275,6 +1328,10 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         const v = getVideo()
         const s = store()
         if (!v || !s.media) return
+        if (v.readyState < 2 || !v.videoWidth || !v.videoHeight) {
+          store().showOsd('截图失败：视频尚未加载出画面', '⚠️')
+          return
+        }
         const {
           saveScreenshotToFile,
           screenshotDir,
@@ -1356,9 +1413,12 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         // has to be left first (its restore puts the geometry back).
         if (store().miniPlayer) return
         if (isTauriRuntime()) {
-          const next = !store().playback.fullscreen
+          const prev = store().playback.fullscreen
+          const next = !prev
           store().patchPlayback({ fullscreen: next })
-          void engineWindowSetFullscreen(next).catch(() => undefined)
+          void engineWindowSetFullscreen(next).catch(() => {
+            store().patchPlayback({ fullscreen: prev })
+          })
           return
         }
         if (document.fullscreenElement) void document.exitFullscreen()
@@ -1377,6 +1437,8 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
             if (isTauriRuntime()) {
               store().patchPlayback({ fullscreen: false })
               await engineWindowSetFullscreen(false).catch(() => undefined)
+              // Let Win32 settle restored geometry before snapshotting miniRestore.
+              await new Promise<void>((r) => window.setTimeout(r, 50))
             } else if (document.fullscreenElement) {
               await document.exitFullscreen().catch(() => undefined)
             }
@@ -1688,10 +1750,18 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
     [commands, cancelPendingClick]
   )
 
-  const onStageDoubleClick = useCallback(() => {
-    cancelPendingClick()
-    commands.toggleFullscreen()
-  }, [commands, cancelPendingClick])
+  const onStageDoubleClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null
+      const isStageSurface =
+        target === event.currentTarget ||
+        Boolean(target?.hasAttribute('data-cuda-video-stage'))
+      if (!isStageSurface) return
+      cancelPendingClick()
+      commands.toggleFullscreen()
+    },
+    [commands, cancelPendingClick]
+  )
 
   // Mini: the picture moves the window. Tauri's own drag region is NOT used —
   // its script turns a double-click into toggle-maximize and swallows the
@@ -1777,7 +1847,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
               height: '100%',
               overflow: 'hidden',
               background: media ? 'transparent' : INK,
-              cursor: overlaysVisible ? 'default' : 'none',
+              cursor: overlaysVisible || overlayModalOpen ? 'default' : 'none',
             }}
           >
             {/* Native CUDA / DirectComposition video backdrop sits Z-locked behind WebView2.

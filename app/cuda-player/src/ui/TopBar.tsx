@@ -26,7 +26,11 @@ interface TopBarProps {
 }
 
 /** Marks an element as a native-window drag handle (undecorated Tauri window). */
-const dragRegion = { 'data-tauri-drag-region': true }
+const dragProps = (disabled: boolean, deep = false) => ({
+  'data-tauri-drag-region': disabled ? 'false' : deep ? 'deep' : 'true',
+})
+
+const noDragProps = { 'data-tauri-drag-region': 'false' } as const
 
 /** Shared style for the right-hand text buttons (full-height, hard-cut hover). */
 const barButtonSx = {
@@ -84,6 +88,7 @@ const Badge = ({
 export const TopBar = ({ visible, platform }: TopBarProps) => {
   const commands = usePlayerCommands()
   const media = usePlayerStore((s) => s.media)
+  const fullscreen = usePlayerStore((s) => s.playback.fullscreen)
   const danmakuSource = usePlayerStore((s) => s.danmakuSource)
   const isHdr = usePlayerStore((s) => s.isHdr)
   const hdrTransfer = usePlayerStore((s) => s.hdrTransfer)
@@ -156,7 +161,8 @@ export const TopBar = ({ visible, platform }: TopBarProps) => {
 
   return (
     <Box
-      {...dragRegion}
+      {...dragProps(fullscreen)}
+      onDoubleClick={(e) => e.stopPropagation()}
       sx={{
         position: 'absolute',
         top: 0,
@@ -177,7 +183,7 @@ export const TopBar = ({ visible, platform }: TopBarProps) => {
     >
       {/* Left: mark + wordmark + file + badges. Only the file name may shrink. */}
       <Box
-        {...dragRegion}
+        {...dragProps(fullscreen, true)}
         sx={{
           display: 'flex',
           alignItems: 'center',
@@ -280,12 +286,13 @@ export const TopBar = ({ visible, platform }: TopBarProps) => {
 
       {/* elastic drag strip between the two clusters */}
       <Box
-        {...dragRegion}
+        {...dragProps(fullscreen)}
         sx={{ flex: '1 1 auto', minWidth: 12, height: '100%' }}
       />
 
       {/* Right: actions + window chrome, never squeezed */}
       <Box
+        {...noDragProps}
         sx={{
           display: 'flex',
           alignItems: 'stretch',
@@ -298,6 +305,8 @@ export const TopBar = ({ visible, platform }: TopBarProps) => {
             key={a.label}
             component="button"
             type="button"
+            {...noDragProps}
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={a.onClick}
             aria-label={`${a.glyph} ${a.label}`}
             sx={{
@@ -309,7 +318,7 @@ export const TopBar = ({ visible, platform }: TopBarProps) => {
               }),
             }}
           >
-            <Box component="span" sx={{ opacity: 0.7 }}>
+            <Box component="span" sx={{ opacity: 0.7, pointerEvents: 'none' }}>
               {a.glyph}
             </Box>
             {a.label}
@@ -322,6 +331,8 @@ export const TopBar = ({ visible, platform }: TopBarProps) => {
               key={c.id}
               component="button"
               type="button"
+              {...noDragProps}
+              onMouseDown={(e) => e.stopPropagation()}
               aria-label={c.label}
               onClick={c.onClick}
               sx={{
@@ -330,6 +341,7 @@ export const TopBar = ({ visible, platform }: TopBarProps) => {
                 width: 46,
                 padding: 0,
                 justifyContent: 'center',
+                '& svg': { pointerEvents: 'none' },
                 ...(c.danger && {
                   '&:hover': { background: VERMILION, color: PAPER },
                 }),

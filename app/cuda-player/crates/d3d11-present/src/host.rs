@@ -31,18 +31,19 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, RegisterClassExW, SetWindowPos, CS_HREDRAW,
-    CS_VREDRAW, GWL_EXSTYLE, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, WM_ACTIVATE, WM_APP, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_MOVE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, IsWindow, IsWindowVisible, PostMessageW, RegisterClassExW,
+    SetWindowPos, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GW_HWNDNEXT, HTTRANSPARENT,
+    HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_ACTIVATE, WM_APP,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 const WM_APP_DESTROY_CHILD: u32 = WM_APP + 0x44;
+const WM_APP_SYNC_BACKDROP: u32 = WM_APP + 0x45;
 const CHILD_CLASS_NAME: PCWSTR = w!("DanmakuCudaPlayerDCompChild");
 static BACKDROP_SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -387,7 +388,12 @@ impl CompositionHost {
                 DXGI_SWAP_CHAIN_FLAG(0),
             )
         }
-        .map_err(|e| D3d11Error::win32("IDXGISwapChain1::ResizeBuffers", e))?;
+        .map_err(|e| {
+            // SAFETY: Queries DXGI device removal reason when ResizeBuffers fails cleanly.
+            let reason = unsafe { self.d3d.device.GetDeviceRemovedReason() };
+            let reason_code = reason.err().map(|r| r.code().0 as u32).unwrap_or(0);
+            D3d11Error::from_dxgi("IDXGISwapChain1::ResizeBuffers", e, Some(reason_code))
+        })?;
 
         let (backbuffer, rtv) = create_swapchain_rtv(&self.d3d.device, &self.swap_chain)?;
         self.backbuffer = Some(backbuffer);
@@ -399,6 +405,22 @@ impl CompositionHost {
         unsafe { self.dcomp_device.Commit() }
             .map_err(|e| D3d11Error::win32("IDCompositionDevice2::Commit(resize)", e))?;
 
+        // Re-sync child backdrop bounds & Z-order cleanly after resize.
+        if !self.child_hwnd.is_invalid() && unsafe { IsWindow(Some(self.child_hwnd)) }.as_bool() {
+            if unsafe { GetCurrentThreadId() } == self.creator_thread_id {
+                unsafe { sync_backdrop_to_owner(self.parent_hwnd, self.child_hwnd) };
+            } else {
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(self.child_hwnd),
+                        WM_APP_SYNC_BACKDROP,
+                        WPARAM(self.parent_hwnd.0 as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
+        }
+
         Ok(())
     }
 
@@ -406,16 +428,20 @@ impl CompositionHost {
         // SAFETY: Presents the composition swapchain flip queue.
         let hr = unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
         if hr.is_err() {
-            let detail = if hr.0 as u32 == 0x887A0005 {
-                // DXGI_ERROR_DEVICE_REMOVED
-                // SAFETY: Queries device removed reason for diagnostics.
+            let code = hr.0 as u32;
+            if D3d11Error::is_device_lost_hresult(code) {
+                // SAFETY: Queries device removed reason for diagnostics & recovery.
                 let reason = unsafe { self.d3d.device.GetDeviceRemovedReason() };
-                format!("DXGI_ERROR_DEVICE_REMOVED (reason={reason:?})")
-            } else {
-                windows::core::Error::from(hr).message()
-            };
+                let reason_code = reason.as_ref().err().map(|r| r.code().0 as u32).unwrap_or(0);
+                return Err(D3d11Error::DeviceLost {
+                    hresult: code,
+                    reason: reason_code,
+                    detail: format!("IDXGISwapChain1::Present failed (reason={reason:?})"),
+                });
+            }
+            let detail = windows::core::Error::from(hr).message();
             return Err(D3d11Error::PresentFailed {
-                hresult: hr.0 as u32,
+                hresult: code,
                 detail,
             });
         }
@@ -596,17 +622,35 @@ unsafe fn sync_backdrop_to_owner(owner_hwnd: HWND, backdrop_hwnd: HWND) {
         return;
     }
 
-    let owner_visible = IsWindowVisible(owner_hwnd).as_bool() && !IsIconic(owner_hwnd).as_bool();
+    let mut client_rect = RECT::default();
+    let mut origin = POINT { x: 0, y: 0 };
+    let has_bounds = GetClientRect(owner_hwnd, &mut client_rect).is_ok()
+        && ClientToScreen(owner_hwnd, &mut origin).as_bool();
+    let w = if has_bounds {
+        client_rect.right - client_rect.left
+    } else {
+        0
+    };
+    let h = if has_bounds {
+        client_rect.bottom - client_rect.top
+    } else {
+        0
+    };
+
+    let owner_visible =
+        IsWindowVisible(owner_hwnd).as_bool() && !IsIconic(owner_hwnd).as_bool() && w > 0 && h > 0;
     if !owner_visible {
-        let _ = SetWindowPos(
-            backdrop_hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
-        );
+        if IsWindowVisible(backdrop_hwnd).as_bool() {
+            let _ = SetWindowPos(
+                backdrop_hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
+        }
         BACKDROP_SYNC_ACTIVE.store(false, Ordering::Release);
         return;
     }
@@ -614,7 +658,20 @@ unsafe fn sync_backdrop_to_owner(owner_hwnd: HWND, backdrop_hwnd: HWND) {
     let owner_topmost = (GetWindowLongPtrW(owner_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
     let backdrop_topmost =
         (GetWindowLongPtrW(backdrop_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-    if owner_topmost != backdrop_topmost {
+    let band_changed = owner_topmost != backdrop_topmost;
+    if band_changed {
+        // Hide before toggling HWND_TOPMOST / HWND_NOTOPMOST so the backdrop never flashes over owner_hwnd.
+        if IsWindowVisible(backdrop_hwnd).as_bool() {
+            let _ = SetWindowPos(
+                backdrop_hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
+        }
         let band = if owner_topmost {
             HWND_TOPMOST
         } else {
@@ -631,22 +688,29 @@ unsafe fn sync_backdrop_to_owner(owner_hwnd: HWND, backdrop_hwnd: HWND) {
         );
     }
 
-    let mut client_rect = RECT::default();
-    if GetClientRect(owner_hwnd, &mut client_rect).is_ok() {
-        let mut origin = POINT { x: 0, y: 0 };
-        if ClientToScreen(owner_hwnd, &mut origin).as_bool() {
-            let w = (client_rect.right - client_rect.left).max(1);
-            let h = (client_rect.bottom - client_rect.top).max(1);
-            let _ = SetWindowPos(
-                backdrop_hwnd,
-                Some(owner_hwnd),
-                origin.x,
-                origin.y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
-            );
+    let is_visible = IsWindowVisible(backdrop_hwnd).as_bool();
+    let mut cur_rect = RECT::default();
+    let rect_match = GetWindowRect(backdrop_hwnd, &mut cur_rect).is_ok()
+        && cur_rect.left == origin.x
+        && cur_rect.top == origin.y
+        && (cur_rect.right - cur_rect.left) == w
+        && (cur_rect.bottom - cur_rect.top) == h;
+    let z_ok = GetWindow(owner_hwnd, GW_HWNDNEXT).ok() == Some(backdrop_hwnd);
+
+    if band_changed || !is_visible || !rect_match || !z_ok {
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if !is_visible || band_changed {
+            flags |= SWP_SHOWWINDOW;
         }
+        let _ = SetWindowPos(
+            backdrop_hwnd,
+            Some(owner_hwnd),
+            origin.x,
+            origin.y,
+            w,
+            h,
+            flags,
+        );
     }
 
     BACKDROP_SYNC_ACTIVE.store(false, Ordering::Release);
@@ -689,6 +753,15 @@ unsafe extern "system" fn video_child_wndproc(
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
+        WM_APP_SYNC_BACKDROP => {
+            if wparam.0 != 0 {
+                let parent = HWND(wparam.0 as *mut core::ffi::c_void);
+                unsafe {
+                    sync_backdrop_to_owner(parent, hwnd);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_DESTROY_CHILD => {
             // SAFETY: Runs on the window's creator thread.
             if wparam.0 != 0 {
@@ -765,7 +838,7 @@ impl OffscreenHost {
     }
 }
 
-fn create_offscreen_target(
+pub(crate) fn create_offscreen_target(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -874,6 +947,13 @@ impl D3D11Host {
     pub fn child_hwnd(&self) -> Option<isize> {
         match self {
             Self::Composition(h) => Some(h.child_hwnd.0 as isize),
+            Self::Offscreen(_) => None,
+        }
+    }
+
+    pub fn parent_hwnd(&self) -> Option<isize> {
+        match self {
+            Self::Composition(h) => Some(h.parent_hwnd.0 as isize),
             Self::Offscreen(_) => None,
         }
     }

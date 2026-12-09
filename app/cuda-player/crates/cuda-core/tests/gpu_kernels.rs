@@ -1113,3 +1113,206 @@ fn test_nchw_resize_sharpen_and_blend_lerp() {
     // 0.4 * 255 = 102
     assert_rgba_near(&out, out_w, 90, 60, (102, 102, 102), 3);
 }
+
+fn pq_oetf(nits: f64) -> f64 {
+    let l = (nits / 10_000.0).clamp(0.0, 1.0);
+    let m1 = 2610.0 / 16384.0;
+    let m2 = 2523.0 / 32.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = 2413.0 / 128.0;
+    let c3 = 2392.0 / 128.0;
+    let lm1 = l.powf(m1);
+    ((c1 + c2 * lm1) / (1.0 + c3 * lm1)).powf(m2)
+}
+
+#[test]
+fn test_hdr_bt2020_pq_hlg_tonemap_and_gamut() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+
+    // 100-nit grey (neutral D65) + 1000-nit bright specular grey in BT.2020 PQ limited-range P016.
+    let w = 64u32;
+    let h = 32u32;
+    let pitch = 128usize; // >= 64 * 2 bytes
+    let y_bytes = pitch * h as usize;
+    let uv_bytes = pitch * (h as usize / 2);
+    let mut p016_host = vec![0u8; y_bytes + uv_bytes];
+
+    let pq_100 = pq_oetf(100.0);
+    let pq_1000 = pq_oetf(1000.0);
+    let y10_100 = (pq_100 * 876.0 + 64.0).round() as u16;
+    let y10_1000 = (pq_1000 * 876.0 + 64.0).round() as u16;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let val16 = if x < (w as usize / 2) {
+                y10_100 << 6
+            } else {
+                y10_1000 << 6
+            };
+            let off = y * pitch + x * 2;
+            p016_host[off..off + 2].copy_from_slice(&val16.to_le_bytes());
+        }
+    }
+    let neutral_uv16 = (512u16) << 6;
+    for cy in 0..(h as usize / 2) {
+        for cx in 0..(w as usize / 2) {
+            let off = y_bytes + cy * pitch + cx * 2 * 2;
+            p016_host[off..off + 2].copy_from_slice(&neutral_uv16.to_le_bytes());
+            p016_host[off + 2..off + 4].copy_from_slice(&neutral_uv16.to_le_bytes());
+        }
+    }
+
+    let p016_buf = ctx.alloc(p016_host.len()).expect("alloc p016");
+    p016_buf.upload_pod_async(&p016_host, stream.handle()).expect("upload p016");
+    let frame = DecodedGpuFrame {
+        luma_ptr: p016_buf.raw_ptr(),
+        chroma_ptr: p016_buf.raw_ptr() + y_bytes as u64,
+        pitch,
+        width: w,
+        height: h,
+        format: PixelFormat::P016,
+        pts_us: 0,
+        duration_us: 41667,
+        color: ColorMatrix::Bt2020PqLimited,
+    };
+
+    let rgba_buf = ctx.alloc((w * h * 4) as usize).expect("alloc rgba");
+    kernels
+        .decoded_to_rgba8(&frame, rgba_buf.ptr(), w * 4, w, h, stream.handle())
+        .expect("p016_to_rgba8 pq");
+    stream.synchronize().expect("sync pq");
+    let pq_out = rgba_buf.download_to_vec().expect("download pq");
+
+    // Left 100-nit patch should tone-map near 186-192 (natural midtone) and keep neutral gray;
+    // Right 1000-nit patch should be strictly brighter without hard black/green/red distortion.
+    let left_px = &pq_out[((16 * w + 10) * 4) as usize..((16 * w + 10) * 4 + 4) as usize];
+    let right_px = &pq_out[((16 * w + 48) * 4) as usize..((16 * w + 48) * 4 + 4) as usize];
+    assert!(left_px[0] > 165 && left_px[0] < 215, "100-nit PQ mapped too dark/bright: {left_px:?}");
+    assert!((left_px[0] as i32 - left_px[1] as i32).abs() <= 2);
+    assert!((left_px[1] as i32 - left_px[2] as i32).abs() <= 2);
+    assert!(right_px[0] > left_px[0] + 40, "1000-nit highlight check failed: {right_px:?}");
+
+    // Also confirm HLG conversion executes cleanly and maps 75% HLG reference white cleanly.
+    let y10_hlg75 = (0.75f64 * 876.0 + 64.0).round() as u16;
+    let mut hlg_host = vec![0u8; y_bytes + uv_bytes];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let val16 = y10_hlg75 << 6;
+            let off = y * pitch + x * 2;
+            hlg_host[off..off + 2].copy_from_slice(&val16.to_le_bytes());
+        }
+    }
+    hlg_host[y_bytes..].copy_from_slice(&p016_host[y_bytes..]);
+    p016_buf.upload_pod_async(&hlg_host, stream.handle()).expect("upload hlg");
+    let hlg_frame = DecodedGpuFrame {
+        color: ColorMatrix::Bt2020HlgLimited,
+        ..frame
+    };
+    kernels
+        .decoded_to_rgba8(&hlg_frame, rgba_buf.ptr(), w * 4, w, h, stream.handle())
+        .expect("p016_to_rgba8 hlg");
+    stream.synchronize().expect("sync hlg");
+    let hlg_out = rgba_buf.download_to_vec().expect("download hlg");
+    let hlg_px = &hlg_out[((16 * w + 20) * 4) as usize..((16 * w + 20) * 4 + 4) as usize];
+    assert!(hlg_px[0] > 210 && hlg_px[0] < 245, "HLG 75% reference white unexpected: {hlg_px:?}");
+}
+
+#[test]
+fn test_odd_dims_and_antialias_downscale() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+
+    // 1. Odd-dimension NV12 -> NCHW F16 & anime_sharpen_2x_rgba8
+    let odd_w = 127u32;
+    let odd_h = 73u32;
+    let pitch = 256usize;
+    let uv_h = odd_h.div_ceil(2) as usize;
+    let y_bytes = pitch * odd_h as usize;
+    let mut nv12_host = vec![0u8; y_bytes + pitch * uv_h];
+    let (yv, uv, vv) = rgb_to_bt709_limited_u8(60, 180, 120);
+    for r in 0..odd_h as usize {
+        nv12_host[r * pitch..r * pitch + odd_w as usize].fill(yv);
+    }
+    let uv_cols = odd_w.div_ceil(2) as usize;
+    for r in 0..uv_h {
+        let base = y_bytes + r * pitch;
+        for c in 0..uv_cols {
+            nv12_host[base + c * 2] = uv;
+            nv12_host[base + c * 2 + 1] = vv;
+        }
+    }
+    let nv12_buf = ctx.alloc(nv12_host.len()).expect("alloc odd nv12");
+    nv12_buf.upload_pod_async(&nv12_host, stream.handle()).expect("up odd");
+    let odd_frame = DecodedGpuFrame {
+        luma_ptr: nv12_buf.raw_ptr(),
+        chroma_ptr: nv12_buf.raw_ptr() + y_bytes as u64,
+        pitch,
+        width: odd_w,
+        height: odd_h,
+        format: PixelFormat::Nv12,
+        pts_us: 0,
+        duration_us: 33333,
+        color: ColorMatrix::Bt709Limited,
+    };
+
+    let sharp_w = odd_w * 2;
+    let sharp_h = odd_h * 2;
+    let sharp_rgba = ctx.alloc((sharp_w * sharp_h * 4) as usize).expect("alloc sharp");
+    kernels
+        .anime_sharpen_2x_rgba8(
+            &odd_frame,
+            sharp_rgba.ptr(),
+            sharp_w * 4,
+            sharp_w,
+            sharp_h,
+            AnimeSharpenConfig::default(),
+            stream.handle(),
+        )
+        .expect("odd anime_sharpen_2x");
+    stream.synchronize().expect("sync odd");
+    let sharp_out = sharp_rgba.download_to_vec().expect("dl sharp");
+    assert_rgba_near(&sharp_out, sharp_w, sharp_w - 2, sharp_h - 2, (60, 180, 120), 4);
+
+    // 2. Anti-aliased downscaling (4x box/bilinear area downscale on checkerboard NCHW -> RGBA8):
+    // Point sampling would give pure 0 or pure 255 depending on phase; anti-aliased downscaling gives ~128 gray!
+    let hi_w = 128u32;
+    let hi_h = 128u32;
+    let lo_w = 32u32;
+    let lo_h = 32u32;
+    let hi_plane = (hi_w * hi_h) as usize;
+    let mut checker = vec![0.0f32; hi_plane * 3];
+    for y in 0..hi_h as usize {
+        for x in 0..hi_w as usize {
+            let v = if ((x + y) & 1) == 0 { 1.0f32 } else { 0.0f32 };
+            let i = y * hi_w as usize + x;
+            checker[i] = v;
+            checker[hi_plane + i] = v;
+            checker[2 * hi_plane + i] = v;
+        }
+    }
+    let checker_buf = ctx.alloc(checker.len() * 4).expect("alloc checker");
+    checker_buf.upload_pod_async(&checker, stream.handle()).expect("up checker");
+    let down_rgba = ctx.alloc((lo_w * lo_h * 4) as usize).expect("alloc down");
+    kernels
+        .nchw_resize_sharpen_to_rgba8(
+            checker_buf.ptr(),
+            TensorDtype::Fp32,
+            hi_w,
+            hi_h,
+            hi_w,
+            hi_h,
+            ChannelOrder::Rgb,
+            down_rgba.ptr(),
+            lo_w * 4,
+            lo_w,
+            lo_h,
+            AnimeSharpenConfig::default(),
+            stream.handle(),
+        )
+        .expect("downscale nchw");
+    stream.synchronize().expect("sync downscale");
+    let down_out = down_rgba.download_to_vec().expect("dl down");
+    assert_rgba_near(&down_out, lo_w, 16, 16, (128, 128, 128), 8);
+}

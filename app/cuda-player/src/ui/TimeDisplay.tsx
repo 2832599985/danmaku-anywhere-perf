@@ -40,6 +40,7 @@ export const TimeDisplay = ({ active = true }: TimeDisplayProps) => {
         display: 'flex',
         alignItems: 'baseline',
         marginLeft: '6px',
+        '@media (max-width: 860px)': { marginLeft: '2px' },
         letterSpacing: '0.04em',
         fontVariantNumeric: 'tabular-nums',
         userSelect: 'none',
@@ -51,6 +52,7 @@ export const TimeDisplay = ({ active = true }: TimeDisplayProps) => {
         component="span"
         sx={{
           fontSize: 16,
+          '@media (max-width: 860px)': { fontSize: 13 },
           fontWeight: 700,
           fontFamily: MONO,
           color: PAPER,
@@ -63,6 +65,7 @@ export const TimeDisplay = ({ active = true }: TimeDisplayProps) => {
         component="span"
         sx={{
           fontSize: 16,
+          '@media (max-width: 860px)': { fontSize: 13 },
           fontWeight: 400,
           fontFamily: MONO,
           color: alpha(PAPER, 0.4),

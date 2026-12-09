@@ -5,6 +5,7 @@ pub mod cuvid_ffi;
 pub mod decoder;
 pub mod demux;
 pub mod error;
+mod mf_audio;
 
 pub use audio::{AudioPacketDecoder, AudioPlayer, DecodedAudio, MasterClock};
 pub use decoder::{DecoderCaps, GpuFrame, NvdecConfig, NvdecDecoder, VramPool};

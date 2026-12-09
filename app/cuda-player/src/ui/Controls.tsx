@@ -73,6 +73,7 @@ const squareSx = {
   width: 38,
   height: 38,
   '@media (max-width: 960px)': { width: 34, height: 34 },
+  '@media (max-width: 860px)': { width: 30, height: 30 },
   border: LINE_STRONG,
   background: 'transparent',
   color: PAPER,
@@ -725,6 +726,7 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
           after the mouse stops, long before the OP ends. */}
       {showSkipOp && (
         <Box
+          onDoubleClick={(e) => e.stopPropagation()}
           sx={{
             position: 'absolute',
             right: 30,
@@ -789,6 +791,7 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
       <Box
         ref={barRef}
         data-controls-bar
+        onDoubleClick={(e) => e.stopPropagation()}
         sx={{
           position: 'absolute',
           left: 0,
@@ -797,6 +800,7 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
           zIndex: STAGE_Z.CHROME,
           padding: '52px 24px 16px',
           '@media (max-width: 960px)': { padding: '52px 12px 16px' },
+          '@media (max-width: 860px)': { padding: '52px 8px 14px' },
           background: OVERLAY_GRADIENT,
           opacity: visible ? 1 : 0,
           transform: visible ? 'translateY(0)' : 'translateY(12px)',
@@ -921,8 +925,9 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
             display: 'flex',
             alignItems: 'center',
             gap: '8px',
-            '@media (max-width: 1000px)': { gap: '6px' },
             margin: '0 6px',
+            '@media (max-width: 1000px)': { gap: '6px' },
+            '@media (max-width: 860px)': { gap: '4px', margin: '0 2px' },
           }}
         >
           <Box
@@ -935,6 +940,7 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
               width: 46,
               height: 46,
               '@media (max-width: 960px)': { width: 42, height: 42 },
+              '@media (max-width: 860px)': { width: 36, height: 36 },
               border: LINE_STRONG,
               background: PAPER,
               color: INK,
@@ -978,7 +984,13 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
           <TimeDisplay active={visible} />
           <VolumeControl />
 
-          <Box sx={{ flex: 1, minWidth: 8 }} />
+          <Box
+            sx={{
+              flex: 1,
+              minWidth: 8,
+              '@media (max-width: 860px)': { minWidth: 2 },
+            }}
+          />
 
           <Box
             component="button"
@@ -996,6 +1008,14 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
               fontSize: 13,
               fontWeight: 700,
               padding: '8px 10px',
+              '@media (max-width: 960px)': { padding: '6px 9px' },
+              '@media (max-width: 860px)': {
+                height: 30,
+                padding: '0 7px',
+                fontSize: 12,
+                display: 'inline-flex',
+                alignItems: 'center',
+              },
               cursor: 'pointer',
               flexShrink: 0,
               whiteSpace: 'nowrap',
@@ -1011,6 +1031,11 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
             onClose={() => setRateAnchor(null)}
             anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
             transformOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+            slotProps={{
+              paper: {
+                onDoubleClick: (e: React.MouseEvent) => e.stopPropagation(),
+              },
+            }}
           >
             {PLAYBACK_RATES.map((rate) => (
               <MenuItem

@@ -111,23 +111,21 @@ mod win_dll {
                 {
                     let _ = add_dll_directory(wide.as_ptr());
                 }
-                if let Ok(set_dll_directory) = kernel32
-                    .get::<unsafe extern "system" fn(*const u16) -> i32>(b"SetDllDirectoryW\0")
-                {
-                    let _ = set_dll_directory(wide.as_ptr());
-                }
             }
         }
 
-        if let Ok(current_path) = std::env::var("PATH") {
-            let dir_str = dir.to_string_lossy();
-            let already_present = current_path
-                .split(';')
-                .any(|entry| entry.eq_ignore_ascii_case(dir_str.as_ref()));
-            if !already_present {
-                let updated = format!("{};{current_path}", dir_str);
-                std::env::set_var("PATH", updated);
-            }
+        let current_path = std::env::var("PATH").unwrap_or_default();
+        let dir_str = dir.to_string_lossy();
+        let already_present = current_path
+            .split(';')
+            .any(|entry| entry.eq_ignore_ascii_case(dir_str.as_ref()));
+        if !already_present {
+            let updated = if current_path.is_empty() {
+                dir_str.into_owned()
+            } else {
+                format!("{};{current_path}", dir_str)
+            };
+            std::env::set_var("PATH", updated);
         }
     }
 
@@ -198,16 +196,24 @@ unsafe fn load_nvrtc_sym<T: Copy>(lib: &Library, name: &'static str) -> Result<T
 
 impl NvrtcCompiler {
     pub fn load() -> Result<Self> {
-        let runtime_dir = cuda_types::runtime_dir();
+        let mut search_dirs = cuda_types::runtime_dir_candidates();
+        let primary = cuda_types::runtime_dir();
+        if !search_dirs.iter().any(|d| d == &primary) {
+            search_dirs.insert(0, primary);
+        }
         #[cfg(windows)]
-        win_dll::configure_runtime_search_dir(&runtime_dir);
+        for dir in &search_dirs {
+            win_dll::configure_runtime_search_dir(dir);
+        }
 
+        let (dll_path, lib) = Self::open_nvrtc_library(&search_dirs)?;
         #[cfg(windows)]
-        let builtins = win_dll::preload_nvrtc_builtins(&runtime_dir);
+        let builtins = dll_path
+            .parent()
+            .map(win_dll::preload_nvrtc_builtins)
+            .unwrap_or_default();
         #[cfg(not(windows))]
         let builtins: Vec<Library> = Vec::new();
-
-        let (dll_path, lib) = Self::open_nvrtc_library(&runtime_dir)?;
 
         let compiler = unsafe {
             Self {
@@ -229,52 +235,67 @@ impl NvrtcCompiler {
         Ok(compiler)
     }
 
-    fn open_nvrtc_library(runtime_dir: &Path) -> Result<(PathBuf, Library)> {
-        let preferred = runtime_dir.join("nvrtc64_120_0.dll");
-        if preferred.is_file() {
-            #[cfg(windows)]
-            let res = win_dll::load_dll_with_dir(&preferred);
-            #[cfg(not(windows))]
-            let res = unsafe { Library::new(&preferred) };
-            match res {
-                Ok(lib) => return Ok((preferred, lib)),
-                Err(source) => {
-                    return Err(CudaError::NvrtcLoadFailed {
-                        path: preferred.display().to_string(),
-                        source,
-                    });
+    fn open_nvrtc_library(search_dirs: &[PathBuf]) -> Result<(PathBuf, Library)> {
+        let mut first_err: Option<(PathBuf, libloading::Error)> = None;
+        for runtime_dir in search_dirs {
+            if !runtime_dir.is_dir() {
+                continue;
+            }
+            let preferred = runtime_dir.join("nvrtc64_120_0.dll");
+            if preferred.is_file() {
+                #[cfg(windows)]
+                let res = win_dll::load_dll_with_dir(&preferred);
+                #[cfg(not(windows))]
+                let res = unsafe { Library::new(&preferred) };
+                match res {
+                    Ok(lib) => return Ok((preferred, lib)),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some((preferred, err));
+                        }
+                    }
                 }
             }
-        }
 
-        if let Ok(entries) = std::fs::read_dir(runtime_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let lower = name.to_ascii_lowercase();
-                if lower.starts_with("nvrtc64_12") && lower.ends_with(".dll") {
-                    #[cfg(windows)]
-                    let res = win_dll::load_dll_with_dir(&path);
-                    #[cfg(not(windows))]
-                    let res = unsafe { Library::new(&path) };
-                    if let Ok(lib) = res {
-                        return Ok((path, lib));
+            if let Ok(entries) = std::fs::read_dir(runtime_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    if lower.starts_with("nvrtc64_12") && lower.ends_with(".dll") {
+                        #[cfg(windows)]
+                        let res = win_dll::load_dll_with_dir(&path);
+                        #[cfg(not(windows))]
+                        let res = unsafe { Library::new(&path) };
+                        if let Ok(lib) = res {
+                            return Ok((path, lib));
+                        }
                     }
                 }
             }
         }
 
         let fallback = PathBuf::from("nvrtc64_120_0.dll");
-        let lib = unsafe { Library::new(&fallback) }.map_err(|source| CudaError::NvrtcLoadFailed {
+        if let Ok(lib) = unsafe { Library::new(&fallback) } {
+            return Ok((fallback, lib));
+        }
+        if let Some((path, source)) = first_err {
+            return Err(CudaError::NvrtcLoadFailed {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+        let default_path = cuda_types::runtime_dir().join("nvrtc64_120_0.dll");
+        let source = unsafe { Library::new(&fallback) }.unwrap_err();
+        Err(CudaError::NvrtcLoadFailed {
             path: format!(
                 "{} (and fallback nvrtc64_120_0.dll)",
-                preferred.display()
+                default_path.display()
             ),
             source,
-        })?;
-        Ok((fallback, lib))
+        })
     }
 
     pub fn dll_path(&self) -> &Path {

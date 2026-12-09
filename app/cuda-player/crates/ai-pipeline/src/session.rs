@@ -311,6 +311,17 @@ impl AdaptiveOrtSession {
         inputs: &[BoundTensorSpec<'_>],
         outputs: &[BoundTensorSpec<'_>],
     ) -> Result<()> {
+        let res = self.run_bound_inner(inputs, outputs);
+        self.io_binding.clear_bound_inputs();
+        self.io_binding.clear_bound_outputs();
+        res
+    }
+
+    fn run_bound_inner(
+        &mut self,
+        inputs: &[BoundTensorSpec<'_>],
+        outputs: &[BoundTensorSpec<'_>],
+    ) -> Result<()> {
         self.io_binding.clear_bound_inputs();
         self.io_binding.clear_bound_outputs();
 

@@ -65,6 +65,9 @@ export class CudaUpscaleBridge {
   private lastAppliedKey = ''
   private seq = 0
   private flushing = false
+  private lastStatus: UpscaleStatus = 'idle'
+  private runtime: RuntimeCheckResult | null = null
+  private lastTelemetry: PipelineTelemetry | null = null
 
   private compareRaf = 0
   private pendingCompare: { enabled: boolean; ratio: number } | null = null
@@ -78,7 +81,14 @@ export class CudaUpscaleBridge {
       })
       void engineCheckRuntime()
         .then((rt) => {
-          if (!this.destroyed) this.callbacks.onRuntime(rt)
+          if (this.destroyed) return
+          this.runtime = rt
+          this.callbacks.onRuntime(rt)
+          if (this.hasMedia && this.latestConfig) {
+            this.callbacks.onInterpolationStatus(
+              this.computeInterpolationStatus(this.latestConfig)
+            )
+          }
         })
         .catch(() => undefined)
       void engineGetTelemetry()
@@ -89,12 +99,51 @@ export class CudaUpscaleBridge {
     }
   }
 
+  private emitStatus(status: UpscaleStatus, error: string | null = null): void {
+    this.lastStatus = status
+    this.callbacks.onStatus(status, error)
+  }
+
+  private isInterpolationFallback(
+    tel: PipelineTelemetry | null = this.lastTelemetry
+  ): boolean {
+    if (tel?.activeEp.includes('RIFE fallback')) return true
+    if (
+      this.runtime !== null &&
+      (!this.runtime.ortReady || !this.runtime.rifeModelReady)
+    ) {
+      return true
+    }
+    return false
+  }
+
+  private computeInterpolationStatus(
+    cfg: EnhanceConfig,
+    tel: PipelineTelemetry | null = this.lastTelemetry
+  ): InterpolationStatus {
+    if (!this.hasMedia || !cfg.fiEnabled) return 'off'
+    return this.isInterpolationFallback(tel) ? 'fallback' : 'active'
+  }
+
   setHasMedia(hasMedia: boolean): void {
     this.hasMedia = hasMedia
     if (!hasMedia) {
-      this.callbacks.onStatus('idle', null)
+      this.emitStatus('idle', null)
       this.callbacks.onInterpolationStatus('off')
       this.callbacks.onStats(null)
+      return
+    }
+    if (this.latestConfig) {
+      const active = this.latestConfig.srEnabled || this.latestConfig.fiEnabled
+      if (!active) {
+        this.emitStatus('idle', null)
+        this.callbacks.onInterpolationStatus('off')
+      } else if (!this.flushing && this.lastStatus !== 'error') {
+        this.emitStatus('active', null)
+        this.callbacks.onInterpolationStatus(
+          this.computeInterpolationStatus(this.latestConfig)
+        )
+      }
     }
   }
 
@@ -105,34 +154,41 @@ export class CudaUpscaleBridge {
     this.latestConfig = cfg
 
     const active = cfg.srEnabled || cfg.fiEnabled
-    if (!active) {
-      this.callbacks.onStatus('idle', null)
-      this.callbacks.onInterpolationStatus('off')
-    } else if (this.hasMedia) {
-      this.callbacks.onStatus(
-        isTauriRuntime() ? 'initializing' : 'active',
-        null
-      )
-      this.callbacks.onInterpolationStatus(cfg.fiEnabled ? 'active' : 'off')
-    }
-
     if (key === this.lastAppliedKey) {
-      if (active && this.hasMedia) {
-        this.callbacks.onStatus('active', null)
+      if (!this.hasMedia || !active) {
+        this.emitStatus('idle', null)
+        this.callbacks.onInterpolationStatus('off')
+      } else if (!this.flushing && this.lastStatus !== 'error') {
+        this.emitStatus('active', null)
+        this.callbacks.onInterpolationStatus(
+          this.computeInterpolationStatus(cfg)
+        )
       }
       return
     }
+
+    if (!active || !this.hasMedia) {
+      this.emitStatus('idle', null)
+      this.callbacks.onInterpolationStatus('off')
+    } else {
+      this.emitStatus(isTauriRuntime() ? 'initializing' : 'active', null)
+      this.callbacks.onInterpolationStatus(this.computeInterpolationStatus(cfg))
+    }
+
     this.lastAppliedKey = key
     this.seq += 1
 
     if (!isTauriRuntime()) {
       if (active && this.hasMedia) {
-        this.callbacks.onStatus('active', null)
-        this.callbacks.onInterpolationStatus(cfg.fiEnabled ? 'active' : 'off')
+        const fellBack = this.computeInterpolationStatus(cfg) === 'fallback'
+        this.emitStatus('active', null)
+        this.callbacks.onInterpolationStatus(
+          cfg.fiEnabled ? (fellBack ? 'fallback' : 'active') : 'off'
+        )
         this.callbacks.onStats({
-          fps: cfg.fiEnabled ? 60 : 24,
+          fps: cfg.fiEnabled && !fellBack ? 60 : 24,
           sourceFps: 24,
-          generatedFps: cfg.fiEnabled ? 36 : 0,
+          generatedFps: cfg.fiEnabled && !fellBack ? 36 : 0,
           cpuFrameMs: cfg.srEnabled ? 3.2 : 1.1,
         })
       }
@@ -144,9 +200,24 @@ export class CudaUpscaleBridge {
 
   setCompareRatio(ratio: number | null): void {
     if (this.destroyed || !isTauriRuntime()) return
+    const clamped =
+      ratio === null || !Number.isFinite(ratio)
+        ? 0.5
+        : Math.max(0, Math.min(1, ratio))
     this.pendingCompare = {
       enabled: ratio !== null,
-      ratio: ratio ?? 0.5,
+      ratio: clamped,
+    }
+    if (
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
+      const next = this.pendingCompare
+      this.pendingCompare = null
+      if (next) {
+        void engineSetCompare(next.enabled, next.ratio).catch(() => undefined)
+      }
+      return
     }
     if (this.compareRaf === 0) {
       this.compareRaf = window.requestAnimationFrame(() => {
@@ -171,19 +242,16 @@ export class CudaUpscaleBridge {
           if (this.destroyed) return
           if (this.seq === sentSeq) {
             const active = target.srEnabled || target.fiEnabled
-            this.callbacks.onStatus(
-              active && this.hasMedia ? 'active' : 'idle',
-              null
-            )
+            this.emitStatus(active && this.hasMedia ? 'active' : 'idle', null)
             this.callbacks.onInterpolationStatus(
-              target.fiEnabled && this.hasMedia ? 'active' : 'off'
+              this.computeInterpolationStatus(target)
             )
             break
           }
         } catch (err) {
           if (this.destroyed) return
           const msg = err instanceof Error ? err.message : String(err)
-          this.callbacks.onStatus('error', msg)
+          this.emitStatus('error', msg)
           if (this.seq === sentSeq) break
         }
       }
@@ -193,17 +261,24 @@ export class CudaUpscaleBridge {
   }
 
   private handleTelemetry(tel: PipelineTelemetry): void {
+    this.lastTelemetry = tel
     this.callbacks.onTelemetry(tel)
+    if (!this.hasMedia) {
+      this.callbacks.onStats(null)
+      return
+    }
     const cfg = this.latestConfig
     const fiRequested = Boolean(cfg?.fiEnabled)
     const srRequested = Boolean(cfg?.srEnabled)
+    const fellBack = fiRequested && this.isInterpolationFallback(tel)
     const totalGpuMs =
       tel.nvdecMs + tel.cudaPreMs + tel.rifeMs + tel.srMs + tel.presentMs
     const outFps = Math.round(tel.fps * 10) / 10
     const srcFps = Math.round(tel.sourceFps * 10) / 10
-    const genFps = fiRequested
-      ? Math.max(0, Math.round((tel.fps - tel.sourceFps) * 10) / 10)
-      : 0
+    const genFps =
+      fiRequested && !fellBack
+        ? Math.max(0, Math.round((tel.fps - tel.sourceFps) * 10) / 10)
+        : 0
 
     this.callbacks.onStats({
       fps: outFps,
@@ -212,16 +287,18 @@ export class CudaUpscaleBridge {
       cpuFrameMs: Math.round(totalGpuMs * 10) / 10,
     })
 
-    if (this.hasMedia && (srRequested || fiRequested)) {
-      if (!this.flushing) {
-        this.callbacks.onStatus('active', null)
+    if (srRequested || fiRequested) {
+      if (!this.flushing && this.lastStatus !== 'error') {
+        this.emitStatus('active', null)
       }
-      if (fiRequested) {
-        const fellBack = tel.activeEp.includes('RIFE fallback')
-        this.callbacks.onInterpolationStatus(fellBack ? 'fallback' : 'active')
-      } else {
-        this.callbacks.onInterpolationStatus('off')
+      this.callbacks.onInterpolationStatus(
+        fiRequested ? (fellBack ? 'fallback' : 'active') : 'off'
+      )
+    } else {
+      if (!this.flushing && this.lastStatus !== 'error') {
+        this.emitStatus('idle', null)
       }
+      this.callbacks.onInterpolationStatus('off')
     }
   }
 

@@ -1,5 +1,6 @@
 import { alpha, Box, Typography } from '@mui/material'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { isTauriRuntime } from '@/lib/tauriIpc'
 import { preparedUrlForPath } from '@/platform/prepared'
 import { usePlayerCommands } from '@/player/commands'
 import {
@@ -25,8 +26,15 @@ import { formatTime } from './TimeDisplay'
 const clamp01 = (n: number) => (n < 0 ? 0 : n > 1 ? 1 : n)
 
 const PREVIEW_W = 246
+const COMPACT_PREVIEW_W = 176
 const THUMB_W = 240
 const THUMB_H = 132
+
+const isWebPlayablePreviewUrl = (url: string): boolean => {
+  if (!url || isTauriRuntime()) return false
+  if (/^http:\/\/stream\.localhost\//i.test(url)) return false
+  return /^(?:blob:|https?:|data:)/i.test(url)
+}
 
 /**
  * Seek bar: 14px rectangle with paper stroke, buffered + played fills, an 8px
@@ -220,6 +228,10 @@ export const ProgressBar = ({
   // an earlier episode's stream/decoder buffers don't stay alive until hovered.
   const mediaUrl = media?.url
   const mediaPath = media?.path
+  const previewSource =
+    (mediaPath && preparedUrlForPath(mediaPath)) || mediaUrl || ''
+  const canDecodePreview = isWebPlayablePreviewUrl(previewSource)
+
   useEffect(() => {
     lastTimeRef.current = 0
     return () => {
@@ -229,7 +241,7 @@ export const ProgressBar = ({
       decoderRef.current.remove()
       decoderRef.current = null
     }
-  }, [mediaUrl, mediaPath])
+  }, [mediaUrl, mediaPath, canDecodePreview])
 
   // The card is gone between hovers; the next one always starts undecoded.
   useEffect(() => {
@@ -237,7 +249,7 @@ export const ProgressBar = ({
   }, [showTip])
 
   useEffect(() => {
-    if (!showTip || !media || frameTime === null) return
+    if (!showTip || !media || frameTime === null || !canDecodePreview) return
     let cancelled = false
     setFrameReady(false)
 
@@ -253,8 +265,7 @@ export const ProgressBar = ({
     const decoder = decoderRef.current
     // FLV/TS/AVI are remuxed before playback: decode the same file the player
     // actually plays, not the original the webview cannot demux.
-    const source = (media.path && preparedUrlForPath(media.path)) || media.url
-    if (decoder.src !== source) decoder.src = source
+    if (decoder.src !== previewSource) decoder.src = previewSource
 
     const draw = () => {
       if (cancelled) return
@@ -299,7 +310,7 @@ export const ProgressBar = ({
       decoder.removeEventListener('loadeddata', draw)
       decoder.removeEventListener('error', fail)
     }
-  }, [showTip, media?.url, media?.path, frameTime])
+  }, [showTip, media, frameTime, canDecodePreview, previewSource])
 
   return (
     <Box
@@ -455,8 +466,8 @@ export const ProgressBar = ({
             position: 'absolute',
             bottom: 'calc(100% + 10px)',
             // clamp inside the bar so it never overflows the window
-            left: `clamp(0px, calc(${(tipRatio ?? 0) * 100}% - ${PREVIEW_W / 2}px), calc(100% - ${PREVIEW_W}px))`,
-            width: PREVIEW_W,
+            left: `clamp(0px, calc(${(tipRatio ?? 0) * 100}% - ${(canDecodePreview ? PREVIEW_W : COMPACT_PREVIEW_W) / 2}px), calc(100% - ${canDecodePreview ? PREVIEW_W : COMPACT_PREVIEW_W}px))`,
+            width: canDecodePreview ? PREVIEW_W : COMPACT_PREVIEW_W,
             background: INK,
             border: LINE_FRAME,
             boxShadow: hardShadow(6),
@@ -464,60 +475,63 @@ export const ProgressBar = ({
             zIndex: 5,
           }}
         >
-          <Box
-            sx={{
-              position: 'relative',
-              height: THUMB_H,
-              ...hatchSx('#1b1b22', '#141419', 10),
-            }}
-          >
-            <canvas
-              ref={canvasRef}
-              width={THUMB_W}
-              height={THUMB_H}
-              style={{
-                display: 'block',
-                width: '100%',
-                height: THUMB_H,
+          {canDecodePreview && (
+            <Box
+              sx={{
                 position: 'relative',
+                height: THUMB_H,
+                ...hatchSx('#1b1b22', '#141419', 10),
               }}
-            />
-            {/* Until the decoder reports a frame the hatch shows through —
-                say why instead of letting it read as a broken preview. */}
-            {!frameReady && (
-              <Box
-                sx={{
-                  position: 'absolute',
-                  inset: 0,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '7px',
+            >
+              <canvas
+                ref={canvasRef}
+                width={THUMB_W}
+                height={THUMB_H}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  height: THUMB_H,
+                  position: 'relative',
                 }}
-              >
-                <InkLoadingTicks size={4} label="预览解码中" />
-                <Typography
-                  component="span"
+              />
+              {/* Until the decoder reports a frame the hatch shows through —
+                  say why instead of letting it read as a broken preview. */}
+              {!frameReady && (
+                <Box
                   sx={{
-                    fontFamily: MONO,
-                    fontSize: 10,
-                    fontWeight: 700,
-                    letterSpacing: '0.2em',
-                    color: alpha(PAPER, 0.55),
+                    position: 'absolute',
+                    inset: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '7px',
                   }}
                 >
-                  解码中
-                </Typography>
-              </Box>
-            )}
-          </Box>
+                  <InkLoadingTicks size={4} label="预览解码中" />
+                  <Typography
+                    component="span"
+                    sx={{
+                      fontFamily: MONO,
+                      fontSize: 10,
+                      fontWeight: 700,
+                      letterSpacing: '0.2em',
+                      color: alpha(PAPER, 0.55),
+                    }}
+                  >
+                    解码中
+                  </Typography>
+                </Box>
+              )}
+            </Box>
+          )}
           <Box
             sx={{
-              borderTop: LINE_STRONG,
-              padding: '5px 8px',
+              ...(canDecodePreview && { borderTop: LINE_STRONG }),
+              padding: canDecodePreview ? '5px 8px' : '6px 10px',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              gap: '8px',
             }}
           >
             <Typography

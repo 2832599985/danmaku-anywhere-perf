@@ -1,5 +1,5 @@
 use crate::error::{AiError, Result};
-use cuda_types::{models_dir, TensorDtype};
+use cuda_types::{models_dir, models_dir_candidates, TensorDtype};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -54,17 +54,25 @@ pub struct ModelsManifest {
     pub sr: Option<ModelManifestEntry>,
     pub rife: Option<ModelManifestEntry>,
     pub raw: Option<Value>,
+    pub base_dir: Option<PathBuf>,
 }
 
 impl ModelsManifest {
-    /// Loads `%LOCALAPPDATA%\danmaku-cuda-player\models\manifest.json` if present.
+    /// Loads `manifest.json` from the active models directory (or candidate directories) if present.
     /// Returns `Ok(ModelsManifest::default())` when no manifest file exists yet.
     pub fn load_default() -> Result<Self> {
-        let path = models_dir().join("manifest.json");
-        if !path.exists() {
-            return Ok(Self::default());
+        let mut checked = Vec::new();
+        for dir in std::iter::once(models_dir()).chain(models_dir_candidates()) {
+            if checked.iter().any(|p| p == &dir) {
+                continue;
+            }
+            let candidate = dir.join("manifest.json");
+            if candidate.is_file() {
+                return Self::load_from(&candidate);
+            }
+            checked.push(dir);
         }
-        Self::load_from(&path)
+        Ok(Self::default())
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -73,7 +81,12 @@ impl ModelsManifest {
             path: path.display().to_string(),
             message: e.to_string(),
         })?;
-        Ok(Self::from_json(val))
+        let mut manifest = Self::from_json(val);
+        manifest.base_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        Ok(manifest)
     }
 
     /// Parses a manifest JSON object flexibly across potential field-naming conventions
@@ -83,6 +96,7 @@ impl ModelsManifest {
             sr: None,
             rife: None,
             raw: Some(val.clone()),
+            base_dir: None,
         };
 
         if let Some(sr_val) = find_model_section(&val, &["sr", "sr_2x", "super_resolution", "span"])
@@ -133,31 +147,68 @@ impl ModelsManifest {
     }
 
     pub fn resolve_sr_path(&self) -> PathBuf {
-        resolve_model_path(self.sr.as_ref(), "sr_2x.onnx")
+        resolve_model_path(self.base_dir.as_deref(), self.sr.as_ref(), "sr_2x.onnx")
     }
 
     pub fn resolve_rife_path(&self) -> PathBuf {
-        resolve_model_path(self.rife.as_ref(), "rife_2x.onnx")
+        resolve_model_path(self.base_dir.as_deref(), self.rife.as_ref(), "rife_2x.onnx")
     }
 }
 
-fn resolve_model_path(entry: Option<&ModelManifestEntry>, default_name: &str) -> PathBuf {
-    let dir = models_dir();
-    let default_path = dir.join(default_name);
-    if default_path.exists() {
-        return default_path;
+fn collect_model_dirs(base_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|d| d == &p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(base) = base_dir {
+        push_unique(base.to_path_buf());
     }
+    push_unique(models_dir());
+    for cand in models_dir_candidates() {
+        push_unique(cand);
+    }
+    dirs
+}
+
+fn resolve_model_path(
+    base_dir: Option<&Path>,
+    entry: Option<&ModelManifestEntry>,
+    default_name: &str,
+) -> PathBuf {
+    let dirs = collect_model_dirs(base_dir);
+    // Honor explicit manifest filenames before generic alias names so custom models aren't masked.
     if let Some(file) = entry.and_then(|e| e.file.as_deref()) {
         let candidate = Path::new(file);
-        if candidate.is_absolute() && candidate.exists() {
+        if candidate.is_absolute() && candidate.is_file() {
             return candidate.to_path_buf();
         }
-        let in_dir = dir.join(candidate);
-        if in_dir.exists() {
-            return in_dir;
+        if !candidate.is_absolute() {
+            for dir in &dirs {
+                let in_dir = dir.join(candidate);
+                if in_dir.is_file() {
+                    return in_dir;
+                }
+            }
         }
     }
-    default_path
+    for dir in &dirs {
+        let default_path = dir.join(default_name);
+        if default_path.is_file() {
+            return default_path;
+        }
+    }
+    let primary_dir = dirs.into_iter().next().unwrap_or_else(models_dir);
+    if let Some(file) = entry.and_then(|e| e.file.as_deref()) {
+        let p = Path::new(file);
+        return if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            primary_dir.join(p)
+        };
+    }
+    primary_dir.join(default_name)
 }
 
 fn find_model_section<'a>(root: &'a Value, keys: &[&str]) -> Option<&'a Value> {

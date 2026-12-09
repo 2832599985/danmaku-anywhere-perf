@@ -29,15 +29,39 @@ async function invokeTauri<T>(
   return invoke<T>(cmd, args)
 }
 
+const CAPTURE_WAIT_TIMEOUT_MS = 250
+const pendingCaptures = new Set<Promise<unknown>>()
+
+async function awaitPendingCaptures(): Promise<void> {
+  if (pendingCaptures.size === 0) return
+  await Promise.race([
+    Promise.allSettled(Array.from(pendingCaptures)),
+    new Promise<void>((resolve) =>
+      setTimeout(resolve, CAPTURE_WAIT_TIMEOUT_MS)
+    ),
+  ])
+}
+
+function toUint8Array(
+  raw: ArrayBuffer | Uint8Array | number[] | null | undefined
+): Uint8Array | null {
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+  if (raw instanceof Uint8Array) return raw
+  if (Array.isArray(raw)) return new Uint8Array(raw)
+  return null
+}
+
 export async function engineOpen(
   path: string
 ): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
+  await awaitPendingCaptures()
   return invokeTauri<PlaybackStateSnapshot>('engine_open', { path })
 }
 
 export async function engineClose(): Promise<PlaybackStateSnapshot | null> {
   if (!isTauriRuntime()) return null
+  await awaitPendingCaptures()
   return invokeTauri<PlaybackStateSnapshot>('engine_close')
 }
 
@@ -122,31 +146,30 @@ export async function engineCaptureRgba(
   wantOriginal = false
 ): Promise<CapturedRgbaFrame | null> {
   if (!isTauriRuntime()) return null
-  const raw = await invokeTauri<ArrayBuffer | Uint8Array | number[]>(
-    'engine_capture_rgba',
-    { wantOriginal }
-  )
-  let bytes: Uint8Array
-  if (raw instanceof ArrayBuffer) {
-    bytes = new Uint8Array(raw)
-  } else if (raw instanceof Uint8Array) {
-    bytes = raw
-  } else if (Array.isArray(raw)) {
-    bytes = new Uint8Array(raw)
-  } else {
-    return null
+  const task = (async (): Promise<CapturedRgbaFrame | null> => {
+    const raw = await invokeTauri<ArrayBuffer | Uint8Array | number[]>(
+      'engine_capture_rgba',
+      { wantOriginal }
+    )
+    const bytes = toUint8Array(raw)
+    if (!bytes || bytes.byteLength < 12) return null
+    const view = new DataView(bytes.buffer, bytes.byteOffset, 12)
+    const width = view.getUint32(0, true)
+    const height = view.getUint32(4, true)
+    const upscaled = view.getUint32(8, true) !== 0
+    const expected = width * height * 4
+    if (width === 0 || height === 0 || bytes.byteLength < 12 + expected) {
+      return null
+    }
+    const rgba = new Uint8Array(bytes.buffer, bytes.byteOffset + 12, expected)
+    return { width, height, upscaled, rgba }
+  })()
+  pendingCaptures.add(task)
+  try {
+    return await task
+  } finally {
+    pendingCaptures.delete(task)
   }
-  if (bytes.byteLength < 12) return null
-  const view = new DataView(bytes.buffer, bytes.byteOffset, 12)
-  const width = view.getUint32(0, true)
-  const height = view.getUint32(4, true)
-  const upscaled = view.getUint32(8, true) !== 0
-  const expected = width * height * 4
-  if (width === 0 || height === 0 || bytes.byteLength < 12 + expected) {
-    return null
-  }
-  const rgba = new Uint8Array(bytes.buffer, bytes.byteOffset + 12, expected)
-  return { width, height, upscaled, rgba }
 }
 
 export async function engineGetState(): Promise<PlaybackStateSnapshot> {
@@ -179,8 +202,14 @@ export async function engineWindowSetFullscreen(
 }
 
 export async function engineReadFileBytes(path: string): Promise<Uint8Array> {
-  const raw = await invokeTauri<number[]>('engine_read_file_bytes', { path })
-  return new Uint8Array(raw)
+  if (!isTauriRuntime()) {
+    throw new Error('engine_read_file_bytes requires Tauri runtime')
+  }
+  const raw = await invokeTauri<ArrayBuffer | Uint8Array | number[]>(
+    'engine_read_file_bytes',
+    { path }
+  )
+  return toUint8Array(raw) ?? new Uint8Array()
 }
 
 export function listenPlaybackState(

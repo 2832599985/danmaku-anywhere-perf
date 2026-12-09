@@ -42,6 +42,31 @@ __device__ __forceinline__ float f16_to_f32(unsigned short h) {
     return out;
 }
 
+__device__ __forceinline__ float dev_log2f(float x) {
+    float out;
+    asm("lg2.approx.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ float dev_exp2f(float x) {
+    float out;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
+__device__ __forceinline__ float dev_powf(float x, float p) {
+    if (x <= 0.0f) return 0.0f;
+    return dev_exp2f(p * dev_log2f(x));
+}
+
+__device__ __forceinline__ float dev_expf(float x) {
+    return dev_exp2f(x * 1.4426950408889634f);
+}
+
+__device__ __forceinline__ float dev_logf(float x) {
+    return dev_log2f(x) * 0.6931471805599453f;
+}
+
 __device__ __forceinline__ unsigned char float_to_u8(float v) {
     float scaled = dev_clamp01(v) * 255.0f + 0.5f;
     int iv = (int)scaled;
@@ -75,9 +100,15 @@ __device__ __forceinline__ void atomic_add_u64(unsigned long long* addr, unsigne
 //   1 = Bt709Full
 //   2 = Bt601Limited
 //   3 = Bt601Full
+//   4 = Bt2020Limited
+//   5 = Bt2020Full
+//   6 = Bt2020PqLimited
+//   7 = Bt2020PqFull
+//   8 = Bt2020HlgLimited
+//   9 = Bt2020HlgFull
 
 __device__ __forceinline__ float normalize_luma(float raw, int color_matrix, int is_p016) {
-    int is_limited = (color_matrix == 0 || color_matrix == 2);
+    int is_limited = ((color_matrix & 1) == 0);
     if (is_p016) {
         return is_limited ? ((raw - 4096.0f) * (1.0f / 56064.0f))
                           : (raw * (1.0f / 65535.0f));
@@ -95,7 +126,7 @@ __device__ __forceinline__ void normalize_chroma(
     float& cb,
     float& cr
 ) {
-    int is_limited = (color_matrix == 0 || color_matrix == 2);
+    int is_limited = ((color_matrix & 1) == 0);
     if (is_p016) {
         float scale = is_limited ? (1.0f / 57344.0f) : (1.0f / 65535.0f);
         cb = (u_raw - 32768.0f) * scale;
@@ -107,6 +138,49 @@ __device__ __forceinline__ void normalize_chroma(
     }
 }
 
+__device__ __forceinline__ float pq_eotf_nits(float v) {
+    float c = dev_clamp01(v);
+    if (c <= 0.0f) return 0.0f;
+    const float inv_m2 = 32.0f / 2523.0f;
+    const float inv_m1 = 16384.0f / 2610.0f;
+    const float c1 = 3424.0f / 4096.0f;
+    const float c2 = 2413.0f / 128.0f;
+    const float c3 = 2392.0f / 128.0f;
+    float vp = dev_powf(c, inv_m2);
+    float num = dev_maxf(vp - c1, 0.0f);
+    float den = dev_maxf(c2 - c3 * vp, 1e-6f);
+    return dev_powf(num / den, inv_m1) * 10000.0f;
+}
+
+__device__ __forceinline__ float hlg_inv_oetf(float v) {
+    float c = dev_clamp01(v);
+    const float a = 0.17883277f;
+    const float b = 0.28466892f;
+    const float k = 0.55991073f;
+    if (c <= 0.5f) {
+        return (c * c) * (1.0f / 3.0f);
+    }
+    return (dev_expf((c - k) / a) + b) * (1.0f / 12.0f);
+}
+
+__device__ __forceinline__ float srgb_oetf(float linear) {
+    float c = dev_clamp01(linear);
+    if (c <= 0.0031308f) {
+        return 12.92f * c;
+    }
+    return 1.055f * dev_powf(c, 1.0f / 2.4f) - 0.055f;
+}
+
+// Smooth C1 luminance tone-mapping curve anchored so 100 nits (~0.49) stays near 1:1 SDR
+// and 203 nits (1.0) .. 10000 nits rolls gently into [0.55, 1.0] without highlight clipping.
+__device__ __forceinline__ float tonemap_hdr_luma(float x) {
+    const float ks = 0.55f;
+    if (x <= ks) {
+        return dev_maxf(x, 0.0f);
+    }
+    return ks + (1.0f - ks) * ((x - ks) / (x - 0.10f));
+}
+
 __device__ __forceinline__ void yuv_to_rgb(
     float y,
     float cb,
@@ -116,16 +190,69 @@ __device__ __forceinline__ void yuv_to_rgb(
     float& g,
     float& b
 ) {
-    int is_bt601 = (color_matrix == 2 || color_matrix == 3);
-    if (is_bt601) {
+    if (color_matrix == 2 || color_matrix == 3) {
         r = dev_clamp01(y + 1.402f * cr);
         g = dev_clamp01(y - 0.34413629f * cb - 0.71413629f * cr);
         b = dev_clamp01(y + 1.772f * cb);
-    } else {
+        return;
+    }
+    if (color_matrix <= 1) {
         r = dev_clamp01(y + 1.5748f * cr);
         g = dev_clamp01(y - 0.18732427f * cb - 0.46812427f * cr);
         b = dev_clamp01(y + 1.8556f * cb);
+        return;
     }
+
+    // BT.2020 YCbCr -> non-linear R'G'B' (Kr=0.2627, Kg=0.6780, Kb=0.0593)
+    float rp = dev_clamp01(y + 1.4746f * cr);
+    float gp = dev_clamp01(y - 0.16455313f * cb - 0.57135313f * cr);
+    float bp = dev_clamp01(y + 1.8814f * cb);
+
+    float r20, g20, b20;
+    if (color_matrix == 6 || color_matrix == 7) {
+        // SMPTE ST 2084 PQ normalized against BT.2408 203-nit HDR reference white.
+        r20 = pq_eotf_nits(rp) * (1.0f / 203.0f);
+        g20 = pq_eotf_nits(gp) * (1.0f / 203.0f);
+        b20 = pq_eotf_nits(bp) * (1.0f / 203.0f);
+        float lum = 0.2627f * r20 + 0.6780f * g20 + 0.0593f * b20;
+        if (lum > 1e-6f) {
+            float scale = tonemap_hdr_luma(lum) / lum;
+            r20 *= scale;
+            g20 *= scale;
+            b20 *= scale;
+        }
+    } else if (color_matrix == 8 || color_matrix == 9) {
+        // ARIB STD-B67 HLG inverse OETF + 1000-nit system gamma 1.2 normalized to 203-nit reference.
+        r20 = hlg_inv_oetf(rp);
+        g20 = hlg_inv_oetf(gp);
+        b20 = hlg_inv_oetf(bp);
+        float ys = dev_maxf(0.2627f * r20 + 0.6780f * g20 + 0.0593f * b20, 1e-6f);
+        float ootf = dev_powf(ys, 0.2f) * (1000.0f / 203.0f);
+        r20 *= ootf;
+        g20 *= ootf;
+        b20 *= ootf;
+        float lum = 0.2627f * r20 + 0.6780f * g20 + 0.0593f * b20;
+        if (lum > 1e-6f) {
+            float scale = tonemap_hdr_luma(lum) / lum;
+            r20 *= scale;
+            g20 *= scale;
+            b20 *= scale;
+        }
+    } else {
+        // BT.2020 SDR (gamma ~2.4)
+        r20 = dev_powf(rp, 2.4f);
+        g20 = dev_powf(gp, 2.4f);
+        b20 = dev_powf(bp, 2.4f);
+    }
+
+    // BT.2020 linear -> BT.709 / sRGB linear gamut matrix
+    float r709 = 1.66049100f * r20 - 0.58764114f * g20 - 0.07284986f * b20;
+    float g709 = -0.12455047f * r20 + 1.13289990f * g20 - 0.00834942f * b20;
+    float b709 = -0.01815076f * r20 - 0.10057890f * g20 + 1.11872966f * b20;
+
+    r = srgb_oetf(r709);
+    g = srgb_oetf(g709);
+    b = srgb_oetf(b709);
 }
 
 __device__ __forceinline__ float read_nv12_y(
@@ -189,6 +316,194 @@ __device__ __forceinline__ void read_p016_uv(
     v = (float)row[x * 2 + 1];
 }
 
+__device__ __forceinline__ void sample_yuv_bilinear_raw(
+    const unsigned char* y_plane,
+    const unsigned char* uv_plane,
+    unsigned int y_pitch,
+    unsigned int uv_pitch,
+    unsigned int src_w,
+    unsigned int src_h,
+    float lx,
+    float ly,
+    int is_p016,
+    float& y_raw,
+    float& u_raw,
+    float& v_raw
+) {
+    int x0 = dev_floor_i(lx);
+    int y0 = dev_floor_i(ly);
+    float fx = lx - (float)x0;
+    float fy = ly - (float)y0;
+    float y00, y10, y01, y11;
+    if (is_p016) {
+        y00 = read_p016_y(y_plane, y_pitch, x0, y0, (int)src_w, (int)src_h);
+        y10 = read_p016_y(y_plane, y_pitch, x0 + 1, y0, (int)src_w, (int)src_h);
+        y01 = read_p016_y(y_plane, y_pitch, x0, y0 + 1, (int)src_w, (int)src_h);
+        y11 = read_p016_y(y_plane, y_pitch, x0 + 1, y0 + 1, (int)src_w, (int)src_h);
+    } else {
+        y00 = read_nv12_y(y_plane, y_pitch, x0, y0, (int)src_w, (int)src_h);
+        y10 = read_nv12_y(y_plane, y_pitch, x0 + 1, y0, (int)src_w, (int)src_h);
+        y01 = read_nv12_y(y_plane, y_pitch, x0, y0 + 1, (int)src_w, (int)src_h);
+        y11 = read_nv12_y(y_plane, y_pitch, x0 + 1, y0 + 1, (int)src_w, (int)src_h);
+    }
+    float y_top = y00 + (y10 - y00) * fx;
+    float y_bot = y01 + (y11 - y01) * fx;
+    y_raw = y_top + (y_bot - y_top) * fy;
+
+    int uv_w = (int)((src_w + 1u) >> 1);
+    int uv_h = (int)((src_h + 1u) >> 1);
+    float ux = lx * 0.5f - 0.25f;
+    float uy = ly * 0.5f - 0.25f;
+    int ux0 = dev_floor_i(ux);
+    int uy0 = dev_floor_i(uy);
+    float ufx = ux - (float)ux0;
+    float ufy = uy - (float)uy0;
+
+    float u00, v00, u10, v10, u01, v01, u11, v11;
+    if (is_p016) {
+        read_p016_uv(uv_plane, uv_pitch, ux0, uy0, uv_w, uv_h, u00, v00);
+        read_p016_uv(uv_plane, uv_pitch, ux0 + 1, uy0, uv_w, uv_h, u10, v10);
+        read_p016_uv(uv_plane, uv_pitch, ux0, uy0 + 1, uv_w, uv_h, u01, v01);
+        read_p016_uv(uv_plane, uv_pitch, ux0 + 1, uy0 + 1, uv_w, uv_h, u11, v11);
+    } else {
+        read_nv12_uv(uv_plane, uv_pitch, ux0, uy0, uv_w, uv_h, u00, v00);
+        read_nv12_uv(uv_plane, uv_pitch, ux0 + 1, uy0, uv_w, uv_h, u10, v10);
+        read_nv12_uv(uv_plane, uv_pitch, ux0, uy0 + 1, uv_w, uv_h, u01, v01);
+        read_nv12_uv(uv_plane, uv_pitch, ux0 + 1, uy0 + 1, uv_w, uv_h, u11, v11);
+    }
+    float u_top = u00 + (u10 - u00) * ufx;
+    float u_bot = u01 + (u11 - u01) * ufx;
+    u_raw = u_top + (u_bot - u_top) * ufy;
+
+    float v_top = v00 + (v10 - v00) * ufx;
+    float v_bot = v01 + (v11 - v01) * ufx;
+    v_raw = v_top + (v_bot - v_top) * ufy;
+}
+
+__device__ __forceinline__ void sample_yuv_rgb(
+    const unsigned char* y_plane,
+    const unsigned char* uv_plane,
+    unsigned int y_pitch,
+    unsigned int uv_pitch,
+    unsigned int src_w,
+    unsigned int src_h,
+    unsigned int cx,
+    unsigned int cy,
+    unsigned int content_w,
+    unsigned int content_h,
+    int color_matrix,
+    int is_p016,
+    float& r,
+    float& g,
+    float& b
+) {
+    float scale_x = (float)src_w / (float)content_w;
+    float scale_y = (float)src_h / (float)content_h;
+
+    if (scale_x > 1.05f || scale_y > 1.05f) {
+        // Multi-tap area downsampling prevents moire/aliasing when target < source.
+        int taps_x = (int)(scale_x + 0.99f);
+        int taps_y = (int)(scale_y + 0.99f);
+        if (taps_x < 1) taps_x = 1;
+        if (taps_y < 1) taps_y = 1;
+        if (taps_x > 8) taps_x = 8;
+        if (taps_y > 8) taps_y = 8;
+
+        float x_start = (float)cx * scale_x;
+        float y_start = (float)cy * scale_y;
+        float step_x = scale_x / (float)taps_x;
+        float step_y = scale_y / (float)taps_y;
+
+        float sum_y = 0.0f;
+        float sum_u = 0.0f;
+        float sum_v = 0.0f;
+        float inv_n = 1.0f / (float)(taps_x * taps_y);
+        for (int ty = 0; ty < taps_y; ++ty) {
+            float ly = y_start + ((float)ty + 0.5f) * step_y - 0.5f;
+            for (int tx = 0; tx < taps_x; ++tx) {
+                float lx = x_start + ((float)tx + 0.5f) * step_x - 0.5f;
+                float yr, ur, vr;
+                sample_yuv_bilinear_raw(
+                    y_plane, uv_plane, y_pitch, uv_pitch,
+                    src_w, src_h, lx, ly, is_p016, yr, ur, vr
+                );
+                sum_y += yr;
+                sum_u += ur;
+                sum_v += vr;
+            }
+        }
+        float yn = normalize_luma(sum_y * inv_n, color_matrix, is_p016);
+        float cb, cr;
+        normalize_chroma(sum_u * inv_n, sum_v * inv_n, color_matrix, is_p016, cb, cr);
+        yuv_to_rgb(yn, cb, cr, color_matrix, r, g, b);
+        return;
+    }
+
+    float y_raw;
+    if (content_w == src_w && content_h == src_h) {
+        y_raw = is_p016
+            ? read_p016_y(y_plane, y_pitch, (int)cx, (int)cy, (int)src_w, (int)src_h)
+            : read_nv12_y(y_plane, y_pitch, (int)cx, (int)cy, (int)src_w, (int)src_h);
+    } else {
+        float sx = ((float)cx + 0.5f) * scale_x - 0.5f;
+        float sy = ((float)cy + 0.5f) * scale_y - 0.5f;
+        int x0 = dev_floor_i(sx);
+        int y0 = dev_floor_i(sy);
+        float fx = sx - (float)x0;
+        float fy = sy - (float)y0;
+        float y00, y10, y01, y11;
+        if (is_p016) {
+            y00 = read_p016_y(y_plane, y_pitch, x0, y0, (int)src_w, (int)src_h);
+            y10 = read_p016_y(y_plane, y_pitch, x0 + 1, y0, (int)src_w, (int)src_h);
+            y01 = read_p016_y(y_plane, y_pitch, x0, y0 + 1, (int)src_w, (int)src_h);
+            y11 = read_p016_y(y_plane, y_pitch, x0 + 1, y0 + 1, (int)src_w, (int)src_h);
+        } else {
+            y00 = read_nv12_y(y_plane, y_pitch, x0, y0, (int)src_w, (int)src_h);
+            y10 = read_nv12_y(y_plane, y_pitch, x0 + 1, y0, (int)src_w, (int)src_h);
+            y01 = read_nv12_y(y_plane, y_pitch, x0, y0 + 1, (int)src_w, (int)src_h);
+            y11 = read_nv12_y(y_plane, y_pitch, x0 + 1, y0 + 1, (int)src_w, (int)src_h);
+        }
+        float top = y00 + (y10 - y00) * fx;
+        float bot = y01 + (y11 - y01) * fx;
+        y_raw = top + (bot - top) * fy;
+    }
+
+    int uv_w = (int)((src_w + 1u) >> 1);
+    int uv_h = (int)((src_h + 1u) >> 1);
+    float ux = ((float)cx + 0.5f) * (0.5f * scale_x) - 0.5f;
+    float uy = ((float)cy + 0.5f) * (0.5f * scale_y) - 0.5f;
+    int ux0 = dev_floor_i(ux);
+    int uy0 = dev_floor_i(uy);
+    float ufx = ux - (float)ux0;
+    float ufy = uy - (float)uy0;
+
+    float u00, v00, u10, v10, u01, v01, u11, v11;
+    if (is_p016) {
+        read_p016_uv(uv_plane, uv_pitch, ux0, uy0, uv_w, uv_h, u00, v00);
+        read_p016_uv(uv_plane, uv_pitch, ux0 + 1, uy0, uv_w, uv_h, u10, v10);
+        read_p016_uv(uv_plane, uv_pitch, ux0, uy0 + 1, uv_w, uv_h, u01, v01);
+        read_p016_uv(uv_plane, uv_pitch, ux0 + 1, uy0 + 1, uv_w, uv_h, u11, v11);
+    } else {
+        read_nv12_uv(uv_plane, uv_pitch, ux0, uy0, uv_w, uv_h, u00, v00);
+        read_nv12_uv(uv_plane, uv_pitch, ux0 + 1, uy0, uv_w, uv_h, u10, v10);
+        read_nv12_uv(uv_plane, uv_pitch, ux0, uy0 + 1, uv_w, uv_h, u01, v01);
+        read_nv12_uv(uv_plane, uv_pitch, ux0 + 1, uy0 + 1, uv_w, uv_h, u11, v11);
+    }
+
+    float u_top = u00 + (u10 - u00) * ufx;
+    float u_bot = u01 + (u11 - u01) * ufx;
+    float u_raw = u_top + (u_bot - u_top) * ufy;
+
+    float v_top = v00 + (v10 - v00) * ufx;
+    float v_bot = v01 + (v11 - v01) * ufx;
+    float v_raw = v_top + (v_bot - v_top) * ufy;
+
+    float yn = normalize_luma(y_raw, color_matrix, is_p016);
+    float cb, cr;
+    normalize_chroma(u_raw, v_raw, color_matrix, is_p016, cb, cr);
+    yuv_to_rgb(yn, cb, cr, color_matrix, r, g, b);
+}
+
 __device__ __forceinline__ void sample_nv12_rgb(
     const unsigned char* y_plane,
     const unsigned char* uv_plane,
@@ -205,52 +520,11 @@ __device__ __forceinline__ void sample_nv12_rgb(
     float& g,
     float& b
 ) {
-    float y_raw;
-    if (content_w == src_w && content_h == src_h) {
-        y_raw = read_nv12_y(y_plane, y_pitch, (int)cx, (int)cy, (int)src_w, (int)src_h);
-    } else {
-        float sx = ((float)cx + 0.5f) * ((float)src_w / (float)content_w) - 0.5f;
-        float sy = ((float)cy + 0.5f) * ((float)src_h / (float)content_h) - 0.5f;
-        int x0 = dev_floor_i(sx);
-        int y0 = dev_floor_i(sy);
-        float fx = sx - (float)x0;
-        float fy = sy - (float)y0;
-        float y00 = read_nv12_y(y_plane, y_pitch, x0, y0, (int)src_w, (int)src_h);
-        float y10 = read_nv12_y(y_plane, y_pitch, x0 + 1, y0, (int)src_w, (int)src_h);
-        float y01 = read_nv12_y(y_plane, y_pitch, x0, y0 + 1, (int)src_w, (int)src_h);
-        float y11 = read_nv12_y(y_plane, y_pitch, x0 + 1, y0 + 1, (int)src_w, (int)src_h);
-        float top = y00 + (y10 - y00) * fx;
-        float bot = y01 + (y11 - y01) * fx;
-        y_raw = top + (bot - top) * fy;
-    }
-
-    int uv_w = (int)((src_w + 1u) >> 1);
-    int uv_h = (int)((src_h + 1u) >> 1);
-    float ux = ((float)cx + 0.5f) * ((float)uv_w / (float)content_w) - 0.5f;
-    float uy = ((float)cy + 0.5f) * ((float)uv_h / (float)content_h) - 0.5f;
-    int ux0 = dev_floor_i(ux);
-    int uy0 = dev_floor_i(uy);
-    float ufx = ux - (float)ux0;
-    float ufy = uy - (float)uy0;
-
-    float u00, v00, u10, v10, u01, v01, u11, v11;
-    read_nv12_uv(uv_plane, uv_pitch, ux0, uy0, uv_w, uv_h, u00, v00);
-    read_nv12_uv(uv_plane, uv_pitch, ux0 + 1, uy0, uv_w, uv_h, u10, v10);
-    read_nv12_uv(uv_plane, uv_pitch, ux0, uy0 + 1, uv_w, uv_h, u01, v01);
-    read_nv12_uv(uv_plane, uv_pitch, ux0 + 1, uy0 + 1, uv_w, uv_h, u11, v11);
-
-    float u_top = u00 + (u10 - u00) * ufx;
-    float u_bot = u01 + (u11 - u01) * ufx;
-    float u_raw = u_top + (u_bot - u_top) * ufy;
-
-    float v_top = v00 + (v10 - v00) * ufx;
-    float v_bot = v01 + (v11 - v01) * ufx;
-    float v_raw = v_top + (v_bot - v_top) * ufy;
-
-    float yn = normalize_luma(y_raw, color_matrix, 0);
-    float cb, cr;
-    normalize_chroma(u_raw, v_raw, color_matrix, 0, cb, cr);
-    yuv_to_rgb(yn, cb, cr, color_matrix, r, g, b);
+    sample_yuv_rgb(
+        y_plane, uv_plane, y_pitch, uv_pitch,
+        src_w, src_h, cx, cy, content_w, content_h, color_matrix, 0,
+        r, g, b
+    );
 }
 
 __device__ __forceinline__ void sample_p016_rgb(
@@ -269,52 +543,11 @@ __device__ __forceinline__ void sample_p016_rgb(
     float& g,
     float& b
 ) {
-    float y_raw;
-    if (content_w == src_w && content_h == src_h) {
-        y_raw = read_p016_y(y_plane, y_pitch, (int)cx, (int)cy, (int)src_w, (int)src_h);
-    } else {
-        float sx = ((float)cx + 0.5f) * ((float)src_w / (float)content_w) - 0.5f;
-        float sy = ((float)cy + 0.5f) * ((float)src_h / (float)content_h) - 0.5f;
-        int x0 = dev_floor_i(sx);
-        int y0 = dev_floor_i(sy);
-        float fx = sx - (float)x0;
-        float fy = sy - (float)y0;
-        float y00 = read_p016_y(y_plane, y_pitch, x0, y0, (int)src_w, (int)src_h);
-        float y10 = read_p016_y(y_plane, y_pitch, x0 + 1, y0, (int)src_w, (int)src_h);
-        float y01 = read_p016_y(y_plane, y_pitch, x0, y0 + 1, (int)src_w, (int)src_h);
-        float y11 = read_p016_y(y_plane, y_pitch, x0 + 1, y0 + 1, (int)src_w, (int)src_h);
-        float top = y00 + (y10 - y00) * fx;
-        float bot = y01 + (y11 - y01) * fx;
-        y_raw = top + (bot - top) * fy;
-    }
-
-    int uv_w = (int)((src_w + 1u) >> 1);
-    int uv_h = (int)((src_h + 1u) >> 1);
-    float ux = ((float)cx + 0.5f) * ((float)uv_w / (float)content_w) - 0.5f;
-    float uy = ((float)cy + 0.5f) * ((float)uv_h / (float)content_h) - 0.5f;
-    int ux0 = dev_floor_i(ux);
-    int uy0 = dev_floor_i(uy);
-    float ufx = ux - (float)ux0;
-    float ufy = uy - (float)uy0;
-
-    float u00, v00, u10, v10, u01, v01, u11, v11;
-    read_p016_uv(uv_plane, uv_pitch, ux0, uy0, uv_w, uv_h, u00, v00);
-    read_p016_uv(uv_plane, uv_pitch, ux0 + 1, uy0, uv_w, uv_h, u10, v10);
-    read_p016_uv(uv_plane, uv_pitch, ux0, uy0 + 1, uv_w, uv_h, u01, v01);
-    read_p016_uv(uv_plane, uv_pitch, ux0 + 1, uy0 + 1, uv_w, uv_h, u11, v11);
-
-    float u_top = u00 + (u10 - u00) * ufx;
-    float u_bot = u01 + (u11 - u01) * ufx;
-    float u_raw = u_top + (u_bot - u_top) * ufy;
-
-    float v_top = v00 + (v10 - v00) * ufx;
-    float v_bot = v01 + (v11 - v01) * ufx;
-    float v_raw = v_top + (v_bot - v_top) * ufy;
-
-    float yn = normalize_luma(y_raw, color_matrix, 1);
-    float cb, cr;
-    normalize_chroma(u_raw, v_raw, color_matrix, 1, cb, cr);
-    yuv_to_rgb(yn, cb, cr, color_matrix, r, g, b);
+    sample_yuv_rgb(
+        y_plane, uv_plane, y_pitch, uv_pitch,
+        src_w, src_h, cx, cy, content_w, content_h, color_matrix, 1,
+        r, g, b
+    );
 }
 
 __device__ __forceinline__ void write_rgba8_pixel(
@@ -605,8 +838,8 @@ extern "C" __global__ void p016_to_rgba8(
 }
 
 // Split-screen comparison convention:
-//   - Left side (`dx < split_x`): original decoded NV12/P016 bilinear-sampled to `(out_w, out_h)`
-//   - Right side (`dx >= split_x`): enhanced NCHW tensor cropped to `(out_w, out_h)`
+//   - Left side (`dx < split_x`): enhanced NCHW tensor cropped to `(out_w, out_h)`
+//   - Right side (`dx >= split_x`): original decoded NV12/P016 sampled to `(out_w, out_h)`
 //   - Crisp 2px pure white divider line at `dx == split_x - 1 || dx == split_x` when `0 < split_x < out_w`.
 extern "C" __global__ void compare_split_nchw_f32_rgba8(
     const unsigned char* y_plane,
@@ -755,8 +988,21 @@ extern "C" __global__ void cuda_anime_sharpen_2x_rgba8(
     unsigned int dy = blockIdx.y * blockDim.y + threadIdx.y;
     if (dx >= out_w || dy >= out_h) return;
 
-    float sx = ((float)dx + 0.5f) * ((float)src_w / (float)out_w) - 0.5f;
-    float sy = ((float)dy + 0.5f) * ((float)src_h / (float)out_h) - 0.5f;
+    float scale_x = (float)src_w / (float)out_w;
+    float scale_y = (float)src_h / (float)out_h;
+    if (scale_x > 1.05f || scale_y > 1.05f) {
+        float r, g, b;
+        sample_yuv_rgb(
+            y_plane, uv_plane, y_pitch, uv_pitch,
+            src_w, src_h, dx, dy, out_w, out_h, color_matrix, is_p016,
+            r, g, b
+        );
+        write_rgba8_pixel(dst_rgba, dst_pitch, dx, dy, r, g, b);
+        return;
+    }
+
+    float sx = ((float)dx + 0.5f) * scale_x - 0.5f;
+    float sy = ((float)dy + 0.5f) * scale_y - 0.5f;
     int ix = dev_floor_i(sx);
     int iy = dev_floor_i(sy);
     float tx = sx - (float)ix;
@@ -811,8 +1057,8 @@ extern "C" __global__ void cuda_anime_sharpen_2x_rgba8(
 
     int uv_w = (int)((src_w + 1u) >> 1);
     int uv_h = (int)((src_h + 1u) >> 1);
-    float ux = ((float)dx + 0.5f) * ((float)uv_w / (float)out_w) - 0.5f;
-    float uy = ((float)dy + 0.5f) * ((float)uv_h / (float)out_h) - 0.5f;
+    float ux = ((float)dx + 0.5f) * (0.5f * scale_x) - 0.5f;
+    float uy = ((float)dy + 0.5f) * (0.5f * scale_y) - 0.5f;
     int ux0 = dev_floor_i(ux);
     int uy0 = dev_floor_i(uy);
     float ufx = ux - (float)ux0;
@@ -876,7 +1122,7 @@ extern "C" __global__ void gpu_frame_diff_reduce(
             float va = f16_to_f32(a16[idx]);
             float vb = f16_to_f32(b16[idx]);
             float diff = dev_fabs(va - vb) * 255.0f + 0.5f;
-            unsigned int q = (unsigned int)(diff > 255.0f ? 255.0f : diff);
+            unsigned int q = !(diff >= 0.0f) ? 255u : (unsigned int)(diff > 255.0f ? 255.0f : diff);
             if (q > local_max) local_max = q;
             local_sum += (unsigned long long)q;
         }
@@ -887,7 +1133,7 @@ extern "C" __global__ void gpu_frame_diff_reduce(
             float va = a32[idx];
             float vb = b32[idx];
             float diff = dev_fabs(va - vb) * 255.0f + 0.5f;
-            unsigned int q = (unsigned int)(diff > 255.0f ? 255.0f : diff);
+            unsigned int q = !(diff >= 0.0f) ? 255u : (unsigned int)(diff > 255.0f ? 255.0f : diff);
             if (q > local_max) local_max = q;
             local_sum += (unsigned long long)q;
         }
@@ -937,6 +1183,28 @@ __device__ __forceinline__ float read_nchw_channel(
     }
 }
 
+__device__ __forceinline__ float read_nchw_bilinear(
+    const void* src_nchw,
+    int is_f16,
+    unsigned int plane_stride,
+    unsigned int tensor_w,
+    int ch_idx,
+    int x0,
+    int y0,
+    float fx,
+    float fy,
+    int content_w,
+    int content_h
+) {
+    float v00 = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, ch_idx, x0, y0, content_w, content_h);
+    float v10 = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, ch_idx, x0 + 1, y0, content_w, content_h);
+    float v01 = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, ch_idx, x0, y0 + 1, content_w, content_h);
+    float v11 = read_nchw_channel(src_nchw, is_f16, plane_stride, tensor_w, ch_idx, x0 + 1, y0 + 1, content_w, content_h);
+    float top = v00 + (v10 - v00) * fx;
+    float bot = v01 + (v11 - v01) * fx;
+    return top + (bot - top) * fy;
+}
+
 // High-quality arbitrary-scale NCHW (Fp16/Fp32) -> RGBA8 with Catmull-Rom 4x4 bicubic
 // resampling, anti-ring clamp, and optional adaptive anime luminance sharpening.
 extern "C" __global__ void nchw_resize_sharpen_rgba8(
@@ -974,8 +1242,48 @@ extern "C" __global__ void nchw_resize_sharpen_rgba8(
         return;
     }
 
-    float sx = ((float)dx + 0.5f) * ((float)content_w / (float)out_w) - 0.5f;
-    float sy = ((float)dy + 0.5f) * ((float)content_h / (float)out_h) - 0.5f;
+    float scale_x = (float)content_w / (float)out_w;
+    float scale_y = (float)content_h / (float)out_h;
+    if (scale_x > 1.05f || scale_y > 1.05f) {
+        // Multi-tap bilinear box downsampling (SSAA) prevents moire when downscaling SR output.
+        int taps_x = (int)(scale_x + 0.99f);
+        int taps_y = (int)(scale_y + 0.99f);
+        if (taps_x < 1) taps_x = 1;
+        if (taps_y < 1) taps_y = 1;
+        if (taps_x > 8) taps_x = 8;
+        if (taps_y > 8) taps_y = 8;
+        float x_start = (float)dx * scale_x;
+        float y_start = (float)dy * scale_y;
+        float step_x = scale_x / (float)taps_x;
+        float step_y = scale_y / (float)taps_y;
+        float sum_rgb[3] = { 0.0f, 0.0f, 0.0f };
+        int channels[3] = { r_ch, g_ch, b_ch };
+        float inv_n = 1.0f / (float)(taps_x * taps_y);
+        for (int ty_i = 0; ty_i < taps_y; ++ty_i) {
+            float sy_f = y_start + ((float)ty_i + 0.5f) * step_y - 0.5f;
+            int y0 = dev_floor_i(sy_f);
+            float fy = sy_f - (float)y0;
+            for (int tx_i = 0; tx_i < taps_x; ++tx_i) {
+                float sx_f = x_start + ((float)tx_i + 0.5f) * step_x - 0.5f;
+                int x0 = dev_floor_i(sx_f);
+                float fx = sx_f - (float)x0;
+                for (int c_i = 0; c_i < 3; ++c_i) {
+                    sum_rgb[c_i] += read_nchw_bilinear(
+                        src_nchw, is_f16, plane_stride, tensor_w, channels[c_i],
+                        x0, y0, fx, fy, cw, ch
+                    );
+                }
+            }
+        }
+        write_rgba8_pixel(
+            dst_rgba, dst_pitch, dx, dy,
+            sum_rgb[0] * inv_n, sum_rgb[1] * inv_n, sum_rgb[2] * inv_n
+        );
+        return;
+    }
+
+    float sx = ((float)dx + 0.5f) * scale_x - 0.5f;
+    float sy = ((float)dy + 0.5f) * scale_y - 0.5f;
     int ix = dev_floor_i(sx);
     int iy = dev_floor_i(sy);
     float tx = sx - (float)ix;

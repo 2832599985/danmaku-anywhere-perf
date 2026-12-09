@@ -285,7 +285,11 @@ pub fn run() {
             .resizable(true)
             .decorations(false)
             .shadow(false)
-            .transparent(true);
+            .transparent(true)
+            .theme(Some(tauri::Theme::Dark))
+            .additional_browser_args(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
+            );
             let window = builder.build().map_err(|e| e.to_string())?;
 
             configure_transparent_webview(&window)?;
@@ -380,6 +384,9 @@ pub fn run() {
                     }
                 }
                 WindowEvent::Destroyed => {
+                    if let Some(engines) = window.try_state::<subtitle::sidecar::Engines>() {
+                        engines.release(false);
+                    }
                     if let Some(engine) = window.try_state::<SharedEngine>() {
                         engine.shutdown();
                     }

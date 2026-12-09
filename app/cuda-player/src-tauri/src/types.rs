@@ -131,11 +131,20 @@ pub fn parse_launch_args<I: IntoIterator<Item = String>>(args: I, cwd: &Path) ->
         if arg.starts_with('-') {
             continue;
         }
-        if out.video_path.is_none() {
-            let trimmed = arg.trim();
-            if !trimmed.is_empty() {
-                out.video_path = Some(resolve_path(trimmed, cwd));
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ext = Path::new(trimmed)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("xml" | "json")) {
+            if out.danmaku_path.is_none() {
+                out.danmaku_path = Some(resolve_path(trimmed, cwd));
             }
+        } else if out.video_path.is_none() {
+            out.video_path = Some(resolve_path(trimmed, cwd));
         }
     }
 
@@ -263,5 +272,21 @@ mod tests {
         assert_eq!(c.video_path.as_deref(), Some(r"D:\videos\sub\test.mp4"));
         assert_eq!(c.danmaku_path.as_deref(), Some(r"D:\videos\sub\d.json"));
         assert!(c.muted);
+
+        let d = parse_launch_args(
+            [
+                "《魔法使借贷公司》第01集.mp4".into(),
+                "《魔法使借贷公司》第01集.xml".into(),
+            ],
+            cwd,
+        );
+        assert_eq!(
+            d.video_path.as_deref(),
+            Some(r"D:\videos\《魔法使借贷公司》第01集.mp4")
+        );
+        assert_eq!(
+            d.danmaku_path.as_deref(),
+            Some(r"D:\videos\《魔法使借贷公司》第01集.xml")
+        );
     }
 }

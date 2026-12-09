@@ -14,8 +14,9 @@ use symphonia_core::packet::PacketRef;
 use symphonia_core::units::{Duration as SymDuration, Timestamp as SymTimestamp};
 use symphonia_opus::OpusDecoder;
 
-use crate::demux::{AudioTrackInfo, DemuxPacket};
+use crate::demux::{AudioCodec, AudioTrackInfo, DemuxPacket};
 use crate::error::{NvdecError, Result};
+use crate::mf_audio::MfDolbyDecoder;
 
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
@@ -74,14 +75,29 @@ impl DecodedAudio {
     }
 }
 
+enum DecoderBackend {
+    Symphonia(Box<dyn AudioDecoder>),
+    MediaFoundation(MfDolbyDecoder),
+}
+
 pub struct AudioPacketDecoder {
-    decoder: Box<dyn AudioDecoder>,
+    backend: DecoderBackend,
     sample_rate: u32,
     channels: u16,
 }
 
 impl AudioPacketDecoder {
     pub fn new(track: &AudioTrackInfo) -> Result<Self> {
+        if matches!(track.codec, AudioCodec::Ac3 | AudioCodec::Eac3) {
+            let mf = MfDolbyDecoder::new(track)?;
+            let sample_rate = mf.sample_rate();
+            let channels = mf.channels();
+            return Ok(Self {
+                backend: DecoderBackend::MediaFoundation(mf),
+                sample_rate,
+                channels,
+            });
+        }
         let params = track.to_symphonia_params();
         Self::from_params(&params)
     }
@@ -105,7 +121,7 @@ impl AudioPacketDecoder {
             .unwrap_or(2);
 
         Ok(Self {
-            decoder,
+            backend: DecoderBackend::Symphonia(decoder),
             sample_rate,
             channels,
         })
@@ -120,18 +136,33 @@ impl AudioPacketDecoder {
     }
 
     pub fn reset(&mut self) {
-        self.decoder.reset();
+        match &mut self.backend {
+            DecoderBackend::Symphonia(dec) => dec.reset(),
+            DecoderBackend::MediaFoundation(mf) => mf.reset(),
+        }
     }
 
     pub fn decode_packet(&mut self, packet: &DemuxPacket) -> Result<Option<DecodedAudio>> {
         if packet.data.is_empty() {
             return Ok(None);
         }
+        let decoder = match &mut self.backend {
+            DecoderBackend::MediaFoundation(mf) => {
+                let decoded = mf.decode_packet(packet)?;
+                if let Some(ref d) = decoded {
+                    self.sample_rate = d.sample_rate;
+                    self.channels = d.channels;
+                }
+                return Ok(decoded);
+            }
+            DecoderBackend::Symphonia(dec) => dec,
+        };
+
         let ts = packet.pts_us.max(0);
         let dur = packet.duration_us.max(0) as u64;
         let pkt_ref = PacketRef::new(0, SymTimestamp::from(ts), SymDuration::from(dur), &packet.data);
 
-        match self.decoder.decode_ref(&pkt_ref) {
+        match decoder.decode_ref(&pkt_ref) {
             Ok(decoded) => {
                 let frames = decoded.frames();
                 if frames == 0 {
@@ -158,7 +189,7 @@ impl AudioPacketDecoder {
                 Ok(None)
             }
             Err(SymphoniaError::ResetRequired) => {
-                self.decoder.reset();
+                decoder.reset();
                 Ok(None)
             }
             Err(err) => Err(NvdecError::Audio(format!("audio decode failed: {err}"))),
@@ -353,8 +384,8 @@ impl MasterClock {
             let since_cb = now
                 .saturating_duration_since(st.audio_callback_instant)
                 .as_secs_f64();
-            if since_cb <= 0.15 {
-                return st.audio_played_secs + since_cb.min(0.08) * rate64;
+            if since_cb <= 0.12 {
+                return st.audio_played_secs + since_cb * rate64;
             }
         }
         let elapsed = now.saturating_duration_since(st.anchor_instant).as_secs_f64();
@@ -405,6 +436,11 @@ struct AudioQueue {
     media_secs: f64,
     need_pts_anchor: bool,
     epoch: u64,
+    prev_tail_frame: Vec<f32>,
+    prev_rate: u32,
+    prev_channels: u16,
+    prev_end_secs: f64,
+    pending_carry: f64,
 }
 
 impl AudioQueue {
@@ -414,6 +450,11 @@ impl AudioQueue {
             media_secs: 0.0,
             need_pts_anchor: true,
             epoch: 0,
+            prev_tail_frame: Vec::new(),
+            prev_rate: 0,
+            prev_channels: 0,
+            prev_end_secs: 0.0,
+            pending_carry: 0.0,
         }
     }
 
@@ -432,6 +473,11 @@ impl AudioQueue {
         self.media_secs = new_pos_secs;
         self.need_pts_anchor = true;
         self.epoch = epoch;
+        self.prev_tail_frame.clear();
+        self.prev_rate = 0;
+        self.prev_channels = 0;
+        self.prev_end_secs = 0.0;
+        self.pending_carry = 0.0;
     }
 
     fn buffered_secs(&self) -> f64 {
@@ -442,6 +488,26 @@ impl AudioQueue {
                 rem / f64::from(c.audio.sample_rate.max(1))
             })
             .sum()
+    }
+
+    fn pop_finished_front(&mut self) {
+        let Some(done) = self.chunks.pop_front() else {
+            return;
+        };
+        let src_rate = f64::from(done.audio.sample_rate.max(1));
+        let overshoot = (done.read_pos - done.audio.frames as f64).max(0.0);
+        let ch = usize::from(done.audio.channels.max(1));
+        let last_start = (done.audio.frames - 1) * ch;
+        self.prev_tail_frame.clear();
+        if last_start + ch <= done.audio.samples_f32.len() {
+            self.prev_tail_frame
+                .extend_from_slice(&done.audio.samples_f32[last_start..last_start + ch]);
+        }
+        self.prev_rate = done.audio.sample_rate;
+        self.prev_channels = done.audio.channels;
+        self.prev_end_secs =
+            (done.audio.pts_us as f64) / 1_000_000.0 + (done.audio.frames as f64) / src_rate;
+        self.pending_carry = overshoot;
     }
 
     /// Renders `out_frames` interleaved `f32` samples at `(dst_rate, dst_channels)` with `rate`
@@ -457,70 +523,161 @@ impl AudioQueue {
         let dst_ch = usize::from(dst_channels.max(1));
         let out_frames = dst.len() / dst_ch;
         let mut first_media_secs: Option<f64> = None;
+        let dst_dt_secs = f64::from(rate) / f64::from(dst_rate.max(1));
 
         for frame_idx in 0..out_frames {
             let out_base = frame_idx * dst_ch;
             loop {
-                let Some(front) = self.chunks.front() else {
-                    for s in &mut dst[out_base..out_base + dst_ch] {
-                        *s = 0.0;
+                let action = {
+                    let Some(front) = self.chunks.front() else {
+                        for s in &mut dst[out_base..out_base + dst_ch] {
+                            *s = 0.0;
+                        }
+                        break;
+                    };
+                    if front.read_pos >= front.audio.frames as f64 {
+                        0u8 // finished normally
+                    } else if !self.need_pts_anchor {
+                        let chunk_end = (front.audio.pts_us as f64) / 1_000_000.0
+                            + (front.audio.frames as f64)
+                                / f64::from(front.audio.sample_rate.max(1));
+                        if chunk_end <= self.media_secs - 0.045 {
+                            1u8 // completely stale behind media clock
+                        } else {
+                            2u8 // usable
+                        }
+                    } else {
+                        2u8
                     }
-                    break;
                 };
-                if front.read_pos < front.audio.frames as f64 {
-                    break;
-                }
-                self.chunks.pop_front();
-                if self.chunks.is_empty() {
-                    for s in &mut dst[out_base..out_base + dst_ch] {
-                        *s = 0.0;
+                match action {
+                    0 => self.pop_finished_front(),
+                    1 => {
+                        self.chunks.pop_front();
+                        self.prev_tail_frame.clear();
+                        self.pending_carry = 0.0;
                     }
-                    break;
+                    _ => break,
                 }
             }
 
-            let Some(front) = self.chunks.front_mut() else {
+            if self.chunks.is_empty() {
+                for s in &mut dst[out_base..out_base + dst_ch] {
+                    *s = 0.0;
+                }
                 continue;
+            }
+
+            // Apply fractional sample phase carry onto newly popped contiguous chunk.
+            if self.pending_carry > 0.0 && self.chunks.front().is_some_and(|c| c.read_pos == 0.0) {
+                let carry = std::mem::take(&mut self.pending_carry);
+                let front = self.chunks.front_mut().unwrap();
+                let chunk_pts = (front.audio.pts_us as f64) / 1_000_000.0;
+                if (chunk_pts - self.prev_end_secs).abs() <= 0.005 {
+                    let rate_scale = if self.prev_rate > 0 {
+                        f64::from(front.audio.sample_rate) / f64::from(self.prev_rate)
+                    } else {
+                        1.0
+                    };
+                    let carried = carry * rate_scale;
+                    if carried < front.audio.frames as f64 {
+                        front.read_pos = carried;
+                    }
+                }
+            } else {
+                self.pending_carry = 0.0;
+            }
+
+            let chunk_pts_secs = {
+                let front = self.chunks.front().unwrap();
+                (front.audio.pts_us as f64) / 1_000_000.0
+            };
+            let src_rate = {
+                let front = self.chunks.front().unwrap();
+                f64::from(front.audio.sample_rate.max(1))
+            };
+            let pos_in_chunk_secs = {
+                let front = self.chunks.front().unwrap();
+                chunk_pts_secs + front.read_pos / src_rate
             };
 
-            let chunk_pts_secs = (front.audio.pts_us as f64) / 1_000_000.0;
-            let src_rate = f64::from(front.audio.sample_rate.max(1));
-            let pos_in_chunk_secs = chunk_pts_secs + front.read_pos / src_rate;
-            if self.need_pts_anchor || (pos_in_chunk_secs - self.media_secs).abs() > 0.004 {
-                self.media_secs = pos_in_chunk_secs;
+            // If audio track starts strictly later than current media time (delayed audio track or gap),
+            // emit silence smoothly while advancing media_secs until audio catches up.
+            if pos_in_chunk_secs > self.media_secs + 0.045 {
+                if first_media_secs.is_none() {
+                    first_media_secs = Some(self.media_secs);
+                }
+                for s in &mut dst[out_base..out_base + dst_ch] {
+                    *s = 0.0;
+                }
+                self.need_pts_anchor = false;
+                self.media_secs += dst_dt_secs;
+                continue;
+            }
+
+            if self.need_pts_anchor || (pos_in_chunk_secs - self.media_secs).abs() > 0.020 {
+                // Only adjust media_secs if chunk differs beyond tolerance (or initial anchor)
+                if self.need_pts_anchor || pos_in_chunk_secs > self.media_secs + 0.020 {
+                    self.media_secs = pos_in_chunk_secs;
+                } else if pos_in_chunk_secs < self.media_secs - 0.020 {
+                    // Gently skip forward inside chunk rather than jumping clock backward!
+                    let skip_frames = (self.media_secs - pos_in_chunk_secs) * src_rate;
+                    let front = self.chunks.front_mut().unwrap();
+                    front.read_pos += skip_frames;
+                }
                 self.need_pts_anchor = false;
             }
             if first_media_secs.is_none() {
                 first_media_secs = Some(self.media_secs);
             }
 
+            let step = (src_rate * f64::from(rate)) / f64::from(dst_rate.max(1));
+
             if gain <= 0.0 {
                 for s in &mut dst[out_base..out_base + dst_ch] {
                     *s = 0.0;
                 }
             } else {
-                let src_ch = usize::from(front.audio.channels.max(1));
-                let i0 = (front.read_pos as usize).min(front.audio.frames - 1);
-                let i1 = (i0 + 1).min(front.audio.frames - 1);
-                let frac = (front.read_pos - (i0 as f64)) as f32;
+                let front = self.chunks.front().unwrap();
+                let next_first_frame = self.chunks.get(1).and_then(|next| {
+                    let next_pts = (next.audio.pts_us as f64) / 1_000_000.0;
+                    let cur_end = chunk_pts_secs + (front.audio.frames as f64) / src_rate;
+                    if next.audio.channels == front.audio.channels
+                        && (next_pts - cur_end).abs() <= 0.005
+                        && next.audio.samples_f32.len() >= usize::from(next.audio.channels)
+                    {
+                        Some(&next.audio.samples_f32[..usize::from(next.audio.channels)])
+                    } else {
+                        None
+                    }
+                });
+                let prev_tail = if self.prev_channels == front.audio.channels
+                    && !self.prev_tail_frame.is_empty()
+                    && (chunk_pts_secs - self.prev_end_secs).abs() <= 0.005
+                {
+                    Some(self.prev_tail_frame.as_slice())
+                } else {
+                    None
+                };
 
-                for ch in 0..dst_ch {
-                    let sample = sample_channel_adapted(
-                        &front.audio.samples_f32,
-                        src_ch,
-                        dst_ch,
-                        i0,
-                        i1,
-                        frac,
-                        ch,
-                    );
-                    dst[out_base + ch] = sample * gain;
-                }
+                resample_and_mix_frame(
+                    &front.audio.samples_f32,
+                    front.audio.frames,
+                    usize::from(front.audio.channels.max(1)),
+                    front.read_pos,
+                    step,
+                    prev_tail,
+                    next_first_frame,
+                    &mut dst[out_base..out_base + dst_ch],
+                    dst_ch,
+                    gain,
+                );
             }
 
-            let step = (src_rate * f64::from(rate)) / f64::from(dst_rate.max(1));
-            front.read_pos += step;
-            self.media_secs += f64::from(rate) / f64::from(dst_rate.max(1));
+            if let Some(front) = self.chunks.front_mut() {
+                front.read_pos += step;
+            }
+            self.media_secs += dst_dt_secs;
         }
 
         first_media_secs
@@ -528,34 +685,189 @@ impl AudioQueue {
 }
 
 #[inline]
-fn sample_channel_adapted(
+fn read_src_sample(
     samples: &[f32],
+    frames: usize,
     src_ch: usize,
-    dst_ch: usize,
-    i0: usize,
-    i1: usize,
-    frac: f32,
-    dst_c: usize,
+    idx: isize,
+    ch: usize,
+    prev_tail: Option<&[f32]>,
+    next_first: Option<&[f32]>,
 ) -> f32 {
-    let lerp = |c: usize| -> f32 {
-        let s0 = samples[i0 * src_ch + c];
-        let s1 = samples[i1 * src_ch + c];
-        s0 + (s1 - s0) * frac
-    };
-    if src_ch == dst_ch {
-        lerp(dst_c)
-    } else if src_ch == 1 {
-        lerp(0)
-    } else if dst_ch == 1 {
-        let mut sum = 0.0f32;
-        for c in 0..src_ch {
-            sum += lerp(c);
+    if idx < 0 {
+        if idx == -1 {
+            if let Some(tail) = prev_tail {
+                return tail[ch];
+            }
         }
-        sum / (src_ch as f32)
-    } else if dst_c < src_ch {
-        lerp(dst_c)
+        return samples[ch];
+    }
+    let u = idx as usize;
+    if u >= frames {
+        if u == frames {
+            if let Some(next) = next_first {
+                return next[ch];
+            }
+        }
+        return samples[(frames - 1) * src_ch + ch];
+    }
+    samples[u * src_ch + ch]
+}
+
+#[inline]
+fn catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let w0 = -0.5 * t + t2 - 0.5 * t3;
+    let w1 = 1.0 - 2.5 * t2 + 1.5 * t3;
+    let w2 = 0.5 * t + 2.0 * t2 - 1.5 * t3;
+    let w3 = -0.5 * t2 + 0.5 * t3;
+    w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resample_and_mix_frame(
+    samples: &[f32],
+    frames: usize,
+    src_ch: usize,
+    read_pos: f64,
+    step: f64,
+    prev_tail: Option<&[f32]>,
+    next_first: Option<&[f32]>,
+    dst_frame: &mut [f32],
+    dst_ch: usize,
+    gain: f32,
+) {
+    let mut mixed_src = [0.0f32; 16];
+    let ch_used = src_ch.min(mixed_src.len());
+
+    if step > 1.05 {
+        // Anti-aliased multi-tap box/tent decimation when downsampling (e.g. 96kHz -> 48kHz or 2x..4x speed).
+        let taps = (step.ceil() as usize).clamp(2, 8);
+        let half_w = 0.5 * step;
+        let sub_step = step / (taps as f64);
+        let inv_taps = 1.0f32 / (taps as f32);
+        for c in 0..ch_used {
+            let mut acc = 0.0f32;
+            for t in 0..taps {
+                let p = (read_pos - half_w + ((t as f64) + 0.5) * sub_step).max(0.0);
+                let i0 = (p.floor() as isize).clamp(0, (frames - 1) as isize);
+                let i1 = i0 + 1;
+                let frac = (p - (i0 as f64)) as f32;
+                let s0 = read_src_sample(samples, frames, src_ch, i0, c, prev_tail, next_first);
+                let s1 = read_src_sample(samples, frames, src_ch, i1, c, prev_tail, next_first);
+                acc += s0 + (s1 - s0) * frac;
+            }
+            mixed_src[c] = acc * inv_taps;
+        }
     } else {
-        0.0
+        // 4-tap Catmull-Rom cubic interpolation for high-fidelity 44.1k->48k & 0.25x-1x playback.
+        let i0 = (read_pos.floor() as isize).clamp(0, (frames - 1) as isize);
+        let frac = (read_pos - (i0 as f64)).clamp(0.0, 1.0) as f32;
+        for c in 0..ch_used {
+            let p0 = read_src_sample(samples, frames, src_ch, i0 - 1, c, prev_tail, next_first);
+            let p1 = read_src_sample(samples, frames, src_ch, i0, c, prev_tail, next_first);
+            let p2 = read_src_sample(samples, frames, src_ch, i0 + 1, c, prev_tail, next_first);
+            let p3 = read_src_sample(samples, frames, src_ch, i0 + 2, c, prev_tail, next_first);
+            mixed_src[c] = catmull_rom_f32(p0, p1, p2, p3, frac).clamp(-1.5, 1.5);
+        }
+    }
+
+    if src_ch == dst_ch {
+        for c in 0..dst_ch {
+            let v = if c < ch_used { mixed_src[c] } else { 0.0 };
+            dst_frame[c] = v * gain;
+        }
+        return;
+    }
+
+    if src_ch == 1 {
+        let m = mixed_src[0] * gain;
+        dst_frame[..dst_ch].fill(m);
+        return;
+    }
+
+    if dst_ch == 1 {
+        let (l, r) = downmix_to_stereo(&mixed_src[..ch_used]);
+        dst_frame[0] = 0.5 * (l + r) * gain;
+        return;
+    }
+
+    if dst_ch == 2 {
+        let (l, r) = downmix_to_stereo(&mixed_src[..ch_used]);
+        dst_frame[0] = (l * gain).clamp(-1.0, 1.0);
+        dst_frame[1] = (r * gain).clamp(-1.0, 1.0);
+        return;
+    }
+
+    for (c, out) in dst_frame.iter_mut().enumerate() {
+        *out = if c < ch_used { mixed_src[c] * gain } else { 0.0 };
+    }
+}
+
+/// ITU-R BS.775 / ATSC multi-channel -> stereo downmix assuming WAVE/Symphonia canonical channel order:
+/// 3ch: FL, FR, FC
+/// 4ch: FL, FR, RL, RR
+/// 5ch: FL, FR, FC, RL, RR
+/// 5.1 (6ch): FL, FR, FC, LFE, RL, RR
+/// 6.1 (7ch): FL, FR, FC, LFE, RC, SL, SR
+/// 7.1 (8ch): FL, FR, FC, LFE, RL, RR, SL, SR
+#[inline]
+fn downmix_to_stereo(src: &[f32]) -> (f32, f32) {
+    const SQRT1_2: f32 = 0.70710677;
+    match src.len() {
+        0 => (0.0, 0.0),
+        1 => (src[0], src[0]),
+        2 => (src[0], src[1]),
+        3 => {
+            // FL, FR, FC
+            let c = SQRT1_2 * src[2];
+            let norm = 1.0 / (1.0 + SQRT1_2);
+            ((src[0] + c) * norm, (src[1] + c) * norm)
+        }
+        4 => {
+            // FL, FR, RL, RR
+            let norm = 1.0 / (1.0 + SQRT1_2);
+            (
+                (src[0] + SQRT1_2 * src[2]) * norm,
+                (src[1] + SQRT1_2 * src[3]) * norm,
+            )
+        }
+        5 => {
+            // FL, FR, FC, RL, RR
+            let c = SQRT1_2 * src[2];
+            let norm = 1.0 / (1.0 + 2.0 * SQRT1_2);
+            (
+                (src[0] + c + SQRT1_2 * src[3]) * norm,
+                (src[1] + c + SQRT1_2 * src[4]) * norm,
+            )
+        }
+        6 => {
+            // FL, FR, FC, LFE, RL, RR
+            let c = SQRT1_2 * src[2] + 0.25 * src[3];
+            let norm = 1.0 / (1.0 + 2.0 * SQRT1_2 + 0.25);
+            (
+                (src[0] + c + SQRT1_2 * src[4]) * norm,
+                (src[1] + c + SQRT1_2 * src[5]) * norm,
+            )
+        }
+        7 => {
+            // FL, FR, FC, LFE, RC, SL, SR
+            let c = SQRT1_2 * src[2] + 0.25 * src[3] + 0.5 * src[4];
+            let norm = 1.0 / (1.0 + 2.0 * SQRT1_2 + 0.75);
+            (
+                (src[0] + c + SQRT1_2 * src[5]) * norm,
+                (src[1] + c + SQRT1_2 * src[6]) * norm,
+            )
+        }
+        _ => {
+            // 7.1 (8ch+): FL, FR, FC, LFE, RL, RR, SL, SR
+            let c = SQRT1_2 * src[2] + 0.25 * src[3];
+            let sur_l = SQRT1_2 * (src[4] + src[6]);
+            let sur_r = SQRT1_2 * (src[5] + src[7]);
+            let norm = 1.0 / (1.0 + 3.0 * SQRT1_2 + 0.25);
+            ((src[0] + c + sur_l) * norm, (src[1] + c + sur_r) * norm)
+        }
     }
 }
 
@@ -566,6 +878,7 @@ pub struct AudioPlayer {
     device_sample_rate: Option<u32>,
     device_channels: Option<u16>,
     device_name: Option<String>,
+    disconnected: Arc<AtomicBool>,
 }
 
 fn env_flag_enabled(name: &str) -> bool {
@@ -595,12 +908,14 @@ impl AudioPlayer {
         let dst_channels = config.channels;
         let queue = Arc::new(Mutex::new(AudioQueue::new()));
 
+        let disconnected = Arc::new(AtomicBool::new(false));
         let stream = build_cpal_stream(
             &device,
             &config,
             sample_format,
             clock.clone(),
             Arc::clone(&queue),
+            Arc::clone(&disconnected),
             dst_rate,
             dst_channels,
         )?;
@@ -615,6 +930,7 @@ impl AudioPlayer {
             device_sample_rate: Some(dst_rate),
             device_channels: Some(dst_channels),
             device_name,
+            disconnected,
         })
     }
 
@@ -631,6 +947,7 @@ impl AudioPlayer {
                 device_sample_rate: None,
                 device_channels: None,
                 device_name: None,
+                disconnected: Arc::new(AtomicBool::new(false)),
             };
         }
         match Self::new(clock.clone()) {
@@ -644,13 +961,18 @@ impl AudioPlayer {
                     device_sample_rate: None,
                     device_channels: None,
                     device_name: None,
+                    disconnected: Arc::new(AtomicBool::new(false)),
                 }
             }
         }
     }
 
     pub fn has_hardware_output(&self) -> bool {
-        self._stream.is_some()
+        self._stream.is_some() && !self.disconnected.load(Ordering::Acquire)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
     }
 
     pub fn device_config(&self) -> Option<(u32, u16)> {
@@ -733,11 +1055,15 @@ fn build_cpal_stream(
     format: CpalSampleFormat,
     clock: MasterClock,
     queue: Arc<Mutex<AudioQueue>>,
+    disconnected: Arc<AtomicBool>,
     dst_rate: u32,
     dst_channels: u16,
 ) -> Result<Stream> {
-    let err_fn = |err| {
-        tracing::warn!(error = %err, "WASAPI audio stream error");
+    let clock_for_err = clock.clone();
+    let err_fn = move |err| {
+        disconnected.store(true, Ordering::Release);
+        clock_for_err.clear_audio_sync();
+        tracing::warn!(error = %err, "WASAPI audio stream error; switching to monotonic clock fallback");
     };
     let mut scratch_f32: Vec<f32> = Vec::new();
 
@@ -946,6 +1272,78 @@ mod tests {
         render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
         assert!(out.iter().all(|&s| s == 0.0 && !s.is_nan()));
         assert!(queue.lock().media_secs >= 0.019);
+    }
+
+    #[test]
+    fn downmix_51_and_71_preserves_center_dialogue_and_surrounds() {
+        let clock = MasterClock::new();
+        clock.play();
+        let queue = Mutex::new(AudioQueue::new());
+        // 5.1 frame: silent FL/FR, strong Center (ch2=0.8), Rear Left (ch4=0.4), Rear Right (ch5=0.2)
+        let mut s51 = vec![0.0f32; 6 * 64];
+        for f in 0..64 {
+            s51[f * 6 + 2] = 0.8;
+            s51[f * 6 + 4] = 0.4;
+            s51[f * 6 + 5] = 0.2;
+        }
+        queue.lock().push(DecodedAudio {
+            samples_f32: s51,
+            sample_rate: 48_000,
+            channels: 6,
+            pts_us: 0,
+            frames: 64,
+        });
+        let mut out = vec![0.0f32; 32 * 2];
+        render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
+        assert!(out[10] > 0.20 && out[10] <= 1.0, "5.1 L downmix lost center: {}", out[10]);
+        assert!(out[11] > 0.15 && out[10] > out[11], "5.1 R downmix unexpected: L={} R={}", out[10], out[11]);
+
+        // 7.1 frame with Side Left/Right (ch6/ch7) active
+        let mut s71 = vec![0.0f32; 8 * 64];
+        for f in 0..64 {
+            s71[f * 8 + 2] = 0.5;
+            s71[f * 8 + 6] = 0.6;
+        }
+        queue.lock().flush(0.0, clock.epoch());
+        queue.lock().push(DecodedAudio {
+            samples_f32: s71,
+            sample_rate: 48_000,
+            channels: 8,
+            pts_us: 0,
+            frames: 64,
+        });
+        render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
+        assert!(out[10] > out[11] + 0.05, "7.1 Side Left not mixed properly: L={} R={}", out[10], out[11]);
+    }
+
+    #[test]
+    fn resampler_preserves_continuity_across_chunks_and_late_audio_delay() {
+        let clock = MasterClock::new();
+        clock.play();
+        let queue = Mutex::new(AudioQueue::new());
+
+        // Delayed audio starting at +0.500s while playback starts at 0.000s:
+        // must output silence first and NOT snap clock forward to 0.500s.
+        queue.lock().flush(0.0, 0);
+        queue.lock().push(make_chunk(500_000, 48_000, 2, 1024, 0.6));
+        let mut out = vec![0.0f32; 480 * 2];
+        render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
+        assert!(out.iter().all(|&s| s == 0.0), "late audio played early instead of silence");
+        assert!(clock.position_secs() < 0.05, "clock snapped forward on delayed audio: {}", clock.position_secs());
+
+        // 44.1kHz -> 48kHz & 4x rate continuity across two contiguous chunks
+        clock.seek(0.0);
+        clock.set_rate(4.0);
+        let ep = clock.epoch();
+        queue.lock().flush(0.0, ep);
+        let c1 = make_chunk(0, 44_100, 2, 1024, 0.5);
+        let c2_pts = ((1024i128 * 1_000_000) / 44_100) as i64;
+        let c2 = make_chunk(c2_pts, 44_100, 2, 1024, 0.5);
+        queue.lock().push(c1);
+        queue.lock().push(c2);
+        render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
+        // Expected average ~ 0.5 across steady DC signal with zero click/dropouts at chunk join
+        assert!((out[out.len() - 2] - 0.5).abs() < 0.02, "sample dropout/drift at chunk join: {}", out[out.len() - 2]);
     }
 }
 
