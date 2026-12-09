@@ -1468,7 +1468,9 @@ impl Mp4Demuxer {
         self.video_discontinuity = true;
 
         if !self.audio_samples.is_empty() {
+            const MP4_AUDIO_PREROLL_US: i64 = 80_000;
             let audio_target = landed_pts_us.max(0);
+            let preroll_target = audio_target.saturating_sub(MP4_AUDIO_PREROLL_US);
             let last_end_us = self
                 .audio_samples
                 .last()
@@ -1479,7 +1481,7 @@ impl Mp4Demuxer {
             } else {
                 let idx = self
                     .audio_samples
-                    .partition_point(|s| s.pts_us <= audio_target)
+                    .partition_point(|s| s.pts_us <= preroll_target)
                     .saturating_sub(1);
                 self.audio_cursor = idx;
             }

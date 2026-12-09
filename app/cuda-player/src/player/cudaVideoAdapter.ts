@@ -58,6 +58,7 @@ export class CudaVideoAdapter extends EventTarget {
   private seekSeq = 0
   private seekInFlight = false
   private pendingSeekTarget: number | null = null
+  private activeSeekPromise: Promise<void> | null = null
   private openSeq = 0
 
   private nextRvfcId = 1
@@ -191,37 +192,42 @@ export class CudaVideoAdapter extends EventTarget {
     void this.flushSeekQueue()
   }
 
-  private async flushSeekQueue(): Promise<void> {
-    if (this.seekInFlight) return
+  private flushSeekQueue(): Promise<void> {
+    if (this.activeSeekPromise) return this.activeSeekPromise
     this.seekInFlight = true
-    try {
-      while (this.pendingSeekTarget !== null && !this.destroyed) {
-        const target = this.pendingSeekTarget
-        const seq = this.seekSeq
-        this.pendingSeekTarget = null
-        try {
-          const snap = await engineSeek(target)
-          if (this.seekSeq === seq) {
-            this._seeking = false
-            if (snap) {
-              this._baseTime = snap.currentTime
-              this._basePerf = performance.now()
-              this.applySnapshot(snap, false)
+    const run = (async () => {
+      try {
+        while (this.pendingSeekTarget !== null && !this.destroyed) {
+          const target = this.pendingSeekTarget
+          const seq = this.seekSeq
+          this.pendingSeekTarget = null
+          try {
+            const snap = await engineSeek(target)
+            if (this.seekSeq === seq) {
+              this._seeking = false
+              if (snap) {
+                this._baseTime = snap.currentTime
+                this._basePerf = performance.now()
+                this.applySnapshot(snap, false)
+              }
+              this.emit('seeked')
+              this.emit('timeupdate')
+              this.flushRvfc(performance.now())
             }
-            this.emit('seeked')
-            this.emit('timeupdate')
-            this.flushRvfc(performance.now())
-          }
-        } catch {
-          if (this.seekSeq === seq) {
-            this._seeking = false
-            this.emit('seeked')
+          } catch {
+            if (this.seekSeq === seq) {
+              this._seeking = false
+              this.emit('seeked')
+            }
           }
         }
+      } finally {
+        this.seekInFlight = false
+        this.activeSeekPromise = null
       }
-    } finally {
-      this.seekInFlight = false
-    }
+    })()
+    this.activeSeekPromise = run
+    return run
   }
 
   get volume(): number {
@@ -333,6 +339,19 @@ export class CudaVideoAdapter extends EventTarget {
     this.emit('playing')
     if (isTauriRuntime()) {
       try {
+        // Wait for any in-flight rewind/scrub seeks to settle so playback never
+        // starts briefly on stale pre-seek audio before the final seek lands.
+        while (this.activeSeekPromise) {
+          await this.activeSeekPromise
+          if (
+            seq !== this.playPauseSeq ||
+            this.destroyed ||
+            this.opening ||
+            this.closing
+          ) {
+            return
+          }
+        }
         const snap = await enginePlay()
         if (snap && seq === this.playPauseSeq && !this.opening) {
           this.applySnapshot(snap, false)

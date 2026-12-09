@@ -248,4 +248,91 @@ describe('CudaVideoAdapter', () => {
     expect(errorCount).toBe(1)
     adapter.destroy()
   })
+
+  it('serializes play() behind an in-flight seek and aborts if pause() supersedes it', async () => {
+    const adapter = new CudaVideoAdapter()
+    engineOpenMock.mockResolvedValueOnce({
+      ...INITIAL_PLAYBACK_STATE,
+      filePath: 'D:\\SeekSync.mkv',
+      videoWidth: 1920,
+      videoHeight: 1080,
+      duration: 120,
+      currentTime: 50,
+      playing: false,
+    })
+    await adapter.openPath('D:\\SeekSync.mkv')
+
+    const callOrder: string[] = []
+    let resolveFirstSeek!: (snap: PlaybackStateSnapshot) => void
+    engineSeekMock.mockImplementationOnce(
+      (target: number) =>
+        new Promise<PlaybackStateSnapshot>((resolve) => {
+          callOrder.push(`seek:start:${target}`)
+          resolveFirstSeek = (snap) => {
+            callOrder.push(`seek:done:${target}`)
+            resolve(snap)
+          }
+        })
+    )
+    enginePlayMock.mockImplementation(async () => {
+      callOrder.push('play')
+      return {
+        ...INITIAL_PLAYBACK_STATE,
+        filePath: 'D:\\SeekSync.mkv',
+        duration: 120,
+        playing: true,
+      }
+    })
+
+    // Simulates holding/releasing ArrowLeft: seek in flight, then user releases key and play() runs
+    adapter.currentTime = 42
+    const playPromise = adapter.play()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(engineSeekMock).toHaveBeenCalledTimes(1)
+    expect(engineSeekMock).toHaveBeenCalledWith(42)
+    expect(enginePlayMock).not.toHaveBeenCalled()
+
+    resolveFirstSeek({
+      ...INITIAL_PLAYBACK_STATE,
+      filePath: 'D:\\SeekSync.mkv',
+      duration: 120,
+      currentTime: 42,
+      playing: false,
+    })
+    await playPromise
+
+    expect(enginePlayMock).toHaveBeenCalledTimes(1)
+    expect(callOrder).toEqual(['seek:start:42', 'seek:done:42', 'play'])
+
+    // Now simulate pause() superseding a play() that is blocked waiting on another in-flight seek
+    enginePlayMock.mockClear()
+    let resolveSecondSeek!: (snap: PlaybackStateSnapshot) => void
+    engineSeekMock.mockImplementationOnce(
+      () =>
+        new Promise<PlaybackStateSnapshot>((resolve) => {
+          resolveSecondSeek = resolve
+        })
+    )
+
+    adapter.currentTime = 30
+    const suppressedPlayPromise = adapter.play()
+    await Promise.resolve()
+    adapter.pause()
+    expect(enginePlayMock).not.toHaveBeenCalled()
+
+    resolveSecondSeek({
+      ...INITIAL_PLAYBACK_STATE,
+      filePath: 'D:\\SeekSync.mkv',
+      duration: 120,
+      currentTime: 30,
+      playing: false,
+    })
+    await suppressedPlayPromise
+
+    expect(enginePlayMock).not.toHaveBeenCalled()
+    expect(adapter.paused).toBe(true)
+    adapter.destroy()
+  })
 })

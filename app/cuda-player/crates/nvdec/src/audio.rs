@@ -423,12 +423,384 @@ impl MasterClock {
 }
 
 // ============================================================================
-// Audio Queue + Resampler + WASAPI cpal Output
+// Audio Queue + Pitch-Preserved WSOLA Stretcher + Resampler + WASAPI Output
 // ============================================================================
 
 struct QueuedChunk {
     audio: DecodedAudio,
     read_pos: f64,
+}
+
+const FADE_MS: u32 = 5;
+const WSOLA_WIN_MS: u32 = 24;
+const WSOLA_SEARCH_MS: u32 = 12;
+
+/// Continuous pitch-preserving WSOLA time-scale modifier operating at `(dst_rate, dst_channels)`.
+///
+/// Maintains a 1:1-resampled PCM lookahead ring (`in_pcm` + per-frame media PTS) so playback rates
+/// from `0.25x..4.0x` (e.g. holding `ArrowRight` for `3x` fast-forward) keep natural voice/BGM
+/// pitch via phase-aligned Hann overlap-add instead of chipmunk frequency shifting.
+struct WsolaStretcher {
+    dst_rate: u32,
+    dst_ch: usize,
+    win_len: usize,
+    syn_hop: usize,
+    search_radius: usize,
+    hann: Vec<f32>,
+
+    /// Resampled 1:1 PCM at `(dst_rate, dst_ch)` with exact per-frame media timestamps.
+    in_pcm: VecDeque<f32>,
+    in_pts: VecDeque<f64>,
+    /// Synthesized ready output frames at `(dst_rate, dst_ch)` paired with media timestamps.
+    out_pcm: VecDeque<f32>,
+    out_pts: VecDeque<f64>,
+
+    stretch_active: bool,
+    ideal_idx: f64,
+    prev_tail: Vec<f32>,
+    natural_prev: Vec<f32>,
+    tmp_frame: Vec<f32>,
+}
+
+impl WsolaStretcher {
+    fn new() -> Self {
+        let mut s = Self {
+            dst_rate: 0,
+            dst_ch: 0,
+            win_len: 0,
+            syn_hop: 0,
+            search_radius: 0,
+            hann: Vec::new(),
+            in_pcm: VecDeque::with_capacity(8192 * 2),
+            in_pts: VecDeque::with_capacity(8192),
+            out_pcm: VecDeque::with_capacity(2048 * 2),
+            out_pts: VecDeque::with_capacity(2048),
+            stretch_active: false,
+            ideal_idx: 0.0,
+            prev_tail: Vec::new(),
+            natural_prev: Vec::new(),
+            tmp_frame: Vec::new(),
+        };
+        s.configure(48_000, 2);
+        s
+    }
+
+    fn configure(&mut self, dst_rate: u32, dst_ch: usize) {
+        let r = dst_rate.max(8_000);
+        let ch = dst_ch.max(1);
+        if self.dst_rate == r && self.dst_ch == ch && self.win_len > 0 {
+            return;
+        }
+        self.dst_rate = r;
+        self.dst_ch = ch;
+        let half = ((r as usize * WSOLA_WIN_MS as usize) / 2000).max(64);
+        self.syn_hop = half;
+        self.win_len = half * 2;
+        self.search_radius = ((r as usize * WSOLA_SEARCH_MS as usize) / 1000).max(32);
+
+        // Periodic symmetric Hann window: hann[k] + hann[k + syn_hop] == 1.0 identically.
+        self.hann.resize(self.win_len, 0.0);
+        let denom = self.win_len as f64;
+        for (i, w) in self.hann.iter_mut().enumerate() {
+            let phase = (2.0 * std::f64::consts::PI * ((i as f64) + 0.5)) / denom;
+            *w = (0.5 * (1.0 - phase.cos())) as f32;
+        }
+
+        self.reset();
+        self.prev_tail.resize(self.syn_hop * ch, 0.0);
+        self.natural_prev.resize(self.syn_hop * ch, 0.0);
+        self.tmp_frame.resize(ch, 0.0);
+    }
+
+    fn reset(&mut self) {
+        self.in_pcm.clear();
+        self.in_pts.clear();
+        self.out_pcm.clear();
+        self.out_pts.clear();
+        self.stretch_active = false;
+        self.ideal_idx = 0.0;
+        self.prev_tail.fill(0.0);
+        self.natural_prev.fill(0.0);
+    }
+
+    #[inline]
+    fn in_frames(&self) -> usize {
+        self.in_pts.len()
+    }
+
+    #[inline]
+    fn push_in_frame(&mut self, frame: &[f32], pts_secs: f64) {
+        // Guard against large media-clock discontinuities inside lookahead buffer.
+        if let Some(&last_pts) = self.in_pts.back() {
+            if (pts_secs - last_pts).abs() > 0.060 {
+                // Flush stale pre-gap output before appending across a jump.
+                self.in_pcm.clear();
+                self.in_pts.clear();
+                self.stretch_active = false;
+                self.ideal_idx = 0.0;
+            }
+        }
+        self.in_pcm.extend(frame.iter().copied());
+        self.in_pts.push_back(pts_secs);
+    }
+
+    fn discard_in_prefix(&mut self, n_frames: usize) {
+        let drop = n_frames.min(self.in_pts.len());
+        if drop == 0 {
+            return;
+        }
+        self.in_pcm.drain(..drop * self.dst_ch);
+        self.in_pts.drain(..drop);
+        self.ideal_idx = (self.ideal_idx - drop as f64).max(0.0);
+    }
+
+    fn needed_lookahead_frames(&self, rate: f32) -> usize {
+        if (rate - 1.0).abs() <= 0.015 {
+            self.syn_hop + 64
+        } else {
+            let hop_in = ((self.syn_hop as f64) * f64::from(rate)).ceil() as usize;
+            self.win_len + self.search_radius * 2 + hop_in + 64
+        }
+    }
+
+    /// Reads 1 time-scaled sample frame into `dst`, returning its media timestamp if non-silent audio existed.
+    fn pop_output_frame(&mut self, dst: &mut [f32], rate: f32) -> Option<f64> {
+        let ch = self.dst_ch;
+        let is_unity = (rate - 1.0).abs() <= 0.015;
+
+        if is_unity {
+            if self.stretch_active && self.out_pcm.is_empty() {
+                // Close any pending WSOLA overlap tail smoothly with a final 1:1 overlap hop.
+                let avail = self.in_frames();
+                let h = self.syn_hop;
+                if avail >= h {
+                    let ideal = (self.ideal_idx.round() as isize)
+                        .clamp(0, (avail - h) as isize) as usize;
+                    let min_off = ideal.saturating_sub(self.search_radius);
+                    let max_off = (ideal + self.search_radius).min(avail - h);
+                    let best = self.find_best_offset(min_off, max_off, ideal);
+                    let block_start_pts = self.in_pts[best];
+                    let dt = 1.0 / f64::from(self.dst_rate.max(1));
+                    for k in 0..h {
+                        let w_in = self.hann[k];
+                        for c in 0..ch {
+                            let v = self.prev_tail[k * ch + c]
+                                + self.in_pcm[(best + k) * ch + c] * w_in;
+                            self.out_pcm.push_back(v);
+                        }
+                        self.out_pts.push_back(block_start_pts + (k as f64) * dt);
+                    }
+                    self.discard_in_prefix(best + h);
+                }
+                self.stretch_active = false;
+                self.ideal_idx = 0.0;
+            }
+            if !self.out_pcm.is_empty() {
+                for s in dst.iter_mut().take(ch) {
+                    *s = self.out_pcm.pop_front().unwrap_or(0.0);
+                }
+                return self.out_pts.pop_front();
+            }
+            if self.in_pts.is_empty() {
+                dst[..ch].fill(0.0);
+                return None;
+            }
+            let pts = self.in_pts.pop_front().unwrap();
+            for s in dst.iter_mut().take(ch) {
+                *s = self.in_pcm.pop_front().unwrap_or(0.0);
+            }
+            return Some(pts);
+        }
+
+        if self.out_pcm.is_empty() {
+            self.synthesize_hop(rate);
+        }
+
+        if self.out_pcm.is_empty() {
+            dst[..ch].fill(0.0);
+            return None;
+        }
+        for s in dst.iter_mut().take(ch) {
+            *s = self.out_pcm.pop_front().unwrap_or(0.0);
+        }
+        self.out_pts.pop_front()
+    }
+
+    #[inline]
+    fn read_in_mono(&self, frame_idx: usize) -> f32 {
+        let ch = self.dst_ch;
+        let base = frame_idx * ch;
+        let mut sum = 0.0f32;
+        for c in 0..ch {
+            sum += self.in_pcm[base + c];
+        }
+        sum / (ch as f32)
+    }
+
+    fn find_best_offset(&self, min_off: usize, max_off: usize, nominal_off: usize) -> usize {
+        let h = self.syn_hop;
+        let ch = self.dst_ch;
+        let mut energy_nat = 0.0f32;
+        let stride = 4usize;
+        let mut nat_mono = [0.0f32; 512];
+        let max_k = h.min(nat_mono.len() * stride);
+        let mut k_cnt = 0usize;
+        let mut k = 0usize;
+        while k < max_k {
+            let mut m = 0.0f32;
+            let base = k * ch;
+            for c in 0..ch {
+                m += self.natural_prev[base + c];
+            }
+            m /= ch as f32;
+            nat_mono[k_cnt] = m;
+            energy_nat += m * m;
+            k_cnt += 1;
+            k += stride;
+        }
+
+        // Skip correlation on silence so quiet passages advance smoothly without hunting noise.
+        if energy_nat < 1e-7 * (k_cnt.max(1) as f32) {
+            return nominal_off.clamp(min_off, max_off);
+        }
+
+        let eval_score = |cand: usize| -> f32 {
+            let mut dot = 0.0f32;
+            let mut ec = 0.0f32;
+            for j in 0..k_cnt {
+                let s = self.read_in_mono(cand + j * stride);
+                dot += s * nat_mono[j];
+                ec += s * s;
+            }
+            if ec <= 1e-9 {
+                -1.0
+            } else {
+                dot / (ec * energy_nat).sqrt()
+            }
+        };
+
+        let mut best = nominal_off.clamp(min_off, max_off);
+        let mut best_score = eval_score(best);
+
+        let mut cand = min_off;
+        while cand <= max_off {
+            let sc = eval_score(cand);
+            if sc > best_score {
+                best_score = sc;
+                best = cand;
+            }
+            cand += 4;
+        }
+
+        // Fine search around coarse winner
+        let fine_lo = best.saturating_sub(3).max(min_off);
+        let fine_hi = (best + 3).min(max_off);
+        for c in fine_lo..=fine_hi {
+            let sc = eval_score(c);
+            if sc > best_score {
+                best_score = sc;
+                best = c;
+            }
+        }
+        best
+    }
+
+    fn synthesize_hop(&mut self, rate: f32) {
+        let ch = self.dst_ch;
+        let w = self.win_len;
+        let h = self.syn_hop;
+        let avail = self.in_frames();
+        if avail == 0 {
+            return;
+        }
+
+        // Fallback if very close to EOF (< 1 full synthesis window left)
+        if avail < w {
+            let step = f64::from(rate).clamp(0.25, 4.0);
+            let mut pos = if self.stretch_active {
+                self.ideal_idx.min((avail - 1) as f64)
+            } else {
+                0.0
+            };
+            while (pos.floor() as usize) < avail {
+                let idx = (pos.floor() as usize).min(avail - 1);
+                let idx1 = (idx + 1).min(avail - 1);
+                let frac = (pos - (idx as f64)).clamp(0.0, 1.0) as f32;
+                let pts = self.in_pts[idx];
+                for c in 0..ch {
+                    let s0 = self.in_pcm[idx * ch + c];
+                    let s1 = self.in_pcm[idx1 * ch + c];
+                    self.out_pcm.push_back(s0 + (s1 - s0) * frac);
+                }
+                self.out_pts.push_back(pts);
+                pos += step;
+            }
+            self.in_pcm.clear();
+            self.in_pts.clear();
+            self.stretch_active = false;
+            self.ideal_idx = 0.0;
+            return;
+        }
+
+        if !self.stretch_active {
+            // Seed Block 0 seamlessly from frame 0: emit first H_syn untouched, store tail + natural.
+            self.stretch_active = true;
+            for k in 0..h {
+                let pts = self.in_pts[k];
+                for c in 0..ch {
+                    self.out_pcm.push_back(self.in_pcm[k * ch + c]);
+                }
+                self.out_pts.push_back(pts);
+            }
+            for k in 0..h {
+                let w_tail = self.hann[h + k];
+                for c in 0..ch {
+                    let v = self.in_pcm[(h + k) * ch + c];
+                    self.prev_tail[k * ch + c] = v * w_tail;
+                    self.natural_prev[k * ch + c] = v;
+                }
+            }
+            self.ideal_idx = (h as f64) * f64::from(rate);
+            return;
+        }
+
+        let max_valid_start = avail - w;
+        let ideal = (self.ideal_idx.round() as isize).clamp(0, max_valid_start as isize) as usize;
+        let min_off = ideal.saturating_sub(self.search_radius);
+        let max_off = (ideal + self.search_radius).min(max_valid_start);
+        let best = self.find_best_offset(min_off, max_off, ideal);
+
+        let block_start_pts = self.in_pts[ideal.min(avail - 1)];
+        let dt_media = f64::from(rate) / f64::from(self.dst_rate.max(1));
+
+        for k in 0..h {
+            let w_in = self.hann[k];
+            for c in 0..ch {
+                let mixed = self.prev_tail[k * ch + c] + self.in_pcm[(best + k) * ch + c] * w_in;
+                self.out_pcm.push_back(mixed);
+            }
+            self.out_pts.push_back(block_start_pts + (k as f64) * dt_media);
+        }
+
+        for k in 0..h {
+            let w_tail = self.hann[h + k];
+            for c in 0..ch {
+                let v = self.in_pcm[(best + h + k) * ch + c];
+                self.prev_tail[k * ch + c] = v * w_tail;
+                self.natural_prev[k * ch + c] = v;
+            }
+        }
+
+        self.ideal_idx += (h as f64) * f64::from(rate);
+
+        // Advance queue safely past any frames no longer reachable by lookback search.
+        let safe_keep = self.search_radius + 8;
+        let ideal_u = self.ideal_idx.floor() as usize;
+        let drop_limit = ideal_u.min(best).saturating_sub(safe_keep);
+        if drop_limit >= self.syn_hop {
+            self.discard_in_prefix(drop_limit);
+        }
+    }
 }
 
 struct AudioQueue {
@@ -441,6 +813,10 @@ struct AudioQueue {
     prev_channels: u16,
     prev_end_secs: f64,
     pending_carry: f64,
+    wsola: WsolaStretcher,
+    was_playing: bool,
+    env_gain: f32,
+    last_out_frame: Vec<f32>,
 }
 
 impl AudioQueue {
@@ -455,6 +831,10 @@ impl AudioQueue {
             prev_channels: 0,
             prev_end_secs: 0.0,
             pending_carry: 0.0,
+            wsola: WsolaStretcher::new(),
+            was_playing: false,
+            env_gain: 0.0,
+            last_out_frame: vec![0.0; 16],
         }
     }
 
@@ -478,16 +858,27 @@ impl AudioQueue {
         self.prev_channels = 0;
         self.prev_end_secs = 0.0;
         self.pending_carry = 0.0;
+        self.wsola.reset();
+        self.env_gain = 0.0;
+        self.last_out_frame.fill(0.0);
     }
 
     fn buffered_secs(&self) -> f64 {
-        self.chunks
+        let chunks_secs: f64 = self
+            .chunks
             .iter()
             .map(|c| {
                 let rem = (c.audio.frames as f64 - c.read_pos).max(0.0);
                 rem / f64::from(c.audio.sample_rate.max(1))
             })
-            .sum()
+            .sum();
+        let wsola_secs = if self.wsola.dst_rate > 0 {
+            let rem_in = (self.wsola.in_frames() as f64 - self.wsola.ideal_idx).max(0.0);
+            (rem_in + (self.wsola.out_pts.len() as f64)) / f64::from(self.wsola.dst_rate)
+        } else {
+            0.0
+        };
+        chunks_secs + wsola_secs
     }
 
     fn pop_finished_front(&mut self) {
@@ -510,174 +901,258 @@ impl AudioQueue {
         self.pending_carry = overshoot;
     }
 
-    /// Renders `out_frames` interleaved `f32` samples at `(dst_rate, dst_channels)` with `rate`
-    /// speed factor and `gain`. Returns `Some(start_media_secs)` for the first rendered sample.
+    /// Pulls 1 pitch-preserved `1:1` PCM frame resampled into `(dst_rate, dst_channels)`.
+    /// Returns `Some(true, pts_secs)` for decoded audio, `Some(false, pts_secs)` for delayed-audio
+    /// lead-in silence (which must not stall clock), or `None` when queue is starved/empty.
+    fn pull_one_1x_frame(
+        &mut self,
+        dst_rate: u32,
+        dst_channels: u16,
+        dst_frame: &mut [f32],
+    ) -> Option<(bool, f64)> {
+        let dst_ch = usize::from(dst_channels.max(1));
+        let dst_dt_1x = 1.0 / f64::from(dst_rate.max(1));
+
+        loop {
+            let action = {
+                let Some(front) = self.chunks.front() else {
+                    return None;
+                };
+                if front.read_pos >= front.audio.frames as f64 {
+                    0u8
+                } else if !self.need_pts_anchor {
+                    let chunk_end = (front.audio.pts_us as f64) / 1_000_000.0
+                        + (front.audio.frames as f64)
+                            / f64::from(front.audio.sample_rate.max(1));
+                    if chunk_end <= self.media_secs - 0.045 {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                } else {
+                    2u8
+                }
+            };
+            match action {
+                0 => self.pop_finished_front(),
+                1 => {
+                    self.chunks.pop_front();
+                    self.prev_tail_frame.clear();
+                    self.pending_carry = 0.0;
+                }
+                _ => break,
+            }
+        }
+
+        if self.chunks.is_empty() {
+            return None;
+        }
+
+        if self.pending_carry > 0.0 && self.chunks.front().is_some_and(|c| c.read_pos == 0.0) {
+            let carry = std::mem::take(&mut self.pending_carry);
+            let front = self.chunks.front_mut().unwrap();
+            let chunk_pts = (front.audio.pts_us as f64) / 1_000_000.0;
+            if (chunk_pts - self.prev_end_secs).abs() <= 0.005 {
+                let rate_scale = if self.prev_rate > 0 {
+                    f64::from(front.audio.sample_rate) / f64::from(self.prev_rate)
+                } else {
+                    1.0
+                };
+                let carried = carry * rate_scale;
+                if carried < front.audio.frames as f64 {
+                    front.read_pos = carried;
+                }
+            }
+        } else {
+            self.pending_carry = 0.0;
+        }
+
+        let (chunk_pts_secs, src_rate, pos_in_chunk_secs) = {
+            let front = self.chunks.front().unwrap();
+            let c_pts = (front.audio.pts_us as f64) / 1_000_000.0;
+            let sr = f64::from(front.audio.sample_rate.max(1));
+            (c_pts, sr, c_pts + front.read_pos / sr)
+        };
+
+        // Preserve delayed-audio lead-in silence without snapping media clock forward.
+        if pos_in_chunk_secs > self.media_secs + 0.045 {
+            dst_frame[..dst_ch].fill(0.0);
+            let pts_now = self.media_secs;
+            self.need_pts_anchor = false;
+            self.media_secs += dst_dt_1x;
+            return Some((false, pts_now));
+        }
+
+        if self.need_pts_anchor || (pos_in_chunk_secs - self.media_secs).abs() > 0.020 {
+            if self.need_pts_anchor || pos_in_chunk_secs > self.media_secs + 0.020 {
+                self.media_secs = pos_in_chunk_secs;
+            } else if pos_in_chunk_secs < self.media_secs - 0.020 {
+                let skip_frames = (self.media_secs - pos_in_chunk_secs) * src_rate;
+                let front = self.chunks.front_mut().unwrap();
+                front.read_pos += skip_frames;
+            }
+            self.need_pts_anchor = false;
+        }
+
+        let sample_pts = self.media_secs;
+        let step_1x = src_rate / f64::from(dst_rate.max(1));
+
+        let front = self.chunks.front().unwrap();
+        let next_first_frame = self.chunks.get(1).and_then(|next| {
+            let next_pts = (next.audio.pts_us as f64) / 1_000_000.0;
+            let cur_end = chunk_pts_secs + (front.audio.frames as f64) / src_rate;
+            if next.audio.channels == front.audio.channels
+                && (next_pts - cur_end).abs() <= 0.005
+                && next.audio.samples_f32.len() >= usize::from(next.audio.channels)
+            {
+                Some(&next.audio.samples_f32[..usize::from(next.audio.channels)])
+            } else {
+                None
+            }
+        });
+        let prev_tail = if self.prev_channels == front.audio.channels
+            && !self.prev_tail_frame.is_empty()
+            && (chunk_pts_secs - self.prev_end_secs).abs() <= 0.005
+        {
+            Some(self.prev_tail_frame.as_slice())
+        } else {
+            None
+        };
+
+        resample_and_mix_frame(
+            &front.audio.samples_f32,
+            front.audio.frames,
+            usize::from(front.audio.channels.max(1)),
+            front.read_pos,
+            step_1x,
+            prev_tail,
+            next_first_frame,
+            &mut dst_frame[..dst_ch],
+            dst_ch,
+            1.0,
+        );
+
+        if let Some(front) = self.chunks.front_mut() {
+            front.read_pos += step_1x;
+        }
+        self.media_secs += dst_dt_1x;
+        Some((true, sample_pts))
+    }
+
+    fn refill_wsola_lookahead(&mut self, dst_rate: u32, dst_channels: u16, rate: f32) {
+        let dst_ch = usize::from(dst_channels.max(1));
+        self.wsola.configure(dst_rate, dst_ch);
+        let needed = self.wsola.needed_lookahead_frames(rate);
+        if self.wsola.in_frames() >= needed {
+            return;
+        }
+        let mut frame_buf = std::mem::take(&mut self.wsola.tmp_frame);
+        frame_buf.resize(dst_ch, 0.0);
+        while self.wsola.in_frames() < needed {
+            match self.pull_one_1x_frame(dst_rate, dst_channels, &mut frame_buf) {
+                Some((has_audio, pts)) => {
+                    if !has_audio && self.wsola.in_frames() == 0 && self.wsola.out_pts.is_empty() {
+                        // Delayed audio silence goes straight to out_pcm so WSOLA doesn't stretch zeros.
+                        self.wsola.out_pcm.extend(frame_buf.iter().copied());
+                        self.wsola.out_pts.push_back(pts);
+                    } else {
+                        self.wsola.push_in_frame(&frame_buf, pts);
+                    }
+                }
+                None => break,
+            }
+        }
+        self.wsola.tmp_frame = frame_buf;
+    }
+
+    /// Renders `out_frames` interleaved `f32` samples at `(dst_rate, dst_channels)` with
+    /// pitch-preserving `rate` speed factor, `gain`, and anti-click fade envelope.
     fn render_f32(
         &mut self,
         dst: &mut [f32],
         dst_rate: u32,
         dst_channels: u16,
+        playing: bool,
         rate: f32,
         gain: f32,
     ) -> Option<f64> {
         let dst_ch = usize::from(dst_channels.max(1));
         let out_frames = dst.len() / dst_ch;
+        let fade_frames = ((dst_rate.max(8_000) * FADE_MS) / 1000).max(1) as f32;
+        let fade_step = 1.0f32 / fade_frames;
+
+        if self.last_out_frame.len() < dst_ch {
+            self.last_out_frame.resize(dst_ch, 0.0);
+        }
+
+        // Smooth 5ms fade-out on pause transition so WASAPI never emits a hard-cut click/pop.
+        if !playing {
+            if self.was_playing && self.env_gain > 0.0 && gain > 0.0 {
+                for frame_idx in 0..out_frames {
+                    let out_base = frame_idx * dst_ch;
+                    self.env_gain = (self.env_gain - fade_step).max(0.0);
+                    let eff = gain * self.env_gain;
+                    for c in 0..dst_ch {
+                        dst[out_base + c] = (self.last_out_frame[c] * eff).clamp(-1.0, 1.0);
+                    }
+                    if self.env_gain <= 0.0 {
+                        dst[(frame_idx + 1) * dst_ch..].fill(0.0);
+                        break;
+                    }
+                }
+            } else {
+                self.env_gain = 0.0;
+                dst.fill(0.0);
+            }
+            self.was_playing = false;
+            return None;
+        }
+
+        if !self.was_playing {
+            self.env_gain = 0.0;
+        }
+        self.was_playing = true;
+
         let mut first_media_secs: Option<f64> = None;
-        let dst_dt_secs = f64::from(rate) / f64::from(dst_rate.max(1));
+        let mut scratch = [0.0f32; 16];
+        let ch_used = dst_ch.min(scratch.len());
 
         for frame_idx in 0..out_frames {
             let out_base = frame_idx * dst_ch;
-            loop {
-                let action = {
-                    let Some(front) = self.chunks.front() else {
-                        for s in &mut dst[out_base..out_base + dst_ch] {
-                            *s = 0.0;
-                        }
-                        break;
-                    };
-                    if front.read_pos >= front.audio.frames as f64 {
-                        0u8 // finished normally
-                    } else if !self.need_pts_anchor {
-                        let chunk_end = (front.audio.pts_us as f64) / 1_000_000.0
-                            + (front.audio.frames as f64)
-                                / f64::from(front.audio.sample_rate.max(1));
-                        if chunk_end <= self.media_secs - 0.045 {
-                            1u8 // completely stale behind media clock
+            self.refill_wsola_lookahead(dst_rate, dst_channels, rate);
+            let pts_opt = self.wsola.pop_output_frame(&mut scratch[..ch_used], rate);
+            match pts_opt {
+                Some(pts) => {
+                    if first_media_secs.is_none() {
+                        first_media_secs = Some(pts);
+                    }
+                    self.env_gain = (self.env_gain + fade_step).min(1.0);
+                    let eff = if gain <= 0.0 { 0.0 } else { gain * self.env_gain };
+                    for c in 0..ch_used {
+                        self.last_out_frame[c] = scratch[c];
+                        dst[out_base + c] = if eff <= 0.0 {
+                            0.0
                         } else {
-                            2u8 // usable
-                        }
-                    } else {
-                        2u8
+                            (scratch[c] * eff).clamp(-1.0, 1.0)
+                        };
                     }
-                };
-                match action {
-                    0 => self.pop_finished_front(),
-                    1 => {
-                        self.chunks.pop_front();
-                        self.prev_tail_frame.clear();
-                        self.pending_carry = 0.0;
-                    }
-                    _ => break,
-                }
-            }
-
-            if self.chunks.is_empty() {
-                for s in &mut dst[out_base..out_base + dst_ch] {
-                    *s = 0.0;
-                }
-                continue;
-            }
-
-            // Apply fractional sample phase carry onto newly popped contiguous chunk.
-            if self.pending_carry > 0.0 && self.chunks.front().is_some_and(|c| c.read_pos == 0.0) {
-                let carry = std::mem::take(&mut self.pending_carry);
-                let front = self.chunks.front_mut().unwrap();
-                let chunk_pts = (front.audio.pts_us as f64) / 1_000_000.0;
-                if (chunk_pts - self.prev_end_secs).abs() <= 0.005 {
-                    let rate_scale = if self.prev_rate > 0 {
-                        f64::from(front.audio.sample_rate) / f64::from(self.prev_rate)
-                    } else {
-                        1.0
-                    };
-                    let carried = carry * rate_scale;
-                    if carried < front.audio.frames as f64 {
-                        front.read_pos = carried;
+                    for c in ch_used..dst_ch {
+                        dst[out_base + c] = 0.0;
                     }
                 }
-            } else {
-                self.pending_carry = 0.0;
-            }
-
-            let chunk_pts_secs = {
-                let front = self.chunks.front().unwrap();
-                (front.audio.pts_us as f64) / 1_000_000.0
-            };
-            let src_rate = {
-                let front = self.chunks.front().unwrap();
-                f64::from(front.audio.sample_rate.max(1))
-            };
-            let pos_in_chunk_secs = {
-                let front = self.chunks.front().unwrap();
-                chunk_pts_secs + front.read_pos / src_rate
-            };
-
-            // If audio track starts strictly later than current media time (delayed audio track or gap),
-            // emit silence smoothly while advancing media_secs until audio catches up.
-            if pos_in_chunk_secs > self.media_secs + 0.045 {
-                if first_media_secs.is_none() {
-                    first_media_secs = Some(self.media_secs);
-                }
-                for s in &mut dst[out_base..out_base + dst_ch] {
-                    *s = 0.0;
-                }
-                self.need_pts_anchor = false;
-                self.media_secs += dst_dt_secs;
-                continue;
-            }
-
-            if self.need_pts_anchor || (pos_in_chunk_secs - self.media_secs).abs() > 0.020 {
-                // Only adjust media_secs if chunk differs beyond tolerance (or initial anchor)
-                if self.need_pts_anchor || pos_in_chunk_secs > self.media_secs + 0.020 {
-                    self.media_secs = pos_in_chunk_secs;
-                } else if pos_in_chunk_secs < self.media_secs - 0.020 {
-                    // Gently skip forward inside chunk rather than jumping clock backward!
-                    let skip_frames = (self.media_secs - pos_in_chunk_secs) * src_rate;
-                    let front = self.chunks.front_mut().unwrap();
-                    front.read_pos += skip_frames;
-                }
-                self.need_pts_anchor = false;
-            }
-            if first_media_secs.is_none() {
-                first_media_secs = Some(self.media_secs);
-            }
-
-            let step = (src_rate * f64::from(rate)) / f64::from(dst_rate.max(1));
-
-            if gain <= 0.0 {
-                for s in &mut dst[out_base..out_base + dst_ch] {
-                    *s = 0.0;
-                }
-            } else {
-                let front = self.chunks.front().unwrap();
-                let next_first_frame = self.chunks.get(1).and_then(|next| {
-                    let next_pts = (next.audio.pts_us as f64) / 1_000_000.0;
-                    let cur_end = chunk_pts_secs + (front.audio.frames as f64) / src_rate;
-                    if next.audio.channels == front.audio.channels
-                        && (next_pts - cur_end).abs() <= 0.005
-                        && next.audio.samples_f32.len() >= usize::from(next.audio.channels)
-                    {
-                        Some(&next.audio.samples_f32[..usize::from(next.audio.channels)])
-                    } else {
-                        None
+                None => {
+                    // Underrun/EOF: ramp remaining tail down smoothly instead of abrupt pop.
+                    self.env_gain = (self.env_gain - fade_step).max(0.0);
+                    let eff = if gain <= 0.0 { 0.0 } else { gain * self.env_gain };
+                    for c in 0..dst_ch {
+                        dst[out_base + c] = if eff <= 0.0 {
+                            0.0
+                        } else {
+                            (self.last_out_frame[c] * eff).clamp(-1.0, 1.0)
+                        };
                     }
-                });
-                let prev_tail = if self.prev_channels == front.audio.channels
-                    && !self.prev_tail_frame.is_empty()
-                    && (chunk_pts_secs - self.prev_end_secs).abs() <= 0.005
-                {
-                    Some(self.prev_tail_frame.as_slice())
-                } else {
-                    None
-                };
-
-                resample_and_mix_frame(
-                    &front.audio.samples_f32,
-                    front.audio.frames,
-                    usize::from(front.audio.channels.max(1)),
-                    front.read_pos,
-                    step,
-                    prev_tail,
-                    next_first_frame,
-                    &mut dst[out_base..out_base + dst_ch],
-                    dst_ch,
-                    gain,
-                );
+                }
             }
-
-            if let Some(front) = self.chunks.front_mut() {
-                front.read_pos += step;
-            }
-            self.media_secs += dst_dt_secs;
         }
 
         first_media_secs
@@ -1164,11 +1639,7 @@ fn render_into_f32_slice(
     dst_channels: u16,
     hw_latency_secs: f64,
 ) {
-    if !clock.is_playing() {
-        out.fill(0.0);
-        return;
-    }
-
+    let playing = clock.is_playing();
     let epoch = clock.epoch();
     let rate = clock.rate();
     let gain = clock.effective_gain();
@@ -1176,12 +1647,14 @@ fn render_into_f32_slice(
     let rendered_start_pts = {
         let mut q = queue.lock();
         if q.epoch != epoch {
-            q.chunks.clear();
-            q.need_pts_anchor = true;
-            q.epoch = epoch;
+            q.flush(0.0, epoch);
         }
-        q.render_f32(out, dst_rate, dst_channels, rate, gain)
+        q.render_f32(out, dst_rate, dst_channels, playing, rate, gain)
     };
+
+    if !playing {
+        return;
+    }
 
     match rendered_start_pts {
         Some(start_media_secs) => {
@@ -1280,8 +1753,9 @@ mod tests {
         clock.play();
         let queue = Mutex::new(AudioQueue::new());
         // 5.1 frame: silent FL/FR, strong Center (ch2=0.8), Rear Left (ch4=0.4), Rear Right (ch5=0.2)
-        let mut s51 = vec![0.0f32; 6 * 64];
-        for f in 0..64 {
+        // Use 512 frames (~10.7ms) so 320-frame render clears the 5ms anti-click fade-in cleanly.
+        let mut s51 = vec![0.0f32; 6 * 512];
+        for f in 0..512 {
             s51[f * 6 + 2] = 0.8;
             s51[f * 6 + 4] = 0.4;
             s51[f * 6 + 5] = 0.2;
@@ -1291,16 +1765,18 @@ mod tests {
             sample_rate: 48_000,
             channels: 6,
             pts_us: 0,
-            frames: 64,
+            frames: 512,
         });
-        let mut out = vec![0.0f32; 32 * 2];
+        let mut out = vec![0.0f32; 320 * 2];
         render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
-        assert!(out[10] > 0.20 && out[10] <= 1.0, "5.1 L downmix lost center: {}", out[10]);
-        assert!(out[11] > 0.15 && out[10] > out[11], "5.1 R downmix unexpected: L={} R={}", out[10], out[11]);
+        let l51 = out[out.len() - 2];
+        let r51 = out[out.len() - 1];
+        assert!(l51 > 0.20 && l51 <= 1.0, "5.1 L downmix lost center: {l51}");
+        assert!(r51 > 0.15 && l51 > r51, "5.1 R downmix unexpected: L={l51} R={r51}");
 
         // 7.1 frame with Side Left/Right (ch6/ch7) active
-        let mut s71 = vec![0.0f32; 8 * 64];
-        for f in 0..64 {
+        let mut s71 = vec![0.0f32; 8 * 512];
+        for f in 0..512 {
             s71[f * 8 + 2] = 0.5;
             s71[f * 8 + 6] = 0.6;
         }
@@ -1310,10 +1786,12 @@ mod tests {
             sample_rate: 48_000,
             channels: 8,
             pts_us: 0,
-            frames: 64,
+            frames: 512,
         });
         render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
-        assert!(out[10] > out[11] + 0.05, "7.1 Side Left not mixed properly: L={} R={}", out[10], out[11]);
+        let l71 = out[out.len() - 2];
+        let r71 = out[out.len() - 1];
+        assert!(l71 > r71 + 0.05, "7.1 Side Left not mixed properly: L={l71} R={r71}");
     }
 
     #[test]
@@ -1344,6 +1822,131 @@ mod tests {
         render_into_f32_slice(&mut out, &clock, &queue, 48_000, 2, 0.0);
         // Expected average ~ 0.5 across steady DC signal with zero click/dropouts at chunk join
         assert!((out[out.len() - 2] - 0.5).abs() < 0.02, "sample dropout/drift at chunk join: {}", out[out.len() - 2]);
+    }
+
+    fn push_sine_stream(queue: &Mutex<AudioQueue>, sample_rate: u32, freq_hz: f32, total_secs: f64) {
+        let frames_per_chunk = 1024usize;
+        let total_frames = (total_secs * f64::from(sample_rate)).round() as usize;
+        let mut written = 0usize;
+        while written < total_frames {
+            let n = frames_per_chunk.min(total_frames - written);
+            let mut samples = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let t = ((written + i) as f64) / f64::from(sample_rate);
+                let v = (2.0 * std::f64::consts::PI * f64::from(freq_hz) * t).sin() as f32 * 0.6;
+                samples.push(v);
+                samples.push(v);
+            }
+            let pts_us = ((written as i128 * 1_000_000) / i128::from(sample_rate)) as i64;
+            queue.lock().push(DecodedAudio {
+                samples_f32: samples,
+                sample_rate,
+                channels: 2,
+                pts_us,
+                frames: n,
+            });
+            written += n;
+        }
+    }
+
+    fn estimate_freq_hz(samples: &[f32], ch: usize, sample_rate: u32) -> f64 {
+        // Count upward zero-crossings skipping initial 20ms fade-in/seed
+        let skip = (sample_rate as usize / 50).min(samples.len() / ch);
+        let n = samples.len() / ch;
+        let mut crossings = Vec::new();
+        for f in (skip + 1)..n {
+            let prev = samples[(f - 1) * ch];
+            let curr = samples[f * ch];
+            if prev < 0.0 && curr >= 0.0 {
+                let frac = (-prev) / (curr - prev).max(1e-6);
+                crossings.push((f - 1) as f64 + f64::from(frac));
+            }
+        }
+        if crossings.len() < 4 {
+            return 0.0;
+        }
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        ((crossings.len() - 1) as f64 * f64::from(sample_rate)) / span
+    }
+
+    #[test]
+    fn wsola_preserves_pitch_across_fast_forward_and_slow_rates() {
+        for &rate in &[0.5f32, 1.5, 2.0, 3.0] {
+            let clock = MasterClock::new();
+            clock.play();
+            clock.set_rate(rate);
+            let queue = Mutex::new(AudioQueue::new());
+            push_sine_stream(&queue, 48_000, 440.0, 2.0);
+
+            // Render 300ms of output callbacks (30 x 10ms)
+            let mut rendered = Vec::new();
+            let mut cb = vec![0.0f32; 480 * 2];
+            for _ in 0..30 {
+                render_into_f32_slice(&mut cb, &clock, &queue, 48_000, 2, 0.0);
+                rendered.extend_from_slice(&cb);
+            }
+
+            let measured_hz = estimate_freq_hz(&rendered, 2, 48_000);
+            assert!(
+                (measured_hz - 440.0).abs() < 20.0,
+                "rate={rate} shifted pitch to {measured_hz:.1} Hz instead of preserving ~440 Hz"
+            );
+
+            // Clock should advance ~ 0.30 * rate seconds cleanly
+            let expected_pos = 0.30 * f64::from(rate);
+            let actual_pos = clock.position_secs();
+            assert!(
+                (actual_pos - expected_pos).abs() < 0.06,
+                "rate={rate} clock drift: actual={actual_pos:.3}s expected={expected_pos:.3}s"
+            );
+        }
+    }
+
+    #[test]
+    fn transition_and_pause_resume_have_no_hard_click_discontinuities() {
+        let clock = MasterClock::new();
+        clock.play();
+        let queue = Mutex::new(AudioQueue::new());
+        push_sine_stream(&queue, 48_000, 330.0, 3.0);
+
+        let mut prev_tail = 0.0f32;
+        let mut max_step_during_transition = 0.0f32;
+        let mut cb = vec![0.0f32; 480 * 2];
+
+        // 1. Play 1.0x -> switch to 3.0x (simulate ArrowRight hold) -> release back to 1.0x
+        for step in 0..30 {
+            if step == 8 {
+                clock.set_rate(3.0);
+            } else if step == 18 {
+                clock.set_rate(1.0);
+            }
+            render_into_f32_slice(&mut cb, &clock, &queue, 48_000, 2, 0.0);
+            for f in 0..480 {
+                let s = cb[f * 2];
+                let d = (s - prev_tail).abs();
+                if step > 0 {
+                    max_step_during_transition = max_step_during_transition.max(d);
+                }
+                prev_tail = s;
+            }
+        }
+        // Natural max slew of 330Hz 0.6-amp sine at 48kHz is ~0.026/sample; click step would exceed 0.3+
+        assert!(
+            max_step_during_transition < 0.15,
+            "audible click across 1x<->3x rate switch: max_step={max_step_during_transition:.4}"
+        );
+
+        // 2. Pause fade-out must ramp to 0.0 without instant hard drop
+        clock.pause();
+        render_into_f32_slice(&mut cb, &clock, &queue, 48_000, 2, 0.0);
+        let pause_jump = (cb[0] - prev_tail).abs();
+        assert!(pause_jump < 0.15, "hard pause pop detected: jump={pause_jump:.4}");
+        assert!(cb[cb.len() - 1].abs() < 1e-6, "pause fade did not settle cleanly to silence");
+
+        // 3. Resume fade-in starts from near zero cleanly
+        clock.play();
+        render_into_f32_slice(&mut cb, &clock, &queue, 48_000, 2, 0.0);
+        assert!(cb[0].abs() < 0.05, "hard resume pop detected: first sample={}", cb[0]);
     }
 }
 
