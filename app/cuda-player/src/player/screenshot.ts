@@ -1,4 +1,5 @@
 import { engineCaptureRgba, isTauriRuntime } from '@/lib/tauriIpc'
+import { MINI_TEXT_SCALE } from '@/player/mini/miniPlayer'
 import type { SubtitleSettings } from '@/store/settings'
 
 /**
@@ -42,6 +43,8 @@ export interface CaptureOptions {
     SubtitleSettings,
     'visible' | 'fontSize' | 'bottom' | 'opacity' | 'outline'
   >
+  /** Normalize MINI_TEXT_SCALE (0.6) font shrinkage when capturing from Mini-Player. */
+  miniPlayer?: boolean
 }
 
 /**
@@ -162,6 +165,8 @@ const effectiveOpacity = (node: HTMLElement, stopAt: HTMLElement): number => {
   return Math.max(0, Math.min(1, alpha))
 }
 
+const REFERENCE_DESKTOP_STAGE_WIDTH = 1280
+
 /** Draw all currently visible `.da-danmaku` DOM nodes onto the screenshot canvas. */
 const compositeDanmaku = (
   ctx: CanvasRenderingContext2D,
@@ -169,11 +174,17 @@ const compositeDanmaku = (
   stageRect: DOMRect,
   videoBox: VideoBox,
   outWidth: number,
-  outHeight: number
+  outHeight: number,
+  miniPlayer = false
 ): boolean => {
   const nodes = layer.querySelectorAll<HTMLElement>('.da-danmaku')
   if (nodes.length === 0) return false
   const scale = outWidth / videoBox.width
+  const hasLetterboxY = stageRect.height > 0 && videoBox.y > 0.5
+  const scaleY = hasLetterboxY ? outHeight / stageRect.height : scale
+  const fontScale = miniPlayer
+    ? outWidth / REFERENCE_DESKTOP_STAGE_WIDTH / MINI_TEXT_SCALE
+    : scale
   let drewAny = false
 
   ctx.save()
@@ -191,13 +202,18 @@ const compositeDanmaku = (
     if (rect.width <= 0 || rect.height <= 0) continue
 
     const x = (rect.left - stageRect.left - videoBox.x) * scale
-    const y = (rect.top - stageRect.top - videoBox.y) * scale
-    const w = rect.width * scale
-    const h = rect.height * scale
+    const y = hasLetterboxY
+      ? (rect.top - stageRect.top) * scaleY
+      : (rect.top - stageRect.top - videoBox.y) * scale
+    const w = rect.width * (miniPlayer ? fontScale : scale)
+    const h = rect.height * (miniPlayer ? fontScale : scaleY)
     if (x + w < 0 || x > outWidth || y + h < 0 || y > outHeight) continue
 
     const cs = window.getComputedStyle(node)
-    const fontPx = Math.max(10, (Number.parseFloat(cs.fontSize) || 24) * scale)
+    const fontPx = Math.max(
+      10,
+      (Number.parseFloat(cs.fontSize) || 24) * fontScale
+    )
     const weight = cs.fontWeight || '700'
     const family = cs.fontFamily || 'sans-serif'
     const cy = y + h / 2
@@ -354,14 +370,17 @@ const compositeSubtitles = (
   settings: Pick<
     SubtitleSettings,
     'visible' | 'fontSize' | 'bottom' | 'opacity' | 'outline'
-  >
+  >,
+  miniPlayer = false
 ): boolean => {
   if (!settings.visible) return false
   const root = layer.querySelector<HTMLElement>('.sub-root')
   if (!root) return false
   if (window.getComputedStyle(root).visibility === 'hidden') return false
 
-  const scale = outWidth / videoBox.width
+  const scale = miniPlayer
+    ? outWidth / REFERENCE_DESKTOP_STAGE_WIDTH / MINI_TEXT_SCALE
+    : outWidth / videoBox.width
   const padX = outWidth * 0.04
   const maxWidth = outWidth - padX * 2
   let drewAny = false
@@ -489,7 +508,8 @@ export const captureCudaVideoFrame = async (
         stageRect,
         videoBox,
         out.width,
-        out.height
+        out.height,
+        Boolean(options.miniPlayer)
       )
     }
     if (options.subtitleLayer && options.subtitleSettings) {
@@ -500,7 +520,8 @@ export const captureCudaVideoFrame = async (
         videoBox,
         out.width,
         out.height,
-        options.subtitleSettings
+        options.subtitleSettings,
+        Boolean(options.miniPlayer)
       )
     }
   }
@@ -594,7 +615,8 @@ export const captureVideoFrame = async (
         stageRect,
         videoBox,
         out.width,
-        out.height
+        out.height,
+        Boolean(options.miniPlayer)
       )
     }
     if (options.subtitleLayer && options.subtitleSettings) {
@@ -605,7 +627,8 @@ export const captureVideoFrame = async (
         videoBox,
         out.width,
         out.height,
-        options.subtitleSettings
+        options.subtitleSettings,
+        Boolean(options.miniPlayer)
       )
     }
   }

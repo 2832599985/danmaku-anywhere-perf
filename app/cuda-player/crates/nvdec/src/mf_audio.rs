@@ -503,7 +503,11 @@ impl MfDolbyDecoder {
         }
     }
 
-    fn drain_output(&mut self, samples_out: &mut Vec<f32>) -> Result<()> {
+    fn drain_output(
+        &mut self,
+        samples_out: &mut Vec<f32>,
+        first_pts_us: &mut Option<i64>,
+    ) -> Result<()> {
         unsafe {
             let proc_output: unsafe extern "system" fn(
                 *mut c_void,
@@ -608,6 +612,16 @@ impl MfDolbyDecoder {
                             && !ptr_u8.is_null()
                             && cur_len >= 4
                         {
+                            if first_pts_us.is_none() {
+                                let get_time: unsafe extern "system" fn(
+                                    *mut c_void,
+                                    *mut i64,
+                                ) -> i32 = vtable_slot(sample.raw(), 35);
+                                let mut hns_time: i64 = 0;
+                                if get_time(sample.raw(), &mut hns_time) >= 0 {
+                                    *first_pts_us = Some(hns_time / 10);
+                                }
+                            }
                             let raw_slice = std::slice::from_raw_parts(ptr_u8, cur_len as usize);
                             for chunk in raw_slice.chunks_exact(4) {
                                 samples_out.push(f32::from_le_bytes([
@@ -629,6 +643,7 @@ impl MfDolbyDecoder {
         }
         let sample = self.create_sample_with_bytes(&packet.data, packet.pts_us)?;
         let mut samples_f32 = Vec::new();
+        let mut first_pts_us: Option<i64> = None;
 
         unsafe {
             let proc_input: unsafe extern "system" fn(
@@ -639,7 +654,7 @@ impl MfDolbyDecoder {
             ) -> i32 = vtable_slot(self.mft.raw(), 24);
             let mut hr = proc_input(self.mft.raw(), 0, sample.raw(), 0);
             if hr == MF_E_NOTACCEPTING {
-                self.drain_output(&mut samples_f32)?;
+                self.drain_output(&mut samples_f32, &mut first_pts_us)?;
                 hr = proc_input(self.mft.raw(), 0, sample.raw(), 0);
             }
             if hr < 0 {
@@ -647,7 +662,7 @@ impl MfDolbyDecoder {
                 return Ok(None);
             }
         }
-        self.drain_output(&mut samples_f32)?;
+        self.drain_output(&mut samples_f32, &mut first_pts_us)?;
 
         let ch = usize::from(self.channels.max(1));
         let frames = samples_f32.len() / ch;
@@ -659,7 +674,7 @@ impl MfDolbyDecoder {
             samples_f32,
             sample_rate: self.sample_rate,
             channels: self.channels,
-            pts_us: packet.pts_us,
+            pts_us: first_pts_us.unwrap_or(packet.pts_us),
             frames,
         }))
     }

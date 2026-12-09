@@ -54,16 +54,30 @@ fn sr_mode_label(mode: SrMode) -> &'static str {
 }
 
 #[inline]
-fn anime4k_for_enhance(
-    sr_enabled: bool,
-    sr_quality: SrQuality,
-    sr_mode: SrMode,
-) -> Option<Anime4kConfig> {
-    if sr_enabled && !matches!(sr_quality, SrQuality::Quality | SrQuality::Ultra) {
-        Some(Anime4kConfig::from_enhance(sr_quality, sr_mode))
-    } else {
-        None
+fn frame_uses_ai_sr(cfg: EnhanceConfig, frame_dims: Option<(u32, u32)>) -> bool {
+    if !cfg.uses_ai_sr() {
+        return false;
     }
+    let Some((w, h)) = frame_dims else {
+        return true;
+    };
+    if !cfg.fi_enabled {
+        return w <= 1920 && h <= 1080;
+    }
+    let max_h = match cfg.fi_resolution {
+        FiResolution::P480 => 480u32,
+        FiResolution::P720 => 720u32,
+        FiResolution::P1080 => 1080u32,
+        FiResolution::P1440 => 1440u32,
+        FiResolution::P2160 => 2160u32,
+    };
+    let (pw, ph) = if h > max_h {
+        let sw = ((w as f64 * (max_h as f64) / (h.max(1) as f64)).round() as u32).max(2) & !1;
+        (sw, max_h)
+    } else {
+        (w, h)
+    };
+    pw <= 1920 && ph <= 1080
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +92,12 @@ enum CachedNchwBuf {
 
 #[derive(Debug, Clone)]
 struct CachedNchwRender {
+    src_pts_us: i64,
+    src_luma_ptr: u64,
+    src_chroma_ptr: u64,
+    src_w: u32,
+    src_h: u32,
+    is_subframe: bool,
     sr_enabled: bool,
     sr_mode: SrMode,
     sr_quality: SrQuality,
@@ -93,7 +113,20 @@ struct CachedNchwRender {
     content_w: u32,
     content_h: u32,
     sharpen: AnimeSharpenConfig,
+    a4k_cfg: Option<Anime4kConfig>,
     active_ep: String,
+}
+
+impl CachedNchwRender {
+    #[inline]
+    fn matches_source(&self, decoded: &DecodedGpuFrame) -> bool {
+        !self.is_subframe
+            && self.src_pts_us == decoded.pts_us
+            && self.src_luma_ptr == decoded.luma_ptr
+            && self.src_chroma_ptr == decoded.chroma_ptr
+            && self.src_w == decoded.width
+            && self.src_h == decoded.height
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -829,12 +862,20 @@ impl GpuVideoPipeline {
             }
         }
         if re_present {
-            if let Err(err) = self.presenter.re_present_last(0) {
-                if err.is_device_lost() {
-                    tracing::warn!(error = %err, "DXGI device lost during re_present_last; recovering presenter");
-                    let _ = self.presenter.recover_after_device_lost();
+            match self.presenter.re_present_last(0) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = self.presenter.clear_black(0);
+                }
+                Err(err) => {
+                    if err.is_device_lost() {
+                        tracing::warn!(error = %err, "DXGI device lost during re_present_last; recovering presenter");
+                        let _ = self.presenter.recover_after_device_lost();
+                    }
                 }
             }
+        } else if !self.presenter.has_interop_frame() {
+            let _ = self.presenter.clear_black(0);
         }
         Ok(())
     }
@@ -845,6 +886,191 @@ impl GpuVideoPipeline {
             .map_err(|e| format!("GPU screenshot failed: {e}"))
     }
 
+    /// Captures the clean, un-split video frame even while A/B Compare is enabled, without
+    /// modifying or flickering the on-screen DirectComposition swapchain.
+    pub fn capture_clean_screenshot(
+        &mut self,
+        current_frame: Option<&DecodedGpuFrame>,
+        enhance: EnhanceConfig,
+        compare: CompareConfig,
+    ) -> Result<CapturedFrame, String> {
+        if !compare.enabled {
+            return self.capture_screenshot();
+        }
+        let Some(decoded) = current_frame else {
+            return Err("no active video frame".to_string());
+        };
+        let (out_w, out_h) = self.render_clean_rgba_out_for_screenshot(decoded, enhance)?;
+        self.presenter
+            .capture_cuda_rgba8(
+                self.rgba_out_buf.ptr(),
+                out_w,
+                out_h,
+                (out_w as usize) * 4,
+                self.stream.handle(),
+            )
+            .map_err(|e| format!("GPU screenshot failed: {e}"))
+    }
+
+    fn render_clean_rgba_out_for_screenshot(
+        &mut self,
+        decoded: &DecodedGpuFrame,
+        enhance: EnhanceConfig,
+    ) -> Result<(u32, u32), String> {
+        let (eff, _) =
+            self.resolve_effective_enhance_for_frame(enhance, Some((decoded.width, decoded.height)));
+        let (out_w, out_h) = eff.resolve_output_dims(decoded.width, decoded.height);
+
+        if let Some(cached) = self.cached_render.clone() {
+            if cached.matches_source(decoded)
+                && cached.sr_enabled == eff.sr_enabled
+                && cached.sr_mode == eff.sr_mode
+                && cached.sr_quality == eff.sr_quality
+                && cached.out_w == out_w
+                && cached.out_h == out_h
+            {
+                let src_ptr = match cached.buf {
+                    CachedNchwBuf::SrOut => self.sr_out_buf.ptr(),
+                    CachedNchwBuf::RifeMid => self.rife_mid_buf.ptr(),
+                    CachedNchwBuf::RifePrev => self.rife_prev_buf.ptr(),
+                    CachedNchwBuf::RifeQ1 => self.rife_q1_buf.ptr(),
+                    CachedNchwBuf::RifeQ3 => self.rife_q3_buf.ptr(),
+                    CachedNchwBuf::RifeBlend => self.rife_blend_buf.ptr(),
+                };
+                if !src_ptr.is_null() {
+                    self.ctx.make_current().map_err(|e| e.to_string())?;
+                    self.postprocess_nchw_to_rgba_scaled(
+                        decoded,
+                        src_ptr,
+                        cached.dtype,
+                        cached.tensor_w,
+                        cached.tensor_h,
+                        cached.content_w,
+                        cached.content_h,
+                        cached.order,
+                        out_w,
+                        out_h,
+                        cached.sharpen,
+                        cached.a4k_cfg,
+                        CompareConfig::default(),
+                    )?;
+                    return Ok((out_w, out_h));
+                }
+            }
+        }
+
+        self.ctx.make_current().map_err(|e| e.to_string())?;
+        let stream = self.stream.handle();
+        let pitch = out_w * 4;
+        let needed = (pitch as usize) * (out_h as usize);
+        ensure_rgba_out_size(&self.ctx, &self.stream, &mut self.rgba_out_buf, needed)?;
+
+        if !eff.sr_enabled {
+            self.kernels
+                .decoded_to_rgba8(decoded, self.rgba_out_buf.ptr(), pitch, out_w, out_h, stream)
+                .map_err(|e| e.to_string())?;
+            return Ok((out_w, out_h));
+        }
+
+        let use_ai_sr = eff.uses_ai_sr() && decoded.width <= 1920 && decoded.height <= 1080;
+        if !use_ai_sr {
+            let a4k_cfg = Anime4kConfig::from_enhance(eff.sr_quality, eff.sr_mode);
+            self.kernels
+                .anime4k_decoded_to_rgba8(
+                    decoded,
+                    self.rgba_out_buf.ptr(),
+                    pitch,
+                    out_w,
+                    out_h,
+                    a4k_cfg,
+                    &mut self.a4k_workspace,
+                    stream,
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok((out_w, out_h));
+        }
+
+        let (pad_w, pad_h, in_dtype, out_dtype, order, scale) = {
+            let sr = self
+                .sr_runner
+                .as_ref()
+                .ok_or_else(|| "SrRunner not initialized".to_string())?;
+            let (pw, ph) = sr
+                .padded_dims(decoded.width, decoded.height)
+                .map_err(|e| e.to_string())?;
+            (
+                pw,
+                ph,
+                sr.input_dtype(),
+                sr.output_dtype(),
+                map_channel_order(sr.channel_order()),
+                sr.scale(),
+            )
+        };
+        let sr_content_w = decoded.width * scale;
+        let sr_content_h = decoded.height * scale;
+        let out_pad_w = pad_w * scale;
+        let out_pad_h = pad_h * scale;
+        ensure_buf_size(
+            &self.stream,
+            &mut self.sr_in_buf,
+            3usize * pad_w as usize * pad_h as usize * dtype_bytes(in_dtype),
+        )?;
+        ensure_buf_size(
+            &self.stream,
+            &mut self.sr_out_buf,
+            3usize * out_pad_w as usize * out_pad_h as usize * dtype_bytes(out_dtype),
+        )?;
+        self.kernels
+            .decoded_to_nchw(
+                decoded,
+                self.sr_in_buf.ptr(),
+                in_dtype,
+                pad_w,
+                pad_h,
+                decoded.width,
+                decoded.height,
+                order,
+                stream,
+            )
+            .map_err(|e| e.to_string())?;
+        {
+            let sr = self.sr_runner.as_mut().unwrap();
+            sr.run_with_ptrs(
+                self.sr_in_buf.ptr(),
+                self.sr_out_buf.ptr(),
+                pad_w,
+                pad_h,
+                stream,
+                false,
+            )
+            .map_err(|e| format!("SR inference failed: {e}"))?;
+        }
+        let sharpen = if eff.sr_quality == SrQuality::Quality
+            && (sr_content_w < out_w || sr_content_h < out_h)
+        {
+            cuda_sharpen_for_enhance(SrQuality::Ultra, eff.sr_mode)
+        } else {
+            cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode)
+        };
+        self.postprocess_nchw_to_rgba_scaled(
+            decoded,
+            self.sr_out_buf.ptr(),
+            out_dtype,
+            out_pad_w,
+            out_pad_h,
+            sr_content_w,
+            sr_content_h,
+            order,
+            out_w,
+            out_h,
+            sharpen,
+            None,
+            CompareConfig::default(),
+        )?;
+        Ok((out_w, out_h))
+    }
+
     /// Captures either the currently presented (possibly upscaled) video frame or the clean
     /// original decoded NV12/P016 frame directly from CUDA VRAM into tightly packed RGBA8 bytes.
     pub fn capture_frame_rgba(
@@ -852,6 +1078,24 @@ impl GpuVideoPipeline {
         want_original: bool,
         current_frame: Option<&DecodedGpuFrame>,
         sr_enabled: bool,
+    ) -> Result<(u32, u32, bool, Vec<u8>), String> {
+        self.capture_frame_rgba_clean(
+            want_original,
+            current_frame,
+            EnhanceConfig {
+                sr_enabled,
+                ..EnhanceConfig::default()
+            },
+            CompareConfig::default(),
+        )
+    }
+
+    pub fn capture_frame_rgba_clean(
+        &mut self,
+        want_original: bool,
+        current_frame: Option<&DecodedGpuFrame>,
+        enhance: EnhanceConfig,
+        compare: CompareConfig,
     ) -> Result<(u32, u32, bool, Vec<u8>), String> {
         let Some(decoded) = current_frame else {
             return Err("no active video frame".to_string());
@@ -865,8 +1109,9 @@ impl GpuVideoPipeline {
             self.download_original_rgba_into(decoded, w, h, pitch, &mut bytes)?;
             return Ok((w, h, false, bytes));
         }
-        let frame = self.capture_screenshot()?;
-        let upscaled = sr_enabled || frame.width > decoded.width || frame.height > decoded.height;
+        let frame = self.capture_clean_screenshot(Some(decoded), enhance, compare)?;
+        let upscaled =
+            enhance.sr_enabled || frame.width > decoded.width || frame.height > decoded.height;
         Ok((frame.width, frame.height, upscaled, frame.rgba))
     }
 
@@ -877,6 +1122,24 @@ impl GpuVideoPipeline {
         want_original: bool,
         current_frame: Option<&DecodedGpuFrame>,
         sr_enabled: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.capture_frame_rgba_ipc_clean(
+            want_original,
+            current_frame,
+            EnhanceConfig {
+                sr_enabled,
+                ..EnhanceConfig::default()
+            },
+            CompareConfig::default(),
+        )
+    }
+
+    pub fn capture_frame_rgba_ipc_clean(
+        &mut self,
+        want_original: bool,
+        current_frame: Option<&DecodedGpuFrame>,
+        enhance: EnhanceConfig,
+        compare: CompareConfig,
     ) -> Result<Vec<u8>, String> {
         let Some(decoded) = current_frame else {
             return Err("no active video frame".to_string());
@@ -893,8 +1156,9 @@ impl GpuVideoPipeline {
             self.download_original_rgba_into(decoded, w, h, pitch, &mut payload[12..])?;
             return Ok(payload);
         }
-        let frame = self.capture_screenshot()?;
-        let upscaled = sr_enabled || frame.width > decoded.width || frame.height > decoded.height;
+        let frame = self.capture_clean_screenshot(Some(decoded), enhance, compare)?;
+        let upscaled =
+            enhance.sr_enabled || frame.width > decoded.width || frame.height > decoded.height;
         let mut payload = Vec::with_capacity(12 + frame.rgba.len());
         payload.extend_from_slice(&frame.width.to_le_bytes());
         payload.extend_from_slice(&frame.height.to_le_bytes());
@@ -962,8 +1226,10 @@ impl GpuVideoPipeline {
     ) {
         let cfg = cfg.sanitized();
         self.trim_enhance_resources(cfg);
-        if let Some(tier) = sr_tier_for_quality(cfg) {
-            let _ = self.ensure_sr(tier);
+        if frame_uses_ai_sr(cfg, frame_dims) {
+            if let Some(tier) = sr_tier_for_quality(cfg) {
+                let _ = self.ensure_sr(tier);
+            }
         }
         if cfg.fi_enabled {
             let want_uhd = frame_dims.is_some_and(|(_, h)| {
@@ -1094,22 +1360,29 @@ impl GpuVideoPipeline {
     }
 
     /// Resolves effective enhance capabilities when ONNX runtime / models are unavailable.
-    fn resolve_effective_enhance(&mut self, requested: EnhanceConfig) -> (EnhanceConfig, FallbackState) {
+    fn resolve_effective_enhance_for_frame(
+        &mut self,
+        requested: EnhanceConfig,
+        frame_dims: Option<(u32, u32)>,
+    ) -> (EnhanceConfig, FallbackState) {
         let mut eff = requested.sanitized();
         let mut sr_fell_back = false;
         let mut rife_fell_back = false;
+        let need_ai_sr = frame_uses_ai_sr(eff, frame_dims);
 
-        if let Some(tier) = sr_tier_for_quality(eff) {
-            if self.ensure_sr(tier).is_err() {
-                eff.sr_quality = SrQuality::Balanced;
-                sr_fell_back = true;
+        if need_ai_sr {
+            if let Some(tier) = sr_tier_for_quality(eff) {
+                if self.ensure_sr(tier).is_err() {
+                    eff.sr_quality = SrQuality::Balanced;
+                    sr_fell_back = true;
+                }
             }
         }
         if eff.fi_enabled && self.ensure_rife().is_err() {
             eff.fi_enabled = false;
             rife_fell_back = true;
         }
-        if eff.fi_enabled && eff.uses_ai_sr() {
+        if eff.fi_enabled && need_ai_sr && eff.uses_ai_sr() {
             let compatible = match (&self.rife_runner, &self.sr_runner) {
                 (Some(r), Some(s)) => {
                     r.output_dtype() == s.input_dtype() && r.channel_order() == s.channel_order()
@@ -1138,11 +1411,13 @@ impl GpuVideoPipeline {
         compare: CompareConfig,
         sync_interval: u32,
     ) -> Result<FrameStepMetrics, String> {
-        let (eff, fallback) = self.resolve_effective_enhance(cfg);
+        let (eff, fallback) =
+            self.resolve_effective_enhance_for_frame(cfg, Some((decoded.width, decoded.height)));
         let (out_w, out_h) = eff.resolve_output_dims(decoded.width, decoded.height);
 
         if let Some(cached) = self.cached_render.clone() {
-            if cached.sr_enabled == eff.sr_enabled
+            if cached.matches_source(decoded)
+                && cached.sr_enabled == eff.sr_enabled
                 && cached.sr_mode == eff.sr_mode
                 && cached.sr_quality == eff.sr_quality
                 && cached.fi_enabled == eff.fi_enabled
@@ -1175,7 +1450,7 @@ impl GpuVideoPipeline {
                         cached.out_w,
                         cached.out_h,
                         cached.sharpen,
-                        anime4k_for_enhance(cached.sr_enabled, cached.sr_quality, cached.sr_mode),
+                        cached.a4k_cfg,
                         compare,
                     )?;
                     self.ev1
@@ -1341,7 +1616,8 @@ impl GpuVideoPipeline {
     where
         F: FnMut(i64, bool, bool) -> PaceAction,
     {
-        let (eff, fallback) = self.resolve_effective_enhance(cfg);
+        let (eff, fallback) =
+            self.resolve_effective_enhance_for_frame(cfg, Some((decoded.width, decoded.height)));
         self.process_and_present_enhance_inner(
             decoded,
             eff,
@@ -1483,8 +1759,12 @@ impl GpuVideoPipeline {
                 });
             }
 
-            if !eff.uses_ai_sr() {
-                // Fast / Balanced: NVRTC CUDA Anime4K perceptual & CNN shader pipeline directly to (out_w, out_h).
+            // TensorRT SR profiles cap inputs at 1088x1920; native >1080p frames use multi-CNN CUDA Anime4K cleanly.
+            let use_ai_sr_path_a =
+                eff.uses_ai_sr() && decoded.width <= 1920 && decoded.height <= 1080;
+
+            if !use_ai_sr_path_a {
+                // Fast / Balanced / >1080p Quality+Ultra: NVRTC CUDA Anime4K perceptual & CNN shader pipeline directly to (out_w, out_h).
                 let pitch = out_w * 4;
                 let needed = (pitch as usize) * (out_h as usize);
                 ensure_rgba_out_size(&self.ctx, &self.stream, &mut self.rgba_out_buf, needed)?;
@@ -1527,7 +1807,15 @@ impl GpuVideoPipeline {
                 self.timing_ring.end_span(timing_slot, span, stream)?;
                 self.timing_ring.commit_frame(timing_slot);
 
-                let ep = format_enhance_ep(eff, fi_mult, None, None, fallback);
+                let ep_eff = if eff.uses_ai_sr() {
+                    EnhanceConfig {
+                        sr_quality: SrQuality::Balanced,
+                        ..eff
+                    }
+                } else {
+                    eff
+                };
+                let ep = format_enhance_ep(ep_eff, fi_mult, None, None, fallback);
                 if matches!(pace_fn(decoded.pts_us, false, true), PaceAction::Interrupt) {
                     self.timing_ring.harvest_completed();
                     let cuda_pre_ms = self.timing_ring.last_pre_ms;
@@ -1645,7 +1933,13 @@ impl GpuVideoPipeline {
                 sr_stats.active_ep
             };
             self.timing_ring.end_span(timing_slot, sr_span, stream)?;
-            let sharpen = cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode);
+            let sharpen = if eff.sr_quality == SrQuality::Quality
+                && (sr_content_w < out_w || sr_content_h < out_h)
+            {
+                cuda_sharpen_for_enhance(SrQuality::Ultra, eff.sr_mode)
+            } else {
+                cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode)
+            };
             let sr_ep = format_enhance_ep(eff, fi_mult, None, Some(sr_ep_raw), fallback);
 
             let post_span = self.timing_ring.start_span(
@@ -1698,6 +1992,12 @@ impl GpuVideoPipeline {
             let cuda_pre_ms = self.timing_ring.last_pre_ms;
             let sr_ms = self.timing_ring.last_sr_ms;
             self.cached_render = Some(CachedNchwRender {
+                src_pts_us: decoded.pts_us,
+                src_luma_ptr: decoded.luma_ptr,
+                src_chroma_ptr: decoded.chroma_ptr,
+                src_w: decoded.width,
+                src_h: decoded.height,
+                is_subframe: false,
                 sr_enabled: eff.sr_enabled,
                 sr_mode: eff.sr_mode,
                 sr_quality: eff.sr_quality,
@@ -1713,6 +2013,7 @@ impl GpuVideoPipeline {
                 content_w: sr_content_w,
                 content_h: sr_content_h,
                 sharpen,
+                a4k_cfg: None,
                 active_ep: sr_ep.clone(),
             });
             self.last_output_width = out_w;
@@ -2880,15 +3181,35 @@ impl GpuVideoPipeline {
         *present_ms += self.present_rgba_out(out_w, out_h, sync_interval)?;
         *frames_presented += 1;
 
+        let ep_eff = if !use_ai_sr && eff.uses_ai_sr() {
+            EnhanceConfig {
+                sr_quality: SrQuality::Balanced,
+                ..eff
+            }
+        } else {
+            eff
+        };
         let ep_now = format_enhance_ep_with_overload(
-            eff,
+            ep_eff,
             fi_mult,
             active_ep_rife.or_else(|| self.rife_runner.as_ref().map(|r| r.active_ep())),
-            active_ep_sr.or_else(|| self.sr_runner.as_ref().map(|s| s.active_ep())),
+            active_ep_sr.or_else(|| {
+                if use_ai_sr {
+                    self.sr_runner.as_ref().map(|s| s.active_ep())
+                } else {
+                    None
+                }
+            }),
             FallbackState::None,
             sr_overload_auto,
         );
         self.cached_render = Some(CachedNchwRender {
+            src_pts_us: decoded.pts_us,
+            src_luma_ptr: decoded.luma_ptr,
+            src_chroma_ptr: decoded.chroma_ptr,
+            src_w: decoded.width,
+            src_h: decoded.height,
+            is_subframe,
             sr_enabled: eff.sr_enabled,
             sr_mode: eff.sr_mode,
             sr_quality: eff.sr_quality,
@@ -2904,6 +3225,7 @@ impl GpuVideoPipeline {
             content_w: content_scaled_w,
             content_h: content_scaled_h,
             sharpen,
+            a4k_cfg,
             active_ep: ep_now,
         });
 
@@ -3752,6 +4074,78 @@ mod tests {
 
         pipeline.clear_black();
         pipeline.release_all_enhance_sessions();
+        drop(frames);
+    }
+
+    #[test]
+    fn frame_uses_ai_sr_gates_above_1080p_and_clean_screenshot_ignores_compare() {
+        let ai_only = EnhanceConfig {
+            sr_enabled: true,
+            sr_quality: SrQuality::Quality,
+            fi_enabled: false,
+            ..EnhanceConfig::default()
+        };
+        assert!(frame_uses_ai_sr(ai_only, Some((1920, 1080))));
+        assert!(!frame_uses_ai_sr(ai_only, Some((2560, 1080))));
+        assert!(!frame_uses_ai_sr(ai_only, Some((3840, 2160))));
+
+        let ai_fi_1080 = EnhanceConfig {
+            fi_enabled: true,
+            fi_resolution: FiResolution::P1080,
+            ..ai_only
+        };
+        assert!(frame_uses_ai_sr(ai_fi_1080, Some((3840, 2160))));
+
+        let ai_fi_4k = EnhanceConfig {
+            fi_enabled: true,
+            fi_resolution: FiResolution::P2160,
+            ..ai_only
+        };
+        assert!(!frame_uses_ai_sr(ai_fi_4k, Some((3840, 2160))));
+
+        let Ok(mut pipeline) = GpuVideoPipeline::new_offscreen(1280, 720) else {
+            return;
+        };
+        let Some((_w, _h, fps, _decoder, frames)) =
+            decode_sample_frames(pipeline.cuda_context().handle(), 1)
+        else {
+            return;
+        };
+        let f0 = &frames[0];
+        let a4k_cfg = EnhanceConfig {
+            sr_enabled: true,
+            sr_mode: SrMode::A,
+            sr_quality: SrQuality::Balanced,
+            target_scale: TargetScale::X2,
+            ..EnhanceConfig::default()
+        };
+        let cmp = CompareConfig {
+            enabled: true,
+            split_ratio: 0.5,
+        };
+        let _ = pipeline
+            .process_and_present_enhance(f0, a4k_cfg, fps, cmp, 0, false, |_| true)
+            .expect("present compare");
+        let clean = pipeline
+            .capture_clean_screenshot(Some(f0), a4k_cfg, cmp)
+            .expect("clean screenshot");
+        let _ = pipeline
+            .process_and_present_enhance(
+                f0,
+                a4k_cfg,
+                fps,
+                CompareConfig::default(),
+                0,
+                false,
+                |_| true,
+            )
+            .expect("present unsplit");
+        let expected = pipeline.capture_screenshot().expect("unsplit screenshot");
+        assert_eq!(clean.width, expected.width);
+        assert_eq!(clean.height, expected.height);
+        assert_eq!(clean.rgba, expected.rgba);
+        pipeline.clear_black();
+        assert!(pipeline.capture_screenshot().is_err());
         drop(frames);
     }
 }

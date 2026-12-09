@@ -1,11 +1,12 @@
 import { alpha, Box, Typography } from '@mui/material'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { filterComments } from '@/danmaku/filter'
 import { isTauriRuntime } from '@/lib/tauriIpc'
 import { preparedUrlForPath } from '@/platform/prepared'
 import { usePlayerCommands } from '@/player/commands'
 import {
   countCommentsInRange,
-  getSortedCommentTimes,
+  getShiftedCommentTimes,
 } from '@/player/commentTimestamps'
 import { useOpEdMarks } from '@/player/useOpEdMarks'
 import { usePlayerStore } from '@/store/playerStore'
@@ -64,6 +65,15 @@ export const ProgressBar = ({
   const currentTime = liveTime >= 0 ? liveTime : lastTimeRef.current
   const bufferedEnd = usePlayerStore((s) => s.playback.bufferedEnd)
   const comments = usePlayerStore((s) => s.comments)
+  const danmakuFilters = usePlayerStore((s) => s.danmakuSettings.filters)
+  const mergeDuplicates = usePlayerStore(
+    (s) => s.danmakuSettings.mergeDuplicates
+  )
+  const danmakuOffset = usePlayerStore((s) => s.danmakuSettings.offset)
+  const filteredComments = useMemo(
+    () => filterComments(comments, danmakuFilters, mergeDuplicates),
+    [comments, danmakuFilters, mergeDuplicates]
+  )
   const media = usePlayerStore((s) => s.media)
   const holdControls = usePlayerStore((s) => s.holdControls)
 
@@ -212,13 +222,20 @@ export const ProgressBar = ({
     setFrameRatio(null)
   }, [externalHoverRatio, hasDuration, hoverRatio, queueFrame, clearFrameTimer])
 
-  const sortedTimes = useMemo(() => getSortedCommentTimes(comments), [comments])
+  const sortedTimes = useMemo(
+    () => getShiftedCommentTimes(filteredComments, danmakuOffset),
+    [filteredComments, danmakuOffset]
+  )
   const commentsNearTip = useMemo(() => {
     if (!showTip || sortedTimes.length === 0) return 0
-    return countCommentsInRange(sortedTimes, tipTime - 5, tipTime + 5)
-  }, [showTip, tipTime, sortedTimes])
+    return countCommentsInRange(
+      sortedTimes,
+      Math.max(0, tipTime - 5),
+      Math.min(duration, tipTime + 5)
+    )
+  }, [showTip, tipTime, duration, sortedTimes])
 
-  const marks = useOpEdMarks(comments, duration)
+  const marks = useOpEdMarks(filteredComments, duration, danmakuOffset)
 
   // Hidden decoder for the hover thumbnail. Created lazily, reused per media.
   const canvasRef = useRef<HTMLCanvasElement>(null)

@@ -382,9 +382,9 @@ const PlaybackSettingsPage = () => {
           label="长按倍速"
           sub="HOLD · ← →"
           unit="×"
-          value={playback.holdSpeed}
+          value={Math.min(4, playback.holdSpeed)}
           min={1.5}
-          max={8}
+          max={4}
           step={0.5}
           onChange={(v) => updatePlaybackSettings({ holdSpeed: v })}
         />

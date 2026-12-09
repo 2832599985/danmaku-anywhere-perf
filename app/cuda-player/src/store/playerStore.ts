@@ -1022,6 +1022,11 @@ export const usePlayerStore = create<PlayerStore>()(
             Number.isFinite(p.playbackSettings.volume)
               ? clamp(p.playbackSettings.volume, 0, 1)
               : current.playbackSettings.volume,
+          holdSpeed:
+            typeof p.playbackSettings?.holdSpeed === 'number' &&
+            Number.isFinite(p.playbackSettings.holdSpeed)
+              ? clamp(p.playbackSettings.holdSpeed, 1.5, 4)
+              : current.playbackSettings.holdSpeed,
           muted:
             typeof p.playbackSettings?.muted === 'boolean'
               ? p.playbackSettings.muted

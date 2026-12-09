@@ -335,4 +335,74 @@ describe('CudaVideoAdapter', () => {
     expect(adapter.paused).toBe(true)
     adapter.destroy()
   })
+
+  it('handles EOF within 400ms of play(), resets 3x hold-speed across openPath(..., 1), and recovers from transient errors', async () => {
+    const adapter = new CudaVideoAdapter()
+    engineOpenMock.mockResolvedValueOnce({
+      ...INITIAL_PLAYBACK_STATE,
+      filePath: 'D:\\Short.mkv',
+      videoWidth: 1920,
+      videoHeight: 1080,
+      duration: 10,
+      currentTime: 9.9,
+      playing: false,
+      rate: 3,
+    })
+    // Opening with initialRate = 1 must reset Rust's sticky 3x hold-speed back to 1x
+    await adapter.openPath('D:\\Short.mkv', 1)
+    expect(adapter.playbackRate).toBe(1)
+    expect(engineSetRateMock).toHaveBeenCalledWith(1)
+
+    const lifecycle: string[] = []
+    adapter.addEventListener('pause', () => lifecycle.push('pause'))
+    adapter.addEventListener('ended', () => lifecycle.push('ended'))
+
+    enginePlayMock.mockResolvedValueOnce({
+      ...INITIAL_PLAYBACK_STATE,
+      filePath: 'D:\\Short.mkv',
+      videoWidth: 1920,
+      videoHeight: 1080,
+      duration: 10,
+      currentTime: 9.9,
+      playing: true,
+    })
+    await adapter.play()
+    // Immediate EOF (<400ms playingGuardUntil) must flip paused=true and emit pause -> ended
+    emitSnap({
+      filePath: 'D:\\Short.mkv',
+      videoWidth: 1920,
+      videoHeight: 1080,
+      duration: 10,
+      currentTime: 10,
+      playing: false,
+      ended: true,
+    })
+    expect(adapter.paused).toBe(true)
+    expect(adapter.ended).toBe(true)
+    expect(lifecycle).toEqual(['pause', 'ended'])
+
+    // Forward seek to duration while ended must remain ended without calling engineSeek
+    engineSeekMock.mockClear()
+    adapter.currentTime = 10
+    expect(adapter.ended).toBe(true)
+    expect(engineSeekMock).not.toHaveBeenCalled()
+
+    // Error -> clean snapshot recovery must clear error and resume time sync
+    emitSnap({ filePath: 'D:\\Short.mkv', error: 'transient VRAM OOM' })
+    expect(adapter.error?.message).toBe('transient VRAM OOM')
+    emitSnap({
+      filePath: 'D:\\Short.mkv',
+      videoWidth: 1920,
+      videoHeight: 1080,
+      duration: 10,
+      currentTime: 4.5,
+      playing: true,
+      ended: false,
+      error: null,
+    })
+    expect(adapter.error).toBeNull()
+    expect(adapter.paused).toBe(false)
+    expect(adapter.currentTime).toBeCloseTo(4.5, 1)
+    adapter.destroy()
+  })
 })

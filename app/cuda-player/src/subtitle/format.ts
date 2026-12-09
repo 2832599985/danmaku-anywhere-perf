@@ -392,7 +392,8 @@ const parseAss = (raw: string): SubtitleCue[] => {
           return index >= 0 ? (parts[index] ?? '').trim() : ''
         }
         const alignRaw = Number(field('alignment')) || 2
-        styles.set(field('name').replace(/^\*/, ''), {
+        const styleName = field('name').replace(/^\*/, '')
+        const styleDef: AssStyle = {
           size: Number(field('fontsize')) || 0,
           italic: field('italic') === '-1' || field('italic') === '1',
           align:
@@ -400,7 +401,9 @@ const parseAss = (raw: string): SubtitleCue[] => {
               ? legacyAlign(alignRaw)
               : (validAlign(alignRaw) ?? 2),
           marginV: Number(field('marginv')) || 0,
-        })
+        }
+        styles.set(styleName, styleDef)
+        styles.set(styleName.toLowerCase(), styleDef)
       }
     } else if (section === 'events') {
       if (key === 'format') {
@@ -441,6 +444,7 @@ const parseAss = (raw: string): SubtitleCue[] => {
     styles.get(name) ??
     styles.get(name.toLowerCase()) ??
     styles.get('Default') ??
+    styles.get('default') ??
     styles.values().next().value
 
   // Sizes are relative to the style most dialogue uses: that one renders at

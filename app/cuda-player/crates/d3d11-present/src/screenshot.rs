@@ -347,17 +347,24 @@ pub fn write_dib_to_clipboard(dib: &[u8]) -> Result<()> {
 }
 
 fn write_png_atomic(target: &Path, data: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = target.with_extension("png.tmp");
+    let nonce = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("png.{}.{nonce}.tmp", std::process::id()));
     fs::write(&tmp, data)?;
     if target.exists() {
         let _ = fs::remove_file(target);
     }
-    fs::rename(&tmp, target)?;
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

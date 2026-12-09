@@ -384,17 +384,22 @@ export const tauriPlatform: Platform = {
     )
     const { LogicalPosition, LogicalSize } = await import('@tauri-apps/api/dpi')
     const win = getCurrentWindow()
+    const wasMaximized = await win.isMaximized()
+    if (wasMaximized) {
+      await win.unmaximize()
+      // Allow Win32 to restore the normal unmaximized window rect before reading geometry.
+      await new Promise<void>((r) => window.setTimeout(r, 40))
+    }
     if (!miniRestore) {
-      // Remember the geometry ONCE: a second enter (window re-sized while
-      // mini) must not overwrite the normal-window state with the mini one.
+      // Remember the unmaximized geometry ONCE: a second enter (window re-sized
+      // while mini) must not overwrite the normal-window state with the mini one.
       const scale = await win.scaleFactor()
       miniRestore = {
-        maximized: await win.isMaximized(),
+        maximized: wasMaximized,
         size: (await win.innerSize()).toLogical(scale),
         position: (await win.outerPosition()).toLogical(scale),
       }
     }
-    if (await win.isMaximized()) await win.unmaximize()
     // tauri.conf.json sets an 880x560 minimum for the normal layout.
     await win.setMinSize(new LogicalSize(MINI_MIN_WIDTH, MINI_MIN_HEIGHT))
     await win.setSize(new LogicalSize(width, height))

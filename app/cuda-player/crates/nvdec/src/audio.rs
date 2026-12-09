@@ -556,10 +556,21 @@ impl WsolaStretcher {
 
     fn needed_lookahead_frames(&self, rate: f32) -> usize {
         if (rate - 1.0).abs() <= 0.015 {
-            self.syn_hop + 64
+            if self.stretch_active {
+                let base = self.ideal_idx.ceil().max(0.0) as usize;
+                base + self.syn_hop + self.search_radius + 64
+            } else {
+                self.syn_hop + 64
+            }
         } else {
             let hop_in = ((self.syn_hop as f64) * f64::from(rate)).ceil() as usize;
-            self.win_len + self.search_radius * 2 + hop_in + 64
+            let base = if self.stretch_active {
+                self.ideal_idx.ceil().max(0.0) as usize
+            } else {
+                0
+            };
+            (base + self.win_len + self.search_radius + 64)
+                .max(self.win_len + self.search_radius * 2 + hop_in + 64)
         }
     }
 
@@ -591,7 +602,23 @@ impl WsolaStretcher {
                         self.out_pts.push_back(block_start_pts + (k as f64) * dt);
                     }
                     self.discard_in_prefix(best + h);
+                } else {
+                    // Close out <12ms tail cleanly without replaying already-consumed [0..ideal_idx] samples.
+                    let skip = (self.ideal_idx.round().max(0.0) as usize).min(avail);
+                    self.discard_in_prefix(skip);
+                    let rem = self.in_frames();
+                    for k in 0..rem {
+                        let w_in = self.hann[k.min(h.saturating_sub(1))];
+                        let pts = self.in_pts[k];
+                        for c in 0..ch {
+                            let tail = if k < h { self.prev_tail[k * ch + c] } else { 0.0 };
+                            self.out_pcm.push_back(tail + self.in_pcm[k * ch + c] * w_in);
+                        }
+                        self.out_pts.push_back(pts);
+                    }
+                    self.discard_in_prefix(rem);
                 }
+                self.prev_tail.fill(0.0);
                 self.stretch_active = false;
                 self.ideal_idx = 0.0;
             }
@@ -718,23 +745,49 @@ impl WsolaStretcher {
         if avail < w {
             let step = f64::from(rate).clamp(0.25, 4.0);
             let mut pos = if self.stretch_active {
-                self.ideal_idx.min((avail - 1) as f64)
+                self.ideal_idx.max(0.0)
             } else {
                 0.0
             };
+            let mut out_k = 0usize;
             while (pos.floor() as usize) < avail {
                 let idx = (pos.floor() as usize).min(avail - 1);
                 let idx1 = (idx + 1).min(avail - 1);
                 let frac = (pos - (idx as f64)).clamp(0.0, 1.0) as f32;
                 let pts = self.in_pts[idx];
+                let w_in = if self.stretch_active && out_k < h {
+                    self.hann[out_k]
+                } else {
+                    1.0
+                };
                 for c in 0..ch {
                     let s0 = self.in_pcm[idx * ch + c];
                     let s1 = self.in_pcm[idx1 * ch + c];
-                    self.out_pcm.push_back(s0 + (s1 - s0) * frac);
+                    let interp = s0 + (s1 - s0) * frac;
+                    let tail = if self.stretch_active && out_k < h {
+                        self.prev_tail[out_k * ch + c]
+                    } else {
+                        0.0
+                    };
+                    self.out_pcm.push_back(tail + interp * w_in);
                 }
                 self.out_pts.push_back(pts);
+                out_k += 1;
                 pos += step;
             }
+            // If `ideal_idx >= avail`, fade out remaining `prev_tail` smoothly without waveform click.
+            if self.stretch_active && out_k == 0 && !self.in_pts.is_empty() {
+                let last_pts = *self.in_pts.back().unwrap();
+                let dt_media = step / f64::from(self.dst_rate.max(1));
+                let fade_n = (h / 2).max(1);
+                for k in 0..fade_n {
+                    for c in 0..ch {
+                        self.out_pcm.push_back(self.prev_tail[k * ch + c]);
+                    }
+                    self.out_pts.push_back(last_pts + (k as f64) * dt_media);
+                }
+            }
+            self.prev_tail.fill(0.0);
             self.in_pcm.clear();
             self.in_pts.clear();
             self.stretch_active = false;
@@ -803,6 +856,14 @@ impl WsolaStretcher {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LatencySegment {
+    wall_secs: f64,
+    media_start: f64,
+    media_end: f64,
+    rate: f64,
+}
+
 struct AudioQueue {
     chunks: VecDeque<QueuedChunk>,
     media_secs: f64,
@@ -817,6 +878,7 @@ struct AudioQueue {
     was_playing: bool,
     env_gain: f32,
     last_out_frame: Vec<f32>,
+    latency_history: VecDeque<LatencySegment>,
 }
 
 impl AudioQueue {
@@ -835,6 +897,7 @@ impl AudioQueue {
             was_playing: false,
             env_gain: 0.0,
             last_out_frame: vec![0.0; 16],
+            latency_history: VecDeque::with_capacity(64),
         }
     }
 
@@ -861,6 +924,69 @@ impl AudioQueue {
         self.wsola.reset();
         self.env_gain = 0.0;
         self.last_out_frame.fill(0.0);
+        self.latency_history.clear();
+    }
+
+    /// Computes the exact audible media timestamp `hw_latency_secs` of wall-clock audio prior to
+    /// the start of the current callback buffer (`current_start_media`), accounting for the actual
+    /// per-callback playback rates of samples still queued inside the WASAPI hardware ring buffer.
+    fn record_and_resolve_audible_pts(
+        &mut self,
+        current_start_media: f64,
+        cb_wall_secs: f64,
+        current_rate: f64,
+        hw_latency_secs: f64,
+    ) -> f64 {
+        if let Some(prev) = self.latency_history.back_mut() {
+            if current_start_media >= prev.media_start {
+                prev.media_end = current_start_media;
+            }
+        }
+
+        let audible = if hw_latency_secs <= 1e-6 {
+            current_start_media
+        } else if self.latency_history.is_empty() {
+            current_start_media - hw_latency_secs * current_rate
+        } else {
+            let mut rem = hw_latency_secs;
+            let mut resolved = None;
+            for seg in self.latency_history.iter().rev() {
+                if seg.wall_secs <= 1e-9 {
+                    continue;
+                }
+                if rem <= seg.wall_secs {
+                    let frac_from_end = (rem / seg.wall_secs).clamp(0.0, 1.0);
+                    resolved =
+                        Some(seg.media_end - frac_from_end * (seg.media_end - seg.media_start));
+                    rem = 0.0;
+                    break;
+                }
+                rem -= seg.wall_secs;
+            }
+            if let Some(pts) = resolved {
+                pts
+            } else {
+                let oldest = self.latency_history.front().unwrap();
+                oldest.media_start - rem * oldest.rate
+            }
+        };
+
+        if cb_wall_secs > 1e-9 {
+            self.latency_history.push_back(LatencySegment {
+                wall_secs: cb_wall_secs,
+                media_start: current_start_media,
+                media_end: current_start_media + cb_wall_secs * current_rate,
+                rate: current_rate,
+            });
+            let mut total_wall: f64 = self.latency_history.iter().map(|s| s.wall_secs).sum();
+            while self.latency_history.len() > 2 && total_wall > 1.25 {
+                if let Some(dropped) = self.latency_history.pop_front() {
+                    total_wall -= dropped.wall_secs;
+                }
+            }
+        }
+
+        audible
     }
 
     fn buffered_secs(&self) -> f64 {
@@ -1354,6 +1480,7 @@ pub struct AudioPlayer {
     device_channels: Option<u16>,
     device_name: Option<String>,
     disconnected: Arc<AtomicBool>,
+    forced_headless: bool,
 }
 
 fn env_flag_enabled(name: &str) -> bool {
@@ -1368,6 +1495,11 @@ fn env_flag_enabled(name: &str) -> bool {
 impl AudioPlayer {
     /// Initializes a `cpal` WASAPI audio output stream on Windows default output device.
     pub fn new(clock: MasterClock) -> Result<Self> {
+        let queue = Arc::new(Mutex::new(AudioQueue::new()));
+        Self::open_with_queue(clock, queue)
+    }
+
+    fn open_with_queue(clock: MasterClock, queue: Arc<Mutex<AudioQueue>>) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -1381,7 +1513,6 @@ impl AudioPlayer {
         let config: StreamConfig = supported.into();
         let dst_rate = config.sample_rate;
         let dst_channels = config.channels;
-        let queue = Arc::new(Mutex::new(AudioQueue::new()));
 
         let disconnected = Arc::new(AtomicBool::new(false));
         let stream = build_cpal_stream(
@@ -1406,6 +1537,7 @@ impl AudioPlayer {
             device_channels: Some(dst_channels),
             device_name,
             disconnected,
+            forced_headless: false,
         })
     }
 
@@ -1423,6 +1555,7 @@ impl AudioPlayer {
                 device_channels: None,
                 device_name: None,
                 disconnected: Arc::new(AtomicBool::new(false)),
+                forced_headless: true,
             };
         }
         match Self::new(clock.clone()) {
@@ -1437,8 +1570,24 @@ impl AudioPlayer {
                     device_channels: None,
                     device_name: None,
                     disconnected: Arc::new(AtomicBool::new(false)),
+                    forced_headless: false,
                 }
             }
+        }
+    }
+
+    /// Attempts to re-open the default WASAPI output endpoint if the player started without
+    /// speakers or the previous USB/Bluetooth endpoint disconnected (unless forced headless).
+    pub fn ensure_output_stream(&mut self) {
+        if self.forced_headless || self.has_hardware_output() {
+            return;
+        }
+        if let Ok(rebuilt) = Self::open_with_queue(self.clock.clone(), Arc::clone(&self.queue)) {
+            tracing::info!(
+                device = rebuilt.device_name.as_deref().unwrap_or("default"),
+                "recovered WASAPI audio output stream"
+            );
+            *self = rebuilt;
         }
     }
 
@@ -1644,21 +1793,41 @@ fn render_into_f32_slice(
     let rate = clock.rate();
     let gain = clock.effective_gain();
 
-    let rendered_start_pts = {
+    let audible_pts = {
         let mut q = queue.lock();
         if q.epoch != epoch {
             q.flush(0.0, epoch);
         }
-        q.render_f32(out, dst_rate, dst_channels, playing, rate, gain)
+        if !playing {
+            q.latency_history.clear();
+        }
+        let target_rate = f64::from(rate).clamp(0.25, 4.0);
+        let pts = q.render_f32(out, dst_rate, dst_channels, playing, rate, gain);
+        if playing {
+            if let Some(start_media_secs) = pts {
+                let out_frames = out.len() / usize::from(dst_channels.max(1));
+                let cb_secs = (out_frames as f64) / f64::from(dst_rate.max(1));
+                Some(q.record_and_resolve_audible_pts(
+                    start_media_secs,
+                    cb_secs,
+                    target_rate,
+                    hw_latency_secs,
+                ))
+            } else {
+                q.latency_history.clear();
+                None
+            }
+        } else {
+            None
+        }
     };
 
     if !playing {
         return;
     }
 
-    match rendered_start_pts {
-        Some(start_media_secs) => {
-            let audible_now = start_media_secs - hw_latency_secs * f64::from(rate);
+    match audible_pts {
+        Some(audible_now) => {
             clock.on_audio_rendered(audible_now, epoch);
         }
         None => clock.clear_audio_sync(),
@@ -1947,6 +2116,39 @@ mod tests {
         clock.play();
         render_into_f32_slice(&mut cb, &clock, &queue, 48_000, 2, 0.0);
         assert!(cb[0].abs() < 0.05, "hard resume pop detected: first sample={}", cb[0]);
+    }
+
+    #[test]
+    fn rate_drop_3x_to_half_and_hw_latency_transition_remain_monotonic() {
+        let clock = MasterClock::new();
+        clock.set_rate(1.0);
+        clock.play();
+        let queue = Mutex::new(AudioQueue::new());
+        push_sine_stream(&queue, 48_000, 440.0, 5.0);
+
+        let mut cb = vec![0.0f32; 480 * 2];
+        let hw_latency = 0.032; // 32ms WASAPI ring buffer
+        let mut prev_pos = 0.0f64;
+
+        for step in 0..45 {
+            if step == 10 {
+                clock.set_rate(3.0);
+            } else if step == 22 {
+                clock.set_rate(0.5);
+            } else if step == 34 {
+                clock.set_rate(1.0);
+            }
+            render_into_f32_slice(&mut cb, &clock, &queue, 48_000, 2, hw_latency);
+            if step >= 4 {
+                let pos = clock.position_secs();
+                assert!(
+                    pos + 0.005 >= prev_pos,
+                    "MasterClock jumped backward at step={step} (rate={}): {prev_pos:.4}s -> {pos:.4}s",
+                    clock.rate()
+                );
+                prev_pos = pos;
+            }
+        }
     }
 }
 

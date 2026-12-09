@@ -72,9 +72,10 @@ pub(crate) fn apply_default_sr_trt_profile(
     if config.ep_policy == EpPolicy::CudaOnly || has_trt_profile_config(config) {
         return;
     }
-    let Some(input_name) = manifest_entry.and_then(|e| e.input_names.first()) else {
-        return;
-    };
+    let input_name = manifest_entry
+        .and_then(|e| e.input_names.first().map(String::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("input");
     config.trt_profile_min_shapes = Some(format!("{input_name}:1x3x64x64"));
     config.trt_profile_opt_shapes = Some(format!("{input_name}:1x3x1088x1920"));
     config.trt_profile_max_shapes = Some(format!("{input_name}:1x3x1088x1920"));

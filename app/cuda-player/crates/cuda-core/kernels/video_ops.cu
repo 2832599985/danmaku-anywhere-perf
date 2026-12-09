@@ -2,11 +2,13 @@
 // Compiled at runtime by NVRTC with ZERO external CUDA header #includes.
 
 __device__ __forceinline__ float dev_clamp(float v, float lo, float hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
+    if (!(v > lo)) return lo;
+    return v > hi ? hi : v;
 }
 
 __device__ __forceinline__ float dev_clamp01(float v) {
-    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    if (!(v > 0.0f)) return 0.0f;
+    return v > 1.0f ? 1.0f : v;
 }
 
 __device__ __forceinline__ float dev_fabs(float v) {
@@ -1024,11 +1026,6 @@ extern "C" __global__ void compare_split_nchw_f32_rgba8(
     unsigned int dy = blockIdx.y * blockDim.y + threadIdx.y;
     if (dx >= out_w || dy >= out_h) return;
 
-    if (split_x > 0 && split_x < out_w && (dx + 1u == split_x || dx == split_x)) {
-        write_rgba8_pixel(dst_rgba, dst_pitch, dx, dy, 1.0f, 1.0f, 1.0f);
-        return;
-    }
-
     float r, g, b;
     if (dx >= split_x) {
         sample_yuv_rgb(
@@ -1062,11 +1059,6 @@ extern "C" __global__ void compare_split_nchw_f16_rgba8(
     unsigned int dx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int dy = blockIdx.y * blockDim.y + threadIdx.y;
     if (dx >= out_w || dy >= out_h) return;
-
-    if (split_x > 0 && split_x < out_w && (dx + 1u == split_x || dx == split_x)) {
-        write_rgba8_pixel(dst_rgba, dst_pitch, dx, dy, 1.0f, 1.0f, 1.0f);
-        return;
-    }
 
     float r, g, b;
     if (dx >= split_x) {
@@ -1103,9 +1095,8 @@ extern "C" __global__ void compare_split_rgba8(
 
     unsigned int* dst_row = (unsigned int*)(dst_rgba + (size_t)dy * pitch_bytes);
     const unsigned int* orig_row = (const unsigned int*)(orig_rgba + (size_t)dy * pitch_bytes);
-    bool has_divider = split_x > 0u && split_x < out_w;
 
-    if (dx0 + 3u < out_w && dx0 >= split_x + 1u && orig_rgba != dst_rgba
+    if (dx0 + 3u < out_w && dx0 >= split_x && orig_rgba != dst_rgba
         && (((size_t)(dst_row + dx0)) & 15u) == 0u
         && (((size_t)(orig_row + dx0)) & 15u) == 0u) {
         ((uint4*)(dst_row + dx0))[0] = ((const uint4*)(orig_row + dx0))[0];
@@ -1114,9 +1105,7 @@ extern "C" __global__ void compare_split_rgba8(
 
     for (unsigned int k = 0; k < 4u && (dx0 + k) < out_w; ++k) {
         unsigned int dx = dx0 + k;
-        if (has_divider && (dx + 1u == split_x || dx == split_x)) {
-            dst_row[dx] = 0xffffffffu;
-        } else if (dx >= split_x && orig_rgba != dst_rgba) {
+        if (dx >= split_x && orig_rgba != dst_rgba) {
             dst_row[dx] = orig_row[dx];
         }
     }
@@ -1134,11 +1123,6 @@ extern "C" __global__ void compare_overlay_decoded_to_rgba8(
     unsigned int dy = blockIdx.y * blockDim.y + threadIdx.y;
     if (dx >= out_w || dy >= out_h) return;
 
-    bool has_div = split_x > 0u && split_x < out_w;
-    if (has_div && (dx + 1u == split_x || dx == split_x)) {
-        write_rgba8_pixel(dst_rgba, dst_pitch, dx, dy, 1.0f, 1.0f, 1.0f);
-        return;
-    }
     if (dx < split_x) return;
 
     float r, g, b;
@@ -1513,7 +1497,7 @@ extern "C" __global__ void nchw_resize_sharpen_rgba8(
     int iy_max = dev_floor_i(((float)((blockIdx.y + 1u) * 8u - 1u) + 0.5f) * scale_y - 0.5f) + 2;
     int span_w = ix_max - ix_min + 1;
     int span_h = iy_max - iy_min + 1;
-    bool use_shared = (span_w > 0 && span_w <= 52 && span_h > 0 && span_h <= 14);
+    bool use_shared = (span_w >= 4 && span_w <= 52 && span_h >= 4 && span_h <= 14);
     if (use_shared) {
         int total = span_w * span_h;
         for (int i = tid; i < total; i += 256) {
@@ -1566,8 +1550,8 @@ extern "C" __global__ void nchw_resize_sharpen_rgba8(
     float min_g = 1e9f, max_g = -1e9f;
     float min_b = 1e9f, max_b = -1e9f;
     float y_patch[4][4];
-    int lx0 = ix - 1 - ix_min;
-    int ly0 = iy - 1 - iy_min;
+    int lx0 = use_shared ? dev_clamp_i(ix - 1 - ix_min, 0, span_w - 4) : (ix - 1 - ix_min);
+    int ly0 = use_shared ? dev_clamp_i(iy - 1 - iy_min, 0, span_h - 4) : (iy - 1 - iy_min);
     bool need_y = (sharpen_strength > 1e-5f || line_darken > 1e-5f);
 
     #pragma unroll
@@ -2987,7 +2971,7 @@ extern "C" __global__ void a4k_half4_upscale_rgba8(
         int ey = dev_floor_i(y_blk_end + ((float)(taps_y - 1) + 0.5f) * step_y - 0.5f) + 1;
         int span_w = ex - bx + 1;
         int span_h = ey - by + 1;
-        bool use_shared = (span_w > 0 && span_w <= 52 && span_h > 0 && span_h <= 14);
+        bool use_shared = (span_w >= 2 && span_w <= 52 && span_h >= 2 && span_h <= 14);
         if (use_shared) {
             int total = span_w * span_h;
             for (int i = tid; i < total; i += 256) {
@@ -3015,8 +2999,8 @@ extern "C" __global__ void a4k_half4_upscale_rgba8(
                 float fx = sx_f - (float)x0;
                 float4 p00, p10, p01, p11;
                 if (use_shared) {
-                    int lx = x0 - bx;
-                    int ly = y0 - by;
+                    int lx = dev_clamp_i(x0 - bx, 0, span_w - 2);
+                    int ly = dev_clamp_i(y0 - by, 0, span_h - 2);
                     p00 = u2_read_f16(s_tile[ly][lx]);
                     p10 = u2_read_f16(s_tile[ly][lx + 1]);
                     p01 = u2_read_f16(s_tile[ly + 1][lx]);
@@ -3048,7 +3032,7 @@ extern "C" __global__ void a4k_half4_upscale_rgba8(
     int iy_max = dev_floor_i(((float)((blockIdx.y + 1u) * 8u - 1u) + 0.5f) * scale_y - 0.5f) + 2;
     int span_w = ix_max - ix_min + 1;
     int span_h = iy_max - iy_min + 1;
-    bool use_shared = (span_w > 0 && span_w <= 52 && span_h > 0 && span_h <= 14);
+    bool use_shared = (span_w >= 4 && span_w <= 52 && span_h >= 4 && span_h <= 14);
     if (use_shared) {
         int total = span_w * span_h;
         for (int i = tid; i < total; i += 256) {
@@ -3078,8 +3062,8 @@ extern "C" __global__ void a4k_half4_upscale_rgba8(
     float min_r = 1e9f, max_r = -1e9f;
     float min_g = 1e9f, max_g = -1e9f;
     float min_b = 1e9f, max_b = -1e9f;
-    int lx0 = ix - 1 - ix_min;
-    int ly0 = iy - 1 - iy_min;
+    int lx0 = use_shared ? dev_clamp_i(ix - 1 - ix_min, 0, span_w - 4) : (ix - 1 - ix_min);
+    int ly0 = use_shared ? dev_clamp_i(iy - 1 - iy_min, 0, span_h - 4) : (iy - 1 - iy_min);
 
     #pragma unroll
     for (int r = 0; r < 4; ++r) {

@@ -122,24 +122,36 @@ fn sanitize_stem(raw: &str) -> String {
     }
 }
 
-/// Pick a non-colliding `.png` path inside `dir`.
-fn unique_png_path(dir: &Path, file_name: &str) -> PathBuf {
+/// Atomically reserve a non-colliding `.png` path inside `dir`.
+fn reserve_unique_png_path(dir: &Path, file_name: &str) -> Result<PathBuf, String> {
     let stem = file_name
         .strip_suffix(".png")
         .or_else(|| file_name.strip_suffix(".PNG"))
         .unwrap_or(file_name);
     let safe = sanitize_stem(stem);
-    let first = dir.join(format!("{safe}.png"));
-    if !first.exists() {
-        return first;
+    let try_reserve = |candidate: PathBuf| -> Option<PathBuf> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .ok()
+            .map(|_| candidate)
+    };
+    if let Some(p) = try_reserve(dir.join(format!("{safe}.png"))) {
+        return Ok(p);
     }
     for n in 1..1000u32 {
-        let candidate = dir.join(format!("{safe}_{n}.png"));
-        if !candidate.exists() {
-            return candidate;
+        if let Some(p) = try_reserve(dir.join(format!("{safe}_{n}.png"))) {
+            return Ok(p);
         }
     }
-    dir.join(format!("{safe}_{}.png", uuid::Uuid::new_v4()))
+    let fallback = dir.join(format!("{safe}_{}.png", uuid::Uuid::new_v4()));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fallback)
+        .map_err(|e| format!("无法预留截图文件: {e}"))?;
+    Ok(fallback)
 }
 
 fn default_screenshot_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -152,11 +164,24 @@ fn default_screenshot_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn save_png_to_dir(dir: &Path, file_name: &str, data: &[u8]) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     fs::create_dir_all(dir).map_err(|e| format!("无法创建截图目录: {e}"))?;
-    let target = unique_png_path(dir, file_name);
-    let tmp = target.with_extension("png.tmp");
-    fs::write(&tmp, data).map_err(|e| format!("写入截图失败: {e}"))?;
-    fs::rename(&tmp, &target).map_err(|e| format!("保存截图失败: {e}"))?;
+    let target = reserve_unique_png_path(dir, file_name)?;
+    let nonce = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("png.{}.{nonce}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&target);
+        return Err(format!("写入截图失败: {e}"));
+    }
+    // On Windows, fs::rename replaces an existing empty placeholder via MoveFileExW(MOVEFILE_REPLACE_EXISTING) in std::fs::rename.
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&target);
+        return Err(format!("保存截图失败: {e}"));
+    }
     Ok(target)
 }
 

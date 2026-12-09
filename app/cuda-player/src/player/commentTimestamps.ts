@@ -28,6 +28,29 @@ export const getSortedCommentTimes = (
   return result
 }
 
+/**
+ * Return ascending-sorted comment timestamps shifted by `-offsetMs / 1000`
+ * (matching `DanmakuController`'s live timing offset).
+ */
+export const getShiftedCommentTimes = (
+  comments: CommentEntity[],
+  offsetMs = 0
+): Float64Array => {
+  const base = getSortedCommentTimes(comments)
+  if (!offsetMs || !Number.isFinite(offsetMs)) return base
+  const deltaSec = -offsetMs / 1000
+  if (Math.abs(deltaSec) < 1e-6) return base
+  const shifted = new Float64Array(base.length)
+  let count = 0
+  for (const raw of base) {
+    const t = raw + deltaSec
+    if (t >= 0) {
+      shifted[count++] = t
+    }
+  }
+  return count === shifted.length ? shifted : shifted.subarray(0, count)
+}
+
 const lowerBound = (arr: Float64Array, target: number): number => {
   let lo = 0
   let hi = arr.length

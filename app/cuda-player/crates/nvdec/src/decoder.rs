@@ -561,9 +561,13 @@ impl NvdecDecoder {
 
         let res = unsafe { (self.cuvid.cuvidParseVideoData)(self.parser, &mut cu_pkt) };
         if let Some(err) = self.inner.last_error.take() {
+            self.inner.output_frames.clear();
             return Err(err);
         }
-        self.cuda.check_cuvid("cuvidParseVideoData", res)?;
+        if let Err(err) = self.cuda.check_cuvid("cuvidParseVideoData", res) {
+            self.inner.output_frames.clear();
+            return Err(err);
+        }
 
         Ok(self.inner.output_frames.drain(..).collect())
     }
@@ -589,9 +593,13 @@ impl NvdecDecoder {
         };
         let res = unsafe { (self.cuvid.cuvidParseVideoData)(self.parser, &mut cu_pkt) };
         if let Some(err) = self.inner.last_error.take() {
+            self.inner.output_frames.clear();
             return Err(err);
         }
-        self.cuda.check_cuvid("cuvidParseVideoData", res)?;
+        if let Err(err) = self.cuda.check_cuvid("cuvidParseVideoData", res) {
+            self.inner.output_frames.clear();
+            return Err(err);
+        }
         Ok(self.inner.output_frames.drain(..).collect())
     }
 
@@ -610,9 +618,13 @@ impl NvdecDecoder {
         };
         let res = unsafe { (self.cuvid.cuvidParseVideoData)(self.parser, &mut cu_pkt) };
         if let Some(err) = self.inner.last_error.take() {
+            self.inner.output_frames.clear();
             return Err(err);
         }
-        self.cuda.check_cuvid("cuvidParseVideoData(EOS)", res)?;
+        if let Err(err) = self.cuda.check_cuvid("cuvidParseVideoData(EOS)", res) {
+            self.inner.output_frames.clear();
+            return Err(err);
+        }
         Ok(self.inner.output_frames.drain(..).collect())
     }
 

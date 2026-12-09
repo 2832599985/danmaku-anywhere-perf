@@ -44,9 +44,12 @@ const LocalTab = ({ onDone }: { onDone: () => void }) => {
   const handlePick = async () => {
     setError(null)
     setLoading(true)
+    const beforeSource = usePlayerStore.getState().danmakuSource
     try {
       await commands.loadDanmakuFromFile()
-      onDone()
+      if (usePlayerStore.getState().danmakuSource !== beforeSource) {
+        onDone()
+      }
     } catch (e) {
       setError(errorMessage(e))
     } finally {
@@ -214,11 +217,14 @@ const OnlineTab = ({ onDone }: { onDone: () => void }) => {
 
   const handlePickEpisode = async (season: SourceSeason, ep: SourceEpisode) => {
     if (fetchingId !== null) return
+    const expectedMediaKey = mediaKey
     setFetchingId(`${ep.source}:${ep.id}`)
     setError(null)
     try {
       const comments = await adapterFor(ep.source).comments(ep)
       const store = usePlayerStore.getState()
+      const currentMediaKey = store.media?.path ?? store.media?.url ?? ''
+      if (currentMediaKey !== expectedMediaKey) return
       store.setComments(comments, {
         label: `${season.title} · ${ep.title}`,
         count: comments.length,

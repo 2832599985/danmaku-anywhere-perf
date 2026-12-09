@@ -252,13 +252,9 @@ impl CudaD3D11Presenter {
         // Drop CUDA graphics interop before tearing down old D3D11 device.
         self.interop = None;
 
-        let (width, height) = self.host.size();
-        let new_host = match self.host.parent_hwnd() {
-            Some(parent_hwnd) => D3D11Host::new_composition(parent_hwnd, width, height)?,
-            None => D3D11Host::new_offscreen(width, height)?,
-        };
+        self.host.recreate_after_device_lost()?;
 
-        let new_cuda_device = self.cuda.d3d11_get_device(&new_host.d3d().adapter)?;
+        let new_cuda_device = self.cuda.d3d11_get_device(&self.host.d3d().adapter)?;
         if self.owns_primary_ctx {
             if new_cuda_device != self.cuda_device {
                 // Retain the new device context BEFORE releasing the old one so a shared
@@ -274,10 +270,7 @@ impl CudaD3D11Presenter {
         }
         self.cuda.ctx_set_current(self.cuda_ctx)?;
 
-        let new_pipeline = create_render_pipeline(&new_host.d3d().device)?;
-        self.pipeline = new_pipeline;
-        let old_host = std::mem::replace(&mut self.host, new_host);
-        drop(old_host);
+        self.pipeline = create_render_pipeline(&self.host.d3d().device)?;
 
         tracing::warn!(
             adapter = %self.host.d3d().adapter_info.description,
@@ -289,8 +282,17 @@ impl CudaD3D11Presenter {
         Ok(())
     }
 
-    /// Clears the target to opaque black `(0, 0, 0, 1)` and presents.
+    /// Unregisters any retained CUDA-D3D11 interop frame, clears the target to opaque black
+    /// `(0, 0, 0, 1)`, and presents.
     pub fn clear_black(&mut self, sync_interval: u32) -> Result<()> {
+        if self.interop.is_some() {
+            self.unbind_shader_resources();
+            // SAFETY: Flush ensures D3D11 drops references before unregistering/releasing texture.
+            unsafe {
+                self.host.d3d().context.Flush();
+            }
+            self.interop = None;
+        }
         let d3d = self.host.d3d();
         let rtv = self.host.rtv()?.clone();
         // SAFETY: Clears swapchain/offscreen RTV to opaque black.
@@ -299,6 +301,11 @@ impl CudaD3D11Presenter {
             d3d.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
         }
         self.host.present(sync_interval)
+    }
+
+    #[inline]
+    pub fn has_interop_frame(&self) -> bool {
+        self.interop.is_some()
     }
 
     /// Ensures an `ID3D11Texture2D` (`R8G8B8A8_UNORM`, `SHADER_RESOURCE | RENDER_TARGET`) is

@@ -211,6 +211,13 @@ mod tests {
             Some("input:1x3x1088x1920")
         );
 
+        let mut no_manifest_cfg = SessionConfig::with_stream(cuda_types::CuStreamHandle(0));
+        runners::apply_default_sr_trt_profile(&mut no_manifest_cfg, None);
+        assert_eq!(
+            no_manifest_cfg.trt_profile_max_shapes.as_deref(),
+            Some("input:1x3x1088x1920")
+        );
+
         let mut cuda_cfg = SessionConfig::with_stream(cuda_types::CuStreamHandle(0));
         cuda_cfg.ep_policy = EpPolicy::CudaOnly;
         runners::apply_default_sr_trt_profile(&mut cuda_cfg, Some(&sr_entry));

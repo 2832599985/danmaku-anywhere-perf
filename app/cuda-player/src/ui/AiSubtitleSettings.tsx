@@ -73,57 +73,76 @@ export const AiSubtitleSettings = () => {
       .catch(() => undefined)
   }, [refresh])
 
+  const runSingleDownload = async (asset: AssetStatus): Promise<boolean> => {
+    setProgress({ id: asset.id, text: '连接中…', ratio: 0 })
+    let ok = true
+    try {
+      await downloadAsset(asset.id, (event) => {
+        switch (event.type) {
+          case 'downloading':
+            setProgress({
+              id: asset.id,
+              text: `${formatBytes(event.received)} / ${formatBytes(event.total)}`,
+              ratio: event.total ? event.received / event.total : 0,
+            })
+            break
+          case 'verifying':
+            setProgress({ id: asset.id, text: '校验中…', ratio: 1 })
+            break
+          case 'extracting':
+            setProgress({ id: asset.id, text: '解压中…', ratio: 1 })
+            break
+          case 'failed':
+            ok = false
+            setMessage(`${asset.label} 下载失败：${event.message}`)
+            break
+          case 'done':
+            break
+        }
+      })
+    } catch (error: unknown) {
+      ok = false
+      setMessage(`${asset.label} 下载失败：${errorMessage(error)}`)
+    }
+    return ok
+  }
+
   const download = (asset: AssetStatus) => {
     if (progress) return
     setMessage(null)
-    setProgress({ id: asset.id, text: '连接中…', ratio: 0 })
-    void downloadAsset(asset.id, (event) => {
-      switch (event.type) {
-        case 'downloading':
-          setProgress({
-            id: asset.id,
-            text: `${formatBytes(event.received)} / ${formatBytes(event.total)}`,
-            ratio: event.total ? event.received / event.total : 0,
-          })
-          break
-        case 'verifying':
-          setProgress({ id: asset.id, text: '校验中…', ratio: 1 })
-          break
-        case 'extracting':
-          setProgress({ id: asset.id, text: '解压中…', ratio: 1 })
-          break
-        case 'failed':
-          setMessage(`${asset.label} 下载失败：${event.message}`)
-          break
-        case 'done':
-          break
-      }
+    void runSingleDownload(asset).finally(() => {
+      setProgress(null)
+      refresh()
     })
-      .catch((error: unknown) =>
-        setMessage(`${asset.label} 下载失败：${errorMessage(error)}`)
-      )
-      .finally(() => {
-        setProgress(null)
-        refresh()
-      })
   }
 
   const downloadAll = () => {
-    const next = report?.assets.find(
-      (a) =>
-        !a.installed && (REQUIRED_ASSETS as readonly string[]).includes(a.id)
-    )
-    if (next) download(next)
+    if (progress) return
+    const missing =
+      report?.assets.filter(
+        (a) =>
+          !a.installed && (REQUIRED_ASSETS as readonly string[]).includes(a.id)
+      ) ?? []
+    if (missing.length === 0) return
+    setMessage(null)
+    void (async () => {
+      try {
+        for (const asset of missing) {
+          const ok = await runSingleDownload(asset)
+          refresh()
+          if (!ok) break
+        }
+      } finally {
+        setProgress(null)
+        refresh()
+      }
+    })()
   }
 
   const changeDir = async () => {
     const { open } = await import('@tauri-apps/plugin-dialog')
     const picked = await open({ directory: true, multiple: false })
     if (typeof picked !== 'string') return
-    if (/^c:/i.test(picked)) {
-      setMessage('C 盘空间紧张，请选择其他磁盘')
-      return
-    }
     try {
       setReport(await setSubtitleDataDir(picked))
       setMessage(null)

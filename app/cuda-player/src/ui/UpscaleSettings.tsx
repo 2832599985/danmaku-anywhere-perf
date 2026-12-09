@@ -121,7 +121,9 @@ export const UpscaleSettings = () => {
     interpolationStatus === 'active'
       ? 'CUDA RIFE 零拷贝补帧运行中 · Active'
       : interpolationStatus === 'fallback'
-        ? 'RIFE 模型未就绪，已回退到 CUDA 超分 · Fell back'
+        ? upscale.enabled
+          ? 'RIFE 模型未就绪，已回退到 CUDA 超分 · Fell back'
+          : 'RIFE 模型未就绪，补帧未生效 · Fell back'
         : fi.enabled && cudaRuntime && !cudaRuntime.ortReady
           ? 'ONNX Runtime 未就绪，补帧暂不可用 · ORT Missing'
           : fi.enabled && cudaRuntime && !cudaRuntime.rifeModelReady
@@ -172,6 +174,9 @@ export const UpscaleSettings = () => {
         upscale.performanceTier === 'balanced' &&
         upscale.targetResolution === 'x2' &&
         fi.enabled &&
+        (fi.resolution === '1080p' ||
+          fi.resolution === '2k' ||
+          fi.resolution === '4k') &&
         fi.mode === 'targetFps' &&
         fi.targetFps === 60,
     },
@@ -184,6 +189,9 @@ export const UpscaleSettings = () => {
         upscale.modeId === 'builtin-mode-ca' &&
         upscale.targetResolution === 'x4' &&
         fi.enabled &&
+        (fi.resolution === '1080p' ||
+          fi.resolution === '2k' ||
+          fi.resolution === '4k') &&
         fi.mode === 'targetFps' &&
         fi.targetFps === 120 &&
         upscale.performanceTier === 'ultra',
@@ -210,7 +218,9 @@ export const UpscaleSettings = () => {
                 key={preset.id}
                 component="button"
                 type="button"
+                disabled={!supported}
                 onClick={() => {
+                  if (!supported) return
                   if (preset.id === 'builtin-mode-a') {
                     updateUpscale({
                       enabled: true,
@@ -255,7 +265,9 @@ export const UpscaleSettings = () => {
                 }}
                 sx={{
                   appearance: 'none',
-                  cursor: 'pointer',
+                  cursor: supported ? 'pointer' : 'default',
+                  opacity: supported ? 1 : 0.4,
+                  pointerEvents: supported ? 'auto' : 'none',
                   position: 'relative',
                   padding: '12px 8px',
                   // Constant 2px footprint; the stroke only changes colour.
@@ -366,7 +378,7 @@ export const UpscaleSettings = () => {
               minHeight: 28,
             }}
           >
-            {upscaleStatus === 'active' && (
+            {upscale.enabled && upscaleStatus === 'active' && (
               <>
                 <InkBlinkDot color={GREEN} size={6} />
                 <Typography
@@ -401,7 +413,7 @@ export const UpscaleSettings = () => {
                 </Typography>
               </>
             )}
-            {upscaleStatus === 'initializing' && (
+            {upscale.enabled && upscaleStatus === 'initializing' && (
               <>
                 <Typography
                   sx={{
@@ -439,18 +451,19 @@ export const UpscaleSettings = () => {
                 </Typography>
               </>
             )}
-            {upscaleStatus === 'idle' && (
-              <Typography
-                sx={{
-                  fontFamily: MONO,
-                  fontSize: 10,
-                  color: alpha(PAPER, 0.35),
-                  letterSpacing: '0.1em',
-                }}
-              >
-                待机中 · STANDBY
-              </Typography>
-            )}
+            {(!upscale.enabled || upscaleStatus === 'idle') &&
+              upscaleStatus !== 'error' && (
+                <Typography
+                  sx={{
+                    fontFamily: MONO,
+                    fontSize: 10,
+                    color: alpha(PAPER, 0.35),
+                    letterSpacing: '0.1em',
+                  }}
+                >
+                  待机中 · STANDBY
+                </Typography>
+              )}
           </Box>
 
           {srFallbackCaption && (
@@ -476,6 +489,7 @@ export const UpscaleSettings = () => {
           <InkToggleGroup
             options={MODES}
             value={upscale.modeId}
+            disabled={!supported}
             onChange={(v) => updateUpscale({ enabled: true, modeId: v })}
             columns={3}
           />
@@ -497,6 +511,7 @@ export const UpscaleSettings = () => {
         <InkToggleGroup
           options={TIERS}
           value={upscale.performanceTier}
+          disabled={!supported}
           onChange={(v) => updateUpscale({ enabled: true, performanceTier: v })}
           columns={4}
         />
@@ -507,6 +522,7 @@ export const UpscaleSettings = () => {
         <InkToggleGroup
           options={SCALES}
           value={upscale.targetResolution}
+          disabled={!supported}
           onChange={(v) =>
             updateUpscale({ enabled: true, targetResolution: v })
           }
@@ -527,7 +543,8 @@ export const UpscaleSettings = () => {
           >
             <div />
             <InkSwitch
-              checked={fi.enabled}
+              checked={supported && fi.enabled}
+              disabled={!supported}
               onChange={(checked) =>
                 updateUpscale({ frameInterpolation: { enabled: checked } })
               }
@@ -831,7 +848,9 @@ export const UpscaleSettings = () => {
             <InkSwitch
               checked={compareRatio !== null}
               onChange={(checked) => setCompareRatio(checked ? 0.5 : null)}
-              disabled={upscaleStatus !== 'active'}
+              disabled={
+                !supported || !upscale.enabled || upscaleStatus !== 'active'
+              }
               label="A/B compare"
             />
           </Stack>

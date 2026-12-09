@@ -1,6 +1,6 @@
 import type { CommentEntity } from '@danmaku-anywhere/danmaku-converter'
 import { useMemo } from 'react'
-import { getSortedCommentTimes } from './commentTimestamps'
+import { getShiftedCommentTimes } from './commentTimestamps'
 
 /**
  * Infer OP-end and ED-start timestamps from danmaku density. Heuristic:
@@ -10,22 +10,33 @@ import { getSortedCommentTimes } from './commentTimestamps'
  */
 export const useOpEdMarks = (
   comments: CommentEntity[],
-  duration: number
+  duration: number,
+  offsetMs = 0
 ): { opEnd: number | null; edStart: number | null } => {
   const durationKey = Math.round(duration)
   return useMemo(() => {
     if (durationKey < 120 || comments.length < 40) {
       return { opEnd: null, edStart: null }
     }
-    const times = getSortedCommentTimes(comments)
+    const times = getShiftedCommentTimes(comments, offsetMs)
+    if (times.length < 40) {
+      return { opEnd: null, edStart: null }
+    }
     const BIN = 10
     const count = Math.ceil(durationKey / BIN)
     const bins = new Array<number>(count).fill(0)
+    let inRangeCount = 0
     for (const t of times) {
       if (t >= durationKey) break
-      bins[Math.floor(t / BIN)] += 1
+      if (t >= 0) {
+        bins[Math.floor(t / BIN)] += 1
+        inRangeCount += 1
+      }
     }
-    const avg = comments.length / count
+    if (inRangeCount < 40) {
+      return { opEnd: null, edStart: null }
+    }
+    const avg = inRangeCount / count
 
     let opEnd: number | null = null
     const from = Math.floor(60 / BIN)
@@ -49,7 +60,7 @@ export const useOpEdMarks = (
     }
 
     return { opEnd, edStart }
-  }, [durationKey, comments])
+  }, [durationKey, comments, offsetMs])
 }
 
 /**

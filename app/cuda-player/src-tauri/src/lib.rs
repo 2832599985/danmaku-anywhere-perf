@@ -46,18 +46,29 @@ async fn engine_close(engine: State<'_, SharedEngine>) -> Result<PlaybackStateSn
 }
 
 #[tauri::command]
-fn engine_play(engine: State<'_, SharedEngine>) -> Result<PlaybackStateSnapshot, String> {
-    engine.play()
+async fn engine_play(engine: State<'_, SharedEngine>) -> Result<PlaybackStateSnapshot, String> {
+    let eng = Arc::clone(&engine);
+    tauri::async_runtime::spawn_blocking(move || eng.play())
+        .await
+        .map_err(|e| format!("play task failed: {e}"))?
 }
 
 #[tauri::command]
-fn engine_pause(engine: State<'_, SharedEngine>) -> Result<PlaybackStateSnapshot, String> {
-    engine.pause()
+async fn engine_pause(engine: State<'_, SharedEngine>) -> Result<PlaybackStateSnapshot, String> {
+    let eng = Arc::clone(&engine);
+    tauri::async_runtime::spawn_blocking(move || eng.pause())
+        .await
+        .map_err(|e| format!("pause task failed: {e}"))?
 }
 
 #[tauri::command]
-fn engine_toggle_play(engine: State<'_, SharedEngine>) -> Result<PlaybackStateSnapshot, String> {
-    engine.toggle_play()
+async fn engine_toggle_play(
+    engine: State<'_, SharedEngine>,
+) -> Result<PlaybackStateSnapshot, String> {
+    let eng = Arc::clone(&engine);
+    tauri::async_runtime::spawn_blocking(move || eng.toggle_play())
+        .await
+        .map_err(|e| format!("toggle_play task failed: {e}"))?
 }
 
 #[tauri::command]

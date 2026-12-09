@@ -228,10 +228,10 @@ pub struct CompositionHost {
     pub parent_hwnd: HWND,
     pub child_hwnd: HWND,
     creator_thread_id: u32,
-    pub dcomp_device: IDCompositionDesktopDevice,
-    pub dcomp_target: IDCompositionTarget,
-    pub dcomp_visual: IDCompositionVisual2,
-    pub swap_chain: IDXGISwapChain1,
+    pub dcomp_device: Option<IDCompositionDesktopDevice>,
+    pub dcomp_target: Option<IDCompositionTarget>,
+    pub dcomp_visual: Option<IDCompositionVisual2>,
+    pub swap_chain: Option<IDXGISwapChain1>,
     pub backbuffer: Option<ID3D11Texture2D>,
     pub rtv: Option<ID3D11RenderTargetView>,
     pub width: u32,
@@ -347,16 +347,101 @@ impl CompositionHost {
             parent_hwnd: parent,
             child_hwnd,
             creator_thread_id,
-            dcomp_device,
-            dcomp_target,
-            dcomp_visual,
-            swap_chain,
+            dcomp_device: Some(dcomp_device),
+            dcomp_target: Some(dcomp_target),
+            dcomp_visual: Some(dcomp_visual),
+            swap_chain: Some(swap_chain),
             backbuffer: Some(backbuffer),
             rtv: Some(rtv),
             width,
             height,
             alpha_mode,
         })
+    }
+
+    /// Rebuilds the D3D11 device, DirectComposition tree, and swapchain **in place** on the
+    /// existing `child_hwnd` created by the main UI thread. Safe to invoke from the playback
+    /// worker thread without creating an unpumped worker-thread HWND or losing the main-thread
+    /// `SetWindowSubclass` hook.
+    pub fn recreate_device_in_place(&mut self) -> Result<()> {
+        if self.child_hwnd.is_invalid() || !unsafe { IsWindow(Some(self.child_hwnd)) }.as_bool() {
+            return Err(D3d11Error::InvalidParentWindow(self.parent_hwnd.0 as isize));
+        }
+
+        // Release all views, swapchain, and DirectComposition target bound to `child_hwnd` BEFORE
+        // calling `CreateTargetForHwnd(self.child_hwnd, true)` (which otherwise fails with E_ACCESSDENIED).
+        unsafe {
+            self.d3d.context.OMSetRenderTargets(None, None);
+            if let Some(vis) = &self.dcomp_visual {
+                let _ = vis.SetContent(None);
+            }
+            if let Some(tgt) = &self.dcomp_target {
+                let _ = tgt.SetRoot(None);
+            }
+            if let Some(dev) = &self.dcomp_device {
+                let _ = dev.Commit();
+            }
+            self.d3d.context.Flush();
+        }
+        self.rtv = None;
+        self.backbuffer = None;
+        self.swap_chain = None;
+        self.dcomp_visual = None;
+        self.dcomp_target = None;
+        self.dcomp_device = None;
+
+        let (width, height) = resolve_window_size(self.parent_hwnd, self.width, self.height);
+        let d3d = D3D11DeviceHost::new_nvidia()?;
+        let dxgi_device: IDXGIDevice = d3d
+            .device
+            .cast()
+            .map_err(|e| D3d11Error::win32("ID3D11Device::cast::<IDXGIDevice>", e))?;
+        let dcomp_device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice2(&dxgi_device) }
+                .map_err(|e| D3d11Error::win32("DCompositionCreateDevice2", e))?;
+        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(self.child_hwnd, true) }
+            .map_err(|e| D3d11Error::win32("IDCompositionDesktopDevice::CreateTargetForHwnd", e))?;
+        let dcomp_visual = unsafe { dcomp_device.CreateVisual() }
+            .map_err(|e| D3d11Error::win32("IDCompositionDevice2::CreateVisual", e))?;
+        let (swap_chain, alpha_mode) = create_composition_swapchain(&d3d, width, height)?;
+
+        unsafe {
+            dcomp_visual
+                .SetContent(&swap_chain)
+                .map_err(|e| D3d11Error::win32("IDCompositionVisual::SetContent", e))?;
+            dcomp_target
+                .SetRoot(&dcomp_visual)
+                .map_err(|e| D3d11Error::win32("IDCompositionTarget::SetRoot", e))?;
+            dcomp_device
+                .Commit()
+                .map_err(|e| D3d11Error::win32("IDCompositionDevice2::Commit", e))?;
+        }
+        let (backbuffer, rtv) = create_swapchain_rtv(&d3d.device, &swap_chain)?;
+
+        self.d3d = d3d;
+        self.dcomp_device = Some(dcomp_device);
+        self.dcomp_target = Some(dcomp_target);
+        self.dcomp_visual = Some(dcomp_visual);
+        self.swap_chain = Some(swap_chain);
+        self.backbuffer = Some(backbuffer);
+        self.rtv = Some(rtv);
+        self.width = width;
+        self.height = height;
+        self.alpha_mode = alpha_mode;
+
+        if unsafe { GetCurrentThreadId() } == self.creator_thread_id {
+            unsafe { sync_backdrop_to_owner(self.parent_hwnd, self.child_hwnd) };
+        } else {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(self.child_hwnd),
+                    WM_APP_SYNC_BACKDROP,
+                    WPARAM(self.parent_hwnd.0 as usize),
+                    LPARAM(0),
+                )
+            };
+        }
+        Ok(())
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -378,9 +463,12 @@ impl CompositionHost {
             self.d3d.context.Flush();
         }
 
+        let swap_chain = self.swap_chain.as_ref().ok_or_else(|| {
+            D3d11Error::win32("missing composition swapchain", windows::core::Error::empty())
+        })?;
         // SAFETY: ResizeBuffers with BufferCount=0 preserves existing count, Format=UNKNOWN preserves format.
         unsafe {
-            self.swap_chain.ResizeBuffers(
+            swap_chain.ResizeBuffers(
                 0,
                 width,
                 height,
@@ -395,15 +483,17 @@ impl CompositionHost {
             D3d11Error::from_dxgi("IDXGISwapChain1::ResizeBuffers", e, Some(reason_code))
         })?;
 
-        let (backbuffer, rtv) = create_swapchain_rtv(&self.d3d.device, &self.swap_chain)?;
+        let (backbuffer, rtv) = create_swapchain_rtv(&self.d3d.device, swap_chain)?;
         self.backbuffer = Some(backbuffer);
         self.rtv = Some(rtv);
         self.width = width;
         self.height = height;
 
         // SAFETY: Commit visual updates after resize.
-        unsafe { self.dcomp_device.Commit() }
-            .map_err(|e| D3d11Error::win32("IDCompositionDevice2::Commit(resize)", e))?;
+        if let Some(dcomp_device) = &self.dcomp_device {
+            unsafe { dcomp_device.Commit() }
+                .map_err(|e| D3d11Error::win32("IDCompositionDevice2::Commit(resize)", e))?;
+        }
 
         // Re-sync child backdrop bounds & Z-order cleanly after resize.
         if !self.child_hwnd.is_invalid() && unsafe { IsWindow(Some(self.child_hwnd)) }.as_bool() {
@@ -425,8 +515,11 @@ impl CompositionHost {
     }
 
     pub fn present(&self, sync_interval: u32) -> Result<()> {
+        let swap_chain = self.swap_chain.as_ref().ok_or_else(|| {
+            D3d11Error::win32("missing composition swapchain", windows::core::Error::empty())
+        })?;
         // SAFETY: Presents the composition swapchain flip queue.
-        let hr = unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
+        let hr = unsafe { swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
         if hr.is_err() {
             let code = hr.0 as u32;
             if D3d11Error::is_device_lost_hresult(code) {
@@ -460,12 +553,22 @@ impl Drop for CompositionHost {
         // SAFETY: Unbind render targets and tear down DirectComposition tree cleanly.
         unsafe {
             self.d3d.context.OMSetRenderTargets(None, None);
-            let _ = self.dcomp_visual.SetContent(None);
-            let _ = self.dcomp_target.SetRoot(None);
-            let _ = self.dcomp_device.Commit();
+            if let Some(vis) = &self.dcomp_visual {
+                let _ = vis.SetContent(None);
+            }
+            if let Some(tgt) = &self.dcomp_target {
+                let _ = tgt.SetRoot(None);
+            }
+            if let Some(dev) = &self.dcomp_device {
+                let _ = dev.Commit();
+            }
         }
         self.rtv = None;
         self.backbuffer = None;
+        self.swap_chain = None;
+        self.dcomp_visual = None;
+        self.dcomp_target = None;
+        self.dcomp_device = None;
 
         // SAFETY: DestroyWindow & RemoveWindowSubclass must run on creator thread; if dropped elsewhere, post destroy msg.
         unsafe {
@@ -960,5 +1063,15 @@ impl D3D11Host {
 
     pub fn is_composition(&self) -> bool {
         matches!(self, Self::Composition(_))
+    }
+
+    pub fn recreate_after_device_lost(&mut self) -> Result<()> {
+        match self {
+            Self::Composition(h) => h.recreate_device_in_place(),
+            Self::Offscreen(h) => {
+                *h = OffscreenHost::new(h.width, h.height)?;
+                Ok(())
+            }
+        }
     }
 }

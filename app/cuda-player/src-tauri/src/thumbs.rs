@@ -62,7 +62,20 @@ fn prune(dir: &Path, max: usize) {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jpg"))
+        .filter(|p| {
+            // Sweep abandoned `.tmp` files if any exist from a hard crash.
+            if p.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                if let Ok(meta) = fs::metadata(p) {
+                    if let Ok(age) = meta.modified().and_then(|m| m.elapsed().map_err(std::io::Error::other)) {
+                        if age.as_secs() > 60 {
+                            let _ = fs::remove_file(p);
+                        }
+                    }
+                }
+                return false;
+            }
+            p.extension().and_then(|e| e.to_str()) == Some("jpg")
+        })
         .filter_map(|p| {
             let modified = fs::metadata(&p).and_then(|m| m.modified()).ok()?;
             Some((modified, p))
@@ -78,12 +91,22 @@ fn prune(dir: &Path, max: usize) {
 }
 
 fn save(dir: &Path, key: &str, data: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     fs::create_dir_all(dir).map_err(|e| format!("无法创建缩略图目录: {e}"))?;
     let target = dir.join(file_name(key));
-    // Write-then-rename: a close mid-write never leaves a torn JPEG behind.
-    let tmp = target.with_extension("jpg.tmp");
-    fs::write(&tmp, data).map_err(|e| format!("写入缩略图失败: {e}"))?;
-    fs::rename(&tmp, &target).map_err(|e| format!("写入缩略图失败: {e}"))?;
+    let nonce = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    // Unique per-call `.tmp` so concurrent pause/close saves for the same video never race on one filename.
+    let tmp = target.with_extension(format!("jpg.{}.{nonce}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入缩略图失败: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入缩略图失败: {e}"));
+    }
     prune(dir, THUMB_MAX);
     Ok(())
 }

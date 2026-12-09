@@ -311,6 +311,16 @@ impl Demuxer {
             DemuxBackend::Mkv(m) => m.seek(target_us),
         }
     }
+
+    /// Disables audio packet demuxing and drops any buffered audio packets (used when no
+    /// compatible software/MFT audio decoder is available so interleaved containers never
+    /// accumulate unconsumed audio packets in RAM).
+    pub fn disable_audio(&mut self) {
+        match &mut self.backend {
+            DemuxBackend::Mp4(m) => m.disable_audio(),
+            DemuxBackend::Mkv(m) => m.disable_audio(),
+        }
+    }
 }
 
 fn detect_container_format(path: &Path) -> Result<ContainerFormat> {
@@ -1284,13 +1294,19 @@ impl Mp4Demuxer {
 
         let width = if vdesc.width > 0 { vdesc.width } else { video_track.tkhd_width };
         let height = if vdesc.height > 0 { vdesc.height } else { video_track.tkhd_height };
+        let audio_end_us = audio_samples
+            .iter()
+            .map(|s| s.pts_us.saturating_add(s.duration_us.max(0)))
+            .max()
+            .unwrap_or(0);
         let duration_us = compute_mp4_duration_us(
             video_track,
             &video_samples,
             mvhd_timescale,
             mvhd_duration,
             mehd_duration_movie,
-        );
+        )
+        .max(audio_end_us);
         let (fps, fps_num, fps_den) = compute_mp4_fps(&video_samples, video_track.timescale, &video_track.stts, duration_us);
         let has_explicit_color = vdesc.color.is_some();
         let color = vdesc.color.unwrap_or_else(|| {
@@ -1488,6 +1504,12 @@ impl Mp4Demuxer {
             self.audio_discontinuity = true;
         }
         Ok(landed_pts_us)
+    }
+
+    fn disable_audio(&mut self) {
+        self.audio_reader = None;
+        self.audio_samples.clear();
+        self.audio_cursor = 0;
     }
 }
 
@@ -2898,7 +2920,7 @@ impl MkvDemuxer {
             .map(|b| b as u8)
             .unwrap_or(parsed_depth);
 
-        let has_explicit_color = vmeta
+        let mut has_explicit_color = vmeta
             .colour()
             .is_some_and(|c| {
                 c.matrix_coefficients().is_some()
@@ -2907,8 +2929,12 @@ impl MkvDemuxer {
                     || c.range().is_some()
             });
         let color = if !has_explicit_color && vcodec == VideoCodec::Hevc {
-            extract_hevc_sps_vui_color(&extradata_annexb, height)
-                .unwrap_or_else(|| mkv_colour_to_matrix(vmeta.colour(), height, bit_depth))
+            if let Some(sps_color) = extract_hevc_sps_vui_color(&extradata_annexb, height) {
+                has_explicit_color = true;
+                sps_color
+            } else {
+                mkv_colour_to_matrix(vmeta.colour(), height, bit_depth)
+            }
         } else {
             mkv_colour_to_matrix(vmeta.colour(), height, bit_depth)
         };
@@ -3131,6 +3157,13 @@ impl MkvDemuxer {
                 };
                 self.next_laced_audio_pts_us = pts_us + duration_us.max(0);
                 let is_discontinuity = std::mem::take(&mut self.audio_discontinuity);
+                const MAX_MKV_BUFFERED_AUDIO_PACKETS: usize = 512;
+                if self.audio_queue.len() >= MAX_MKV_BUFFERED_AUDIO_PACKETS {
+                    self.audio_queue.pop_front();
+                    if let Some(front) = self.audio_queue.front_mut() {
+                        front.is_discontinuity = true;
+                    }
+                }
                 self.audio_queue.push_back(DemuxPacket {
                     stream_kind: StreamKind::Audio,
                     data: payload,
@@ -3222,6 +3255,14 @@ impl MkvDemuxer {
                         .duration
                         .map(|d| self.ticks_to_us(d))
                         .unwrap_or(inferred_frame_dur.max(self.video_default_dur_us));
+                    max_end_us = max_end_us.max(pts + dur.max(0));
+                } else if Some(self.temp_frame.track) == self.audio_track_num {
+                    let pts = self.ticks_to_us(self.temp_frame.timestamp) - self.audio_codec_delay_us;
+                    let dur = self
+                        .temp_frame
+                        .duration
+                        .map(|d| self.ticks_to_us(d))
+                        .unwrap_or(0);
                     max_end_us = max_end_us.max(pts + dur.max(0));
                 }
             }
@@ -3381,6 +3422,57 @@ impl MkvDemuxer {
         self.audio_discontinuity = true;
         self.eof = false;
     }
+
+    fn disable_audio(&mut self) {
+        self.audio_track_num = None;
+        self.audio_queue.clear();
+    }
+}
+
+fn parse_mkv_seek_head_for_cues<R: Read + Seek>(
+    r: &mut R,
+    sh_start: u64,
+    sh_end: u64,
+    seg_data_start: u64,
+) -> Result<Option<u64>> {
+    let mut pos = sh_start;
+    while pos < sh_end {
+        r.seek(SeekFrom::Start(pos))?;
+        let Some((el_id, s_start, s_end)) = read_ebml_element_hdr(r, sh_end)? else {
+            break;
+        };
+        if el_id == 0x4DBB {
+            // Seek entry
+            let mut seek_id: Option<u64> = None;
+            let mut seek_pos: Option<u64> = None;
+            let mut epos = s_start;
+            while epos < s_end {
+                r.seek(SeekFrom::Start(epos))?;
+                let Some((sub_id, d_start, d_end)) = read_ebml_element_hdr(r, s_end)? else {
+                    break;
+                };
+                match sub_id {
+                    0x53AB => seek_id = Some(read_ebml_uint(r, d_end - d_start)?),
+                    0x53AC => seek_pos = Some(read_ebml_uint(r, d_end - d_start)?),
+                    _ => {}
+                }
+                if d_end <= epos {
+                    break;
+                }
+                epos = d_end;
+            }
+            if seek_id == Some(0x1C53_BB6B) {
+                if let Some(rel) = seek_pos {
+                    return Ok(Some(seg_data_start.saturating_add(rel)));
+                }
+            }
+        }
+        if s_end <= pos {
+            break;
+        }
+        pos = s_end;
+    }
+    Ok(None)
 }
 
 /// Scans top-level MKV Clusters (and Cues if present) to build a fast, bug-free
@@ -3417,13 +3509,45 @@ fn scan_mkv_seek_index(path: &Path, video_track_num: Option<u64>) -> Result<BTre
             break;
         };
         match el_id {
+            0x114D_9B74 if cues_offset.is_none() => {
+                // SeekHead: locate Cues directly without scanning every Cluster of multi-GB files!
+                if let Ok(Some(c_off)) =
+                    parse_mkv_seek_head_for_cues(&mut f, el_data_start, el_end, seg_data_start)
+                {
+                    if c_off < seg_end {
+                        cues_offset = Some(c_off);
+                    }
+                }
+            }
             0x1C53_BB6B => {
                 // Cues element
                 cues_offset = Some(pos);
             }
             0x1F43_B675 => {
                 // Cluster element: read its Timestamp child (0xE7) if immediately present
-                if let Some(ts) = read_cluster_timestamp(&mut f, el_data_start, el_end)? {
+                let first_ts = read_cluster_timestamp(&mut f, el_data_start, el_end)?;
+                if let Some(c_off) = cues_offset.take() {
+                    f.seek(SeekFrom::Start(c_off))?;
+                    if let Some((cid, c_start, c_end)) = read_ebml_element_hdr(&mut f, seg_end)? {
+                        if cid == 0x1C53_BB6B {
+                            let _ = parse_mkv_cues_into(
+                                &mut f,
+                                c_start,
+                                c_end,
+                                seg_data_start,
+                                video_track_num,
+                                &mut index,
+                            );
+                        }
+                    }
+                    if !index.is_empty() {
+                        if let Some(ts) = first_ts {
+                            index.entry(ts).or_insert(pos);
+                        }
+                        return Ok(index);
+                    }
+                }
+                if let Some(ts) = first_ts {
                     index.entry(ts).or_insert(pos);
                 }
             }

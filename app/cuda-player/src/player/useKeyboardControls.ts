@@ -109,10 +109,21 @@ export const useKeyboardControls = (commands: PlayerCommands): void => {
       usePlayerStore.getState().showOsd(`${rate}×`, '▶')
     }
 
+    let rewindTicked = false
+    let rewindStep = 0
+
     const restoreRewind = () => {
       if (rewindTimerRef.current === null) return
       window.clearInterval(rewindTimerRef.current)
       rewindTimerRef.current = null
+      if (!rewindTicked && rewindStep > 0) {
+        const cur = usePlayerStore.getState().playback.currentTime
+        if (cur > 0) {
+          commands.seekTo(Math.max(0, cur - rewindStep))
+        }
+      }
+      rewindTicked = false
+      rewindStep = 0
       if (playingBeforeRewindRef.current) commands.play()
       playingBeforeRewindRef.current = false
     }
@@ -129,7 +140,10 @@ export const useKeyboardControls = (commands: PlayerCommands): void => {
       commands.pause()
       let cursor = playback.currentTime
       const step = (speed * REWIND_TICK_MS) / 1000
+      rewindTicked = false
+      rewindStep = step
       rewindTimerRef.current = window.setInterval(() => {
+        rewindTicked = true
         if (cursor <= 0) return
         cursor = Math.max(0, cursor - step)
         commands.seekTo(cursor)

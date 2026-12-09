@@ -381,9 +381,11 @@ export const UpscaleQuickButton = () => {
             label="补帧 (RIFE)"
             hint={
               interpolationStatus === 'fallback'
-                ? 'RIFE 模型未就绪，仍可使用超分'
+                ? upscale.enabled
+                  ? 'RIFE 模型未就绪，仍可使用超分'
+                  : 'RIFE 模型未就绪，补帧未生效'
                 : fi.mode === 'targetFps'
-                  ? `目标 ${fi.targetFps} fps（在更多设置里改）`
+                  ? `目标 ${fi.targetFps} fps · 自动匹配补帧倍率`
                   : '可独立开启或与超分串联'
             }
           >
@@ -423,7 +425,7 @@ export const UpscaleQuickButton = () => {
           <QuickRow label="A / B 对比" hint="左增强 右原片 · 快捷键 C">
             <InkSwitch
               checked={compareRatio !== null}
-              disabled={!running}
+              disabled={!upscale.enabled || !running}
               onChange={(checked) => setCompareRatio(checked ? 0.5 : null)}
               label="A/B 对比"
             />
@@ -440,7 +442,7 @@ export const UpscaleQuickButton = () => {
               label="性能 HUD"
             />
           </QuickRow>
-          {running && (
+          {(running || (fi.enabled && interpolationStatus === 'fallback')) && (
             <Typography
               sx={{
                 fontFamily: MONO,
@@ -451,7 +453,9 @@ export const UpscaleQuickButton = () => {
               }}
             >
               {interpolationStatus === 'fallback'
-                ? '补帧不可用 · 仅超分'
+                ? upscale.enabled
+                  ? '补帧不可用 · 仅超分'
+                  : '补帧不可用 · 原画播放'
                 : upscale.enabled && fi.enabled
                   ? 'CUDA 超分 + RIFE 补帧运行中'
                   : fi.enabled

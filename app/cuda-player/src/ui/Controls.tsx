@@ -7,9 +7,10 @@ import {
   useRef,
   useState,
 } from 'react'
+import { filterComments } from '@/danmaku/filter'
 import { getPlatform } from '@/platform'
 import { usePlayerCommands } from '@/player/commands'
-import { getSortedCommentTimes } from '@/player/commentTimestamps'
+import { getShiftedCommentTimes } from '@/player/commentTimestamps'
 import { useOpEdMarks } from '@/player/useOpEdMarks'
 import { usePlayerStore } from '@/store/playerStore'
 import type { TargetResolution } from '@/store/settings'
@@ -177,7 +178,18 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
   const isTauri = getPlatform().isTauri
   const playbackRate = usePlayerStore((s) => s.playback.playbackRate)
   const duration = usePlayerStore((s) => s.playback.duration)
+  const videoWidth = usePlayerStore((s) => s.playback.videoWidth)
+  const videoHeight = usePlayerStore((s) => s.playback.videoHeight)
   const comments = usePlayerStore((s) => s.comments)
+  const danmakuFilters = usePlayerStore((s) => s.danmakuSettings.filters)
+  const mergeDuplicates = usePlayerStore(
+    (s) => s.danmakuSettings.mergeDuplicates
+  )
+  const danmakuOffset = usePlayerStore((s) => s.danmakuSettings.offset)
+  const filteredComments = useMemo(
+    () => filterComments(comments, danmakuFilters, mergeDuplicates),
+    [comments, danmakuFilters, mergeDuplicates]
+  )
   const playlist = usePlayerStore((s) => s.playlist)
   const playlistIndex = usePlayerStore((s) => s.playlistIndex)
   const upscale = usePlayerStore((s) => s.upscale)
@@ -248,11 +260,13 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
 
   const durationKey = Math.round(duration)
   const density = useMemo(() => {
-    if (durationKey <= 0 || comments.length === 0) return null
+    if (durationKey <= 0 || filteredComments.length === 0) return null
     const BUCKETS = 48
     const bins = new Array<number>(BUCKETS).fill(0)
-    const times = getSortedCommentTimes(comments)
+    const times = getShiftedCommentTimes(filteredComments, danmakuOffset)
     for (const t of times) {
+      if (t < 0) continue
+      if (t >= durationKey) break
       const idx = Math.min(BUCKETS - 1, Math.floor((t / durationKey) * BUCKETS))
       bins[idx] += 1
     }
@@ -266,7 +280,7 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
       peakCount: max,
       peakTime: (peakIdx / BUCKETS) * durationKey,
     }
-  }, [comments, durationKey])
+  }, [filteredComments, danmakuOffset, durationKey])
   const hasDensity = Boolean(density)
 
   useLayoutEffect(() => {
@@ -296,7 +310,7 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
   // OP/ED marks for the skip-OP button (auto-skip itself runs in PlayerHost so
   // it has no render-phase side effects and stays active in Mini Player).
   // Subscribing only to the boolean `currentTime < opEnd` avoids 4Hz renders.
-  const { opEnd } = useOpEdMarks(comments, duration)
+  const { opEnd } = useOpEdMarks(filteredComments, duration, danmakuOffset)
   const beforeOpEnd = usePlayerStore(
     (s) => opEnd !== null && s.playback.currentTime < opEnd
   )
@@ -306,12 +320,6 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
   const peakClock = (sec: number) => {
     const s = Math.max(0, Math.floor(sec))
     return `${Math.floor(s / 60)}:${(s % 60).toString().padStart(2, '0')}`
-  }
-
-  const fade = {
-    opacity: visible ? 1 : 0,
-    transition: `opacity ${MOTION_PANEL}`,
-    pointerEvents: visible ? ('auto' as const) : ('none' as const),
   }
 
   return (
@@ -335,7 +343,6 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
               display: 'flex',
               flexDirection: 'column',
               gap: '8px',
-              ...fade,
               pointerEvents: 'none',
             }}
           >
@@ -418,7 +425,11 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
                   >
                     {cudaTelemetry.outputWidth > 0
                       ? `${cudaTelemetry.outputWidth}×${cudaTelemetry.outputHeight}`
-                      : SCALE_LABEL[upscale.targetResolution]}
+                      : upscale.enabled
+                        ? SCALE_LABEL[upscale.targetResolution]
+                        : videoWidth > 0
+                          ? `${videoWidth}×${videoHeight}`
+                          : '原生'}
                   </Box>
                 </Box>
                 <Box
@@ -677,7 +688,9 @@ export const Controls = ({ visible, onHeightChange }: ControlsProps) => {
                         fontVariantNumeric: 'tabular-nums',
                       }}
                     >
-                      {SCALE_LABEL[upscale.targetResolution]}
+                      {upscale.enabled
+                        ? SCALE_LABEL[upscale.targetResolution]
+                        : '原生'}
                     </Box>
                   </Box>
                   <Box

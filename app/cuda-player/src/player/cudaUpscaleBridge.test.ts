@@ -253,4 +253,94 @@ describe('CudaUpscaleBridge & upscaleSettingsToEnhanceConfig', () => {
     expect(onStatus).toHaveBeenLastCalledWith('active', null)
     bridge.destroy()
   })
+
+  it('reports idle status on FI-only RIFE fallback and scales generatedFps by playbackRate', async () => {
+    engineCheckRuntimeMock.mockResolvedValueOnce({
+      ...INITIAL_RUNTIME_STATUS,
+      ortReady: true,
+      rifeModelReady: false,
+    })
+    const onStatus = vi.fn()
+    const onInterpolationStatus = vi.fn()
+    const onStats = vi.fn()
+    let currentRate = 2
+    const bridge = new CudaUpscaleBridge({
+      onStatus,
+      onInterpolationStatus,
+      onStats,
+      onTelemetry: vi.fn(),
+      onRuntime: vi.fn(),
+      getPlaybackRate: () => currentRate,
+    })
+
+    await vi.waitFor(() => {
+      expect(engineCheckRuntimeMock).toHaveBeenCalled()
+    })
+    bridge.setHasMedia(true)
+    bridge.apply({
+      ...DEFAULT_SETTINGS.upscale,
+      enabled: false,
+      frameInterpolation: {
+        ...DEFAULT_SETTINGS.upscale.frameInterpolation,
+        enabled: true,
+      },
+    })
+    await vi.waitFor(() => {
+      expect(engineSetEnhanceMock).toHaveBeenCalledTimes(1)
+    })
+    // FI-only with unavailable RIFE must NOT report active upscaleStatus
+    expect(onStatus).toHaveBeenLastCalledWith('idle', null)
+    expect(onInterpolationStatus).toHaveBeenLastCalledWith('fallback')
+
+    // Now test active FI at 2x playbackRate: 48 output fps on 24 src fps at 2x rate = 0 generated RIFE fps
+    engineCheckRuntimeMock.mockResolvedValueOnce({
+      ...INITIAL_RUNTIME_STATUS,
+      ortReady: true,
+      rifeModelReady: true,
+    })
+    const bridge2 = new CudaUpscaleBridge({
+      onStatus,
+      onInterpolationStatus,
+      onStats,
+      onTelemetry: vi.fn(),
+      onRuntime: vi.fn(),
+      getPlaybackRate: () => currentRate,
+    })
+    bridge2.setHasMedia(true)
+    bridge2.apply({
+      ...DEFAULT_SETTINGS.upscale,
+      enabled: false,
+      frameInterpolation: {
+        ...DEFAULT_SETTINGS.upscale.frameInterpolation,
+        enabled: true,
+      },
+    })
+    for (const h of telemetryListeners) {
+      h({
+        ...INITIAL_TELEMETRY,
+        activeEp: 'TensorRT FP16 · 2× FI',
+        fps: 48,
+        sourceFps: 24,
+        rifeMs: 4.0,
+      })
+    }
+    expect(onStats).toHaveBeenLastCalledWith(
+      expect.objectContaining({ generatedFps: 0 })
+    )
+    currentRate = 1
+    for (const h of telemetryListeners) {
+      h({
+        ...INITIAL_TELEMETRY,
+        activeEp: 'TensorRT FP16 · 2× FI',
+        fps: 48,
+        sourceFps: 24,
+        rifeMs: 4.0,
+      })
+    }
+    expect(onStats).toHaveBeenLastCalledWith(
+      expect.objectContaining({ generatedFps: 24 })
+    )
+    bridge.destroy()
+    bridge2.destroy()
+  })
 })

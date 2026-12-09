@@ -173,6 +173,12 @@ export class CudaVideoAdapter extends EventTarget {
       this._duration > 0
         ? Math.max(0, Math.min(seconds, this._duration))
         : Math.max(0, seconds)
+    if (this._ended && this._duration > 0 && clamped >= this._duration - 1e-4) {
+      this._baseTime = this._duration
+      this._basePerf = performance.now()
+      this.emit('timeupdate')
+      return
+    }
     this._baseTime = clamped
     this._basePerf = performance.now()
     this._ended = false
@@ -200,6 +206,7 @@ export class CudaVideoAdapter extends EventTarget {
         while (this.pendingSeekTarget !== null && !this.destroyed) {
           const target = this.pendingSeekTarget
           const seq = this.seekSeq
+          const playSeqAtDispatch = this.playPauseSeq
           this.pendingSeekTarget = null
           try {
             const snap = await engineSeek(target)
@@ -208,7 +215,15 @@ export class CudaVideoAdapter extends EventTarget {
               if (snap) {
                 this._baseTime = snap.currentTime
                 this._basePerf = performance.now()
-                this.applySnapshot(snap, false)
+                const preserveLocalPlayState =
+                  this.playPauseSeq !== playSeqAtDispatch
+                const localPlaying = this._playing
+                this.applySnapshot(
+                  preserveLocalPlayState
+                    ? { ...snap, playing: localPlaying }
+                    : snap,
+                  false
+                )
               }
               this.emit('seeked')
               this.emit('timeupdate')
@@ -414,9 +429,13 @@ export class CudaVideoAdapter extends EventTarget {
       this._playing = true
       this._baseTime = 0
       this._basePerf = performance.now()
-      if (initialRate && initialRate !== 1) {
-        this._rate = initialRate
-      }
+      const targetRate =
+        typeof initialRate === 'number' &&
+        Number.isFinite(initialRate) &&
+        initialRate > 0
+          ? Math.max(0.25, Math.min(4, initialRate))
+          : this._defaultRate
+      this._rate = targetRate
       this.emit('loadedmetadata')
       this.emit('durationchange')
       this.emit('loadeddata')
@@ -486,12 +505,14 @@ export class CudaVideoAdapter extends EventTarget {
         this._muted = snap.muted
       }
 
-      if (
-        initialRate &&
-        initialRate !== 1 &&
-        Math.abs(initialRate - this._rate) > 1e-4
-      ) {
-        this.playbackRate = initialRate
+      const desiredRate =
+        typeof initialRate === 'number' &&
+        Number.isFinite(initialRate) &&
+        initialRate > 0
+          ? Math.max(0.25, Math.min(4, initialRate))
+          : this._defaultRate
+      if (Math.abs(desiredRate - this._rate) > 1e-4) {
+        this.playbackRate = desiredRate
       } else if (Math.abs(this._rate - prevRate) > 1e-4) {
         this.emit('ratechange')
       }
@@ -601,13 +622,25 @@ export class CudaVideoAdapter extends EventTarget {
     }
 
     if (snap.error && !initial) {
+      this.playingGuardUntil = 0
       if (this.lastErrorMessage !== snap.error) {
         this.lastErrorMessage = snap.error
         this._error = { code: 3, message: snap.error }
+        const wasPlaying = this._playing
         this._playing = false
+        if (wasPlaying) {
+          this.emit('pause')
+        }
         this.emit('error')
       }
       return
+    }
+    if (
+      !snap.error &&
+      (this.lastErrorMessage !== null || this._error !== null)
+    ) {
+      this.lastErrorMessage = null
+      this._error = null
     }
 
     const now = performance.now()
@@ -641,8 +674,11 @@ export class CudaVideoAdapter extends EventTarget {
     if (initial || now >= this.rateGuardUntil) {
       this._rate = snap.rate
     }
-    if (initial || now >= this.playingGuardUntil) {
-      this._playing = snap.playing
+    if (snap.ended) {
+      this.playingGuardUntil = 0
+    }
+    if (initial || snap.ended || now >= this.playingGuardUntil) {
+      this._playing = snap.ended ? false : snap.playing
     }
 
     this._ended = Boolean(snap.ended)

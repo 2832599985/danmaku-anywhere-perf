@@ -722,10 +722,11 @@ fn test_compare_split_nchw_f16_and_f32_divider() {
     stream.synchronize().expect("sync");
     let out = rgba_buf.download_to_vec().expect("download");
 
-    // Left = enhanced NCHW (F16), divider [319, 320] = white, right = original decoded NV12
+    // Left = enhanced NCHW (F16) [0..320), right = original decoded NV12 [320..640)
+    // (CSS <CompareDivider /> draws the crisp UI divider without baking a blurry scaled GPU bar)
     assert_rgba_near(&out, out_w, 100, 180, enh_color, 2);
-    assert_rgba_near(&out, out_w, 319, 180, (255, 255, 255), 0);
-    assert_rgba_near(&out, out_w, 320, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out, out_w, 319, 180, enh_color, 2);
+    assert_rgba_near(&out, out_w, 320, 180, orig_color, 2);
     assert_rgba_near(&out, out_w, 500, 180, orig_color, 2);
 
     // Also verify F32 compare_split path
@@ -756,8 +757,8 @@ fn test_compare_split_nchw_f16_and_f32_divider() {
     stream.synchronize().expect("sync f32");
     let out_f32 = rgba_buf.download_to_vec().expect("download f32");
     assert_rgba_near(&out_f32, out_w, 100, 180, enh_color, 2);
-    assert_rgba_near(&out_f32, out_w, 319, 180, (255, 255, 255), 0);
-    assert_rgba_near(&out_f32, out_w, 320, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out_f32, out_w, 319, 180, enh_color, 2);
+    assert_rgba_near(&out_f32, out_w, 320, 180, orig_color, 2);
     assert_rgba_near(&out_f32, out_w, 500, 180, orig_color, 2);
 
     // Also verify P016 original with compare_split F16
@@ -790,8 +791,8 @@ fn test_compare_split_nchw_f16_and_f32_divider() {
     stream.synchronize().expect("sync p016");
     let out_p016 = rgba_buf.download_to_vec().expect("download p016");
     assert_rgba_near(&out_p016, out_w, 100, 180, enh_color, 2);
-    assert_rgba_near(&out_p016, out_w, 319, 180, (255, 255, 255), 0);
-    assert_rgba_near(&out_p016, out_w, 320, 180, (255, 255, 255), 0);
+    assert_rgba_near(&out_p016, out_w, 319, 180, enh_color, 2);
+    assert_rgba_near(&out_p016, out_w, 320, 180, orig_color, 2);
     assert_rgba_near(&out_p016, out_w, 500, 180, orig_color, 2);
 }
 
@@ -1588,7 +1589,10 @@ fn test_anime4k_modes_decoded_and_nchw_pipeline() {
     assert_rgba_near(&nchw_img, out_w, 24, 72, (88, 168, 232), 8);
 
     // Split comparison kernels (compare_split_rgba8_by_ratio + compare_overlay_decoded_to_rgba8)
+    let orig_img = orig_buf.download_to_vec().expect("dl orig");
     let split_x = out_w / 2;
+    let left_off = ((20 * out_w + (split_x - 1)) * 4) as usize;
+    let right_off = ((20 * out_w + split_x) * 4) as usize;
     kernels
         .compare_split_rgba8_by_ratio(
             orig_buf.ptr(),
@@ -1602,9 +1606,17 @@ fn test_anime4k_modes_decoded_and_nchw_pipeline() {
         .expect("compare_split_rgba8_by_ratio");
     stream.synchronize().expect("sync split rgba8");
     let split_img = dst_buf.download_to_vec().expect("dl split rgba8");
-    assert_rgba_near(&split_img, out_w, split_x, 20, (255, 255, 255), 0);
-    assert_rgba_near(&split_img, out_w, split_x - 1, 20, (255, 255, 255), 0);
+    assert_eq!(
+        &split_img[left_off..left_off + 4],
+        &nchw_img[left_off..left_off + 4]
+    );
+    assert_eq!(
+        &split_img[right_off..right_off + 4],
+        &orig_img[right_off..right_off + 4]
+    );
 
+    // Re-populate dst_buf with nchw_img before testing in-place compare_overlay_decoded_to_rgba8
+    dst_buf.upload_sync(&nchw_img).expect("restore dst_buf");
     kernels
         .compare_overlay_decoded_to_rgba8(
             &frame.frame,
@@ -1618,7 +1630,22 @@ fn test_anime4k_modes_decoded_and_nchw_pipeline() {
         .expect("compare_overlay_decoded_to_rgba8");
     stream.synchronize().expect("sync overlay split");
     let ov_img = dst_buf.download_to_vec().expect("dl overlay split");
-    assert_rgba_near(&ov_img, out_w, split_x, 20, (255, 255, 255), 0);
+    assert_eq!(
+        &ov_img[left_off..left_off + 4],
+        &nchw_img[left_off..left_off + 4]
+    );
+    assert_rgba_near(
+        &ov_img,
+        out_w,
+        split_x,
+        20,
+        (
+            orig_img[right_off],
+            orig_img[right_off + 1],
+            orig_img[right_off + 2],
+        ),
+        2,
+    );
     assert_rgba_near(&ov_img, out_w, out_w - 20, 20, (236, 184, 152), 6);
 
     workspace.release();
@@ -1746,5 +1773,48 @@ fn test_benchmark_1080p_to_2k_4k_kernels() {
         });
     }
 
+    workspace.release();
+}
+
+#[test]
+fn test_anime4k_ssaa_downscale_boundary_rounding_no_oob() {
+    let ctx = CudaContext::retain_primary(0).expect("retain primary ctx");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile kernels");
+    let stream = ctx.create_stream().expect("create stream");
+    let mut workspace = Anime4kWorkspace::new(&ctx).expect("workspace");
+
+    // 1366x768 -> 2x CNN internal (2732x1536) -> SSAA downscale to 2474x1392 triggers float boundary rounding at blockIdx.x=28.
+    let src_w = 1366u32;
+    let src_h = 768u32;
+    let out_w = 2474u32;
+    let out_h = 1392u32;
+    let nv12 = upload_nv12_quadrants(
+        &ctx,
+        src_w,
+        src_h,
+        src_w as usize,
+        (200, 80, 60),
+        (60, 180, 120),
+        (80, 100, 220),
+        (220, 220, 100),
+    );
+    let dst = ctx
+        .alloc((out_w as usize) * (out_h as usize) * 4)
+        .expect("alloc dst");
+    kernels
+        .anime4k_decoded_to_rgba8(
+            &nv12.frame,
+            dst.ptr(),
+            out_w * 4,
+            out_w,
+            out_h,
+            Anime4kConfig::from_enhance(SrQuality::Balanced, SrMode::A),
+            &mut workspace,
+            stream.handle(),
+        )
+        .expect("anime4k boundary SSAA downscale");
+    stream.synchronize().expect("sync boundary SSAA");
+    let host = dst.download_to_vec().expect("download");
+    assert_eq!(host[3], 255);
     workspace.release();
 }

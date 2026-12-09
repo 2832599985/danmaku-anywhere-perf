@@ -20,8 +20,8 @@ import {
 /** Clicks on the card must not reach the stage (click = play/pause). */
 const swallow = (event: SyntheticEvent) => event.stopPropagation()
 
-/** The realtime HUD owns `top: 62, right: 26`; the tag drops below it. */
-const HUD_FLOOR = 112
+/** The 5-row CUDA Performance HUD owns `top: 62, right: 26` (~180px tall); clear it cleanly. */
+const HUD_FLOOR = 248
 
 /**
  * AI subtitle status on the stage: the burst card (video auto-paused while the
@@ -31,7 +31,12 @@ const HUD_FLOOR = 112
  */
 export const AiSubtitleOverlay = () => {
   const aiGen = usePlayerStore((s) => s.aiGen)
-  const upscaleStatus = usePlayerStore((s) => s.upscaleStatus)
+  const hudShown = usePlayerStore(
+    (s) =>
+      s.playbackSettings.showPerformanceHud &&
+      (s.cudaTelemetry !== null ||
+        (s.upscaleStatus === 'active' && s.upscaleStats !== null))
+  )
   const mini = usePlayerStore((s) => s.miniPlayer)
   if (!aiGen) return null
 
@@ -44,8 +49,8 @@ export const AiSubtitleOverlay = () => {
           ...(mini
             ? { bottom: 18, right: 8, padding: '2px 8px', fontSize: 10 }
             : {
-                top: upscaleStatus === 'active' ? HUD_FLOOR : 64,
-                right: 16,
+                top: hudShown ? HUD_FLOOR : 64,
+                right: 26,
                 padding: '4px 10px',
                 fontSize: 11,
               }),
@@ -85,7 +90,7 @@ export const AiSubtitleOverlay = () => {
           : {
               // The mounted-danmaku banner sits at top 62 (HUD row); the card
               // starts below it so the two never stack on the same pixels.
-              top: upscaleStatus === 'active' ? HUD_FLOOR : 84,
+              top: hudShown ? HUD_FLOOR : 84,
               left: '50%',
               transform: 'translateX(-50%)',
               width: 'min(420px, calc(100% - 32px))',

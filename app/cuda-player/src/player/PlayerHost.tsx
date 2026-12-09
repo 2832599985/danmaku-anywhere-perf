@@ -155,8 +155,17 @@ const AutoSkipOp = ({
     s.media ? (s.media.path ?? s.media.url) : null
   )
   const comments = usePlayerStore((s) => s.comments)
+  const danmakuFilters = usePlayerStore((s) => s.danmakuSettings.filters)
+  const mergeDuplicates = usePlayerStore(
+    (s) => s.danmakuSettings.mergeDuplicates
+  )
+  const danmakuOffset = usePlayerStore((s) => s.danmakuSettings.offset)
   const duration = usePlayerStore((s) => s.playback.duration)
-  const { opEnd } = useOpEdMarks(comments, duration)
+  const filteredComments = useMemo(
+    () => filterComments(comments, danmakuFilters, mergeDuplicates),
+    [comments, danmakuFilters, mergeDuplicates]
+  )
+  const { opEnd } = useOpEdMarks(filteredComments, duration, danmakuOffset)
   const skippedMediaRef = useRef<string | null>(null)
 
   useEffect(() => {
@@ -396,6 +405,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       onStats: (stats) => usePlayerStore.getState().setUpscaleStats(stats),
       onTelemetry: (tel) => usePlayerStore.getState().setCudaTelemetry(tel),
       onRuntime: (rt) => usePlayerStore.getState().setCudaRuntime(rt),
+      getPlaybackRate: () => usePlayerStore.getState().playback.playbackRate,
     })
     const danmakuCtrl = new DanmakuController(layer)
     // Timing → DOM directly: the controller hands each change of the
@@ -453,6 +463,20 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         if (adapter.error) return
         const store = usePlayerStore.getState()
         store.setHdr(adapter.hdrTransfer)
+        // Dispatch saved resume seek immediately before React render effects so
+        // WASAPI does not play 20-40ms of `0:00` audio before jumping.
+        if (media.path) {
+          const entry = store.progress[media.path]
+          const dur =
+            Number.isFinite(video.duration) && video.duration > 0
+              ? video.duration
+              : entry?.duration
+          if (entry && entry.time > 3 && (!dur || entry.time < dur * 0.95)) {
+            resumedFromRef.current = { key: media.path, time: entry.time }
+            video.currentTime = entry.time
+            store.showOsd(`已恢复到 ${formatClock(entry.time)}`, '⏱')
+          }
+        }
         upscaleCtrlRef.current?.setHasMedia(true)
         setSourceKey(key)
         setFirstFrameKey(key)
@@ -583,15 +607,12 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
     upscaleCtrlRef.current?.setCompareRatio(compareRatio)
   }, [compareRatio])
 
-  // Exiting upscale (or losing the media) also exits compare mode.
+  // Exiting spatial upscale (or losing the media) also exits compare mode.
   useEffect(() => {
-    if (
-      ((!upscale.enabled && !upscale.frameInterpolation.enabled) || !media) &&
-      compareRatio !== null
-    ) {
+    if ((!upscale.enabled || !media) && compareRatio !== null) {
       usePlayerStore.getState().setCompareRatio(null)
     }
-  }, [upscale.enabled, upscale.frameInterpolation.enabled, media, compareRatio])
+  }, [upscale.enabled, media, compareRatio])
 
   // --- fullscreen state mirror (Tauri native window + browser fallback) ---
   useEffect(() => {
@@ -1116,7 +1137,10 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
 
     let resumed = false
     const onMeta = () => {
-      if (resumed) return
+      if (resumed || resumedFromRef.current?.key === path) {
+        resumed = true
+        return
+      }
       resumed = true
       const entry = store().progress[path]
       if (!entry || !(entry.time > 3)) return
@@ -1284,6 +1308,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
       seekBy: (delta) => {
         const v = getVideo()
         if (!v || v.readyState === 0) return
+        if (v.ended && delta >= 0) return
         const dur =
           Number.isFinite(v.duration) && v.duration > 0
             ? v.duration
@@ -1357,6 +1382,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
                   ? subtitleLayerRef.current
                   : null,
               subtitleSettings: s.subtitleSettings,
+              miniPlayer: s.miniPlayer,
             }
           )
           let copied = false
@@ -1433,6 +1459,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
             store().setMiniPlayer(false)
             return
           }
+          if (!store().media) return
           if (store().playback.fullscreen) {
             if (isTauriRuntime()) {
               store().patchPlayback({ fullscreen: false })
@@ -1446,6 +1473,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
           // Drawers and dialogs have no room in a 480px window.
           store().setSettingsOpen(false)
           store().setPlaylistOpen(false)
+          store().setDanmakuDialogOpen(false)
           const { videoWidth, videoHeight } = store().playback
           const size = miniWindowSize(videoWidth, videoHeight)
           if (await platform.enterMiniWindow(size.width, size.height)) {
@@ -1481,10 +1509,7 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         if (s.compareRatio !== null) {
           s.setCompareRatio(null)
           s.showOsd('退出对比', '⇔')
-        } else if (
-          (s.upscale.enabled || s.upscale.frameInterpolation.enabled) &&
-          s.upscaleStatus === 'active'
-        ) {
+        } else if (s.upscale.enabled && s.upscaleStatus === 'active') {
           s.setCompareRatio(0.5)
           s.showOsd('增强 ⇔ 原片 对比', '⇔')
         } else {
@@ -1559,6 +1584,13 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
     return () => bindGenerationPlayer(null)
   }, [commands])
 
+  // Auto-exit mini-player if media is cleared so EmptyState never traps a 480px frameless window.
+  useEffect(() => {
+    if (miniPlayer && !media) {
+      void commands.toggleMiniPlayer()
+    }
+  }, [miniPlayer, media, commands])
+
   useKeyboardControls(commands)
 
   // Expose store + commands for e2e/debugging (harmless in production).
@@ -1585,6 +1617,9 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         usePlayerStore
           .getState()
           .showOsd(err instanceof Error ? err.message : String(err), '⚠️')
+      if (danmaku.length > 0) {
+        usePlayerStore.getState().setDanmakuDialogOpen(false)
+      }
       for (const path of danmaku) {
         void commands.loadDanmakuFromPath(path).catch(reportLoadErr)
       }
@@ -1629,6 +1664,9 @@ export const PlayerHost = ({ platform }: PlayerHostProps) => {
         usePlayerStore
           .getState()
           .showOsd(err instanceof Error ? err.message : String(err), '⚠️')
+      if (danmaku.length > 0) {
+        usePlayerStore.getState().setDanmakuDialogOpen(false)
+      }
       for (const file of danmaku) {
         void readFileText(file)
           .then((text) => commands.loadDanmakuFromText(text, file.name))
