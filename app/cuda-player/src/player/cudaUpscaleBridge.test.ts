@@ -190,4 +190,67 @@ describe('CudaUpscaleBridge & upscaleSettingsToEnhanceConfig', () => {
     expect(engineSetCompareMock).toHaveBeenLastCalledWith(false, 0.5)
     bridge.destroy()
   })
+
+  it('coalesces rapid hot-switches during playback without dropping the final config', async () => {
+    engineCheckRuntimeMock.mockResolvedValueOnce(INITIAL_RUNTIME_STATUS)
+    let resolveFirst!: () => void
+    engineSetEnhanceMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((res) => {
+            resolveFirst = res
+          })
+      )
+      .mockResolvedValue(undefined)
+
+    const onStatus = vi.fn()
+    const bridge = new CudaUpscaleBridge({
+      onStatus,
+      onInterpolationStatus: vi.fn(),
+      onStats: vi.fn(),
+      onTelemetry: vi.fn(),
+      onRuntime: vi.fn(),
+    })
+    bridge.setHasMedia(true)
+
+    bridge.apply({
+      ...DEFAULT_SETTINGS.upscale,
+      enabled: true,
+      performanceTier: 'performance',
+    })
+    bridge.apply({
+      ...DEFAULT_SETTINGS.upscale,
+      enabled: true,
+      performanceTier: 'quality',
+    })
+    bridge.apply({
+      ...DEFAULT_SETTINGS.upscale,
+      enabled: true,
+      performanceTier: 'ultra',
+      modeId: 'builtin-mode-ca',
+      frameInterpolation: {
+        ...DEFAULT_SETTINGS.upscale.frameInterpolation,
+        enabled: true,
+        resolution: '2k',
+      },
+    })
+
+    resolveFirst()
+    await vi.waitFor(() => {
+      expect(engineSetEnhanceMock).toHaveBeenCalledTimes(2)
+    })
+    const lastCall =
+      engineSetEnhanceMock.mock.calls[
+        engineSetEnhanceMock.mock.calls.length - 1
+      ]?.[0]
+    expect(lastCall).toMatchObject({
+      srEnabled: true,
+      srQuality: 'ultra',
+      srMode: 'builtin-mode-ca',
+      fiEnabled: true,
+      fiResolution: '2k',
+    })
+    expect(onStatus).toHaveBeenLastCalledWith('active', null)
+    bridge.destroy()
+  })
 })

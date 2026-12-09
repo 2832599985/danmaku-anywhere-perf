@@ -156,6 +156,7 @@ export const UpscaleSettings = () => {
       name: '省电',
       combo: 'A · 2× · OFF',
       check: () =>
+        upscale.enabled &&
         upscale.modeId === 'builtin-mode-a' &&
         upscale.performanceTier === 'performance' &&
         upscale.targetResolution === 'x2' &&
@@ -166,6 +167,7 @@ export const UpscaleSettings = () => {
       name: '均衡',
       combo: 'B · 2× · 60',
       check: () =>
+        upscale.enabled &&
         upscale.modeId === 'builtin-mode-b' &&
         upscale.performanceTier === 'balanced' &&
         upscale.targetResolution === 'x2' &&
@@ -178,6 +180,7 @@ export const UpscaleSettings = () => {
       name: '画质狂',
       combo: 'C+A · 4× · 120',
       check: () =>
+        upscale.enabled &&
         upscale.modeId === 'builtin-mode-ca' &&
         upscale.targetResolution === 'x4' &&
         fi.enabled &&
@@ -473,7 +476,7 @@ export const UpscaleSettings = () => {
           <InkToggleGroup
             options={MODES}
             value={upscale.modeId}
-            onChange={(v) => updateUpscale({ modeId: v })}
+            onChange={(v) => updateUpscale({ enabled: true, modeId: v })}
             columns={3}
           />
           <Typography
@@ -494,7 +497,7 @@ export const UpscaleSettings = () => {
         <InkToggleGroup
           options={TIERS}
           value={upscale.performanceTier}
-          onChange={(v) => updateUpscale({ performanceTier: v })}
+          onChange={(v) => updateUpscale({ enabled: true, performanceTier: v })}
           columns={4}
         />
       </InkSection>
@@ -504,7 +507,9 @@ export const UpscaleSettings = () => {
         <InkToggleGroup
           options={SCALES}
           value={upscale.targetResolution}
-          onChange={(v) => updateUpscale({ targetResolution: v })}
+          onChange={(v) =>
+            updateUpscale({ enabled: true, targetResolution: v })
+          }
           columns={4}
         />
       </InkSection>

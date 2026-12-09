@@ -1808,6 +1808,7 @@ fn handle_command(
         EngineCmd::SetEnhance { enhance, reply } => {
             let enhance = enhance.sanitized();
             let mode = enhance.to_legacy_ai_mode();
+            let prev_enhance = *shared.enhance.lock();
             *shared.enhance.lock() = enhance;
             // Pause audio & master clock across blocking ONNX/TensorRT loading so WASAPI cannot
             // underrun or drift ahead of video during pipeline initialization.
@@ -1817,15 +1818,34 @@ fn handle_command(
             if let Some(m) = media.as_mut() {
                 m.retire_completed();
             }
-            pipeline.reset_temporal();
-            pipeline.ensure_enhance_ready(enhance);
-            if let Some(m) = media.as_ref() {
-                if let Some(frame) = m.current_frame.as_ref() {
-                    let compare = *shared.compare.lock();
-                    if let Ok(metrics) =
-                        pipeline.redraw_paused_enhance(frame, enhance, compare, 0)
-                    {
-                        tracker.record_paused_redraw(&metrics, enhance);
+            if enhance != prev_enhance {
+                pipeline.reset_for_enhance_change();
+            } else {
+                pipeline.reset_temporal();
+            }
+            if !enhance.fi_enabled {
+                tracker.rife_ms = 0.0;
+                tracker.frames_per_step = 0.0;
+                tracker.rife_pairs_total = 0;
+                tracker.rife_dup_skipped = 0;
+            }
+            if !enhance.uses_ai_sr() {
+                tracker.sr_ms = 0.0;
+            }
+            let frame_dims = media
+                .as_ref()
+                .and_then(|m| m.current_frame.as_ref())
+                .map(|f| (f.width, f.height));
+            pipeline.ensure_enhance_ready_for_frame(enhance, frame_dims);
+            if !was_playing {
+                if let Some(m) = media.as_ref() {
+                    if let Some(frame) = m.current_frame.as_ref() {
+                        let compare = *shared.compare.lock();
+                        if let Ok(metrics) =
+                            pipeline.redraw_paused_enhance(frame, enhance, compare, 0)
+                        {
+                            tracker.record_paused_redraw(&metrics, enhance);
+                        }
                     }
                 }
             }
@@ -2926,6 +2946,46 @@ mod tests {
             enhance,
         );
         assert_eq!(tracker.sr_ms, 0.0);
+    }
+
+    #[test]
+    fn set_enhance_interrupts_wait_without_dropping_command() {
+        let (shared, cmd_tx, cmd_rx) = make_test_shared();
+        shared.clock.seek(1.0);
+        shared.clock.play();
+        let next_cfg = EnhanceConfig {
+            sr_enabled: true,
+            sr_quality: cuda_types::SrQuality::Ultra,
+            fi_enabled: true,
+            fi_multiplier: 3,
+            ..EnhanceConfig::default()
+        };
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+        cmd_tx
+            .send(EngineCmd::SetEnhance {
+                enhance: next_cfg,
+                reply: reply_tx,
+            })
+            .unwrap();
+
+        let mut interrupt_cmd = None;
+        let mut exit_requested = false;
+        // Wait far in the future so pace_frame_or_subframe enters recv_timeout and picks up SetEnhance.
+        let action = pace_frame_or_subframe(
+            &shared,
+            &cmd_rx,
+            &mut interrupt_cmd,
+            &mut exit_requested,
+            10_000_000,
+            false,
+            true,
+        );
+        assert_eq!(action, PaceAction::Interrupt);
+        assert!(!exit_requested);
+        match interrupt_cmd {
+            Some(EngineCmd::SetEnhance { enhance, .. }) => assert_eq!(enhance, next_cfg),
+            other => panic!("expected SetEnhance interrupt, got {:?}", other.is_some()),
+        }
     }
 }
 

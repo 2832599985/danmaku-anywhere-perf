@@ -10,6 +10,7 @@ import {
   DEFAULT_DANMAKU,
   DEFAULT_SUBTITLE,
   type InterpolationMultiplier,
+  type InterpolationTargetFps,
   type TargetResolution,
 } from '@/store/settings'
 import { aiGenLabel } from '@/subtitle/generate'
@@ -39,6 +40,13 @@ const MULTIPLIERS: InkOption<InterpolationMultiplier>[] = [
   { value: 2, label: '2×', mono: true },
   { value: 3, label: '3×', mono: true },
   { value: 4, label: '4×', mono: true },
+]
+
+const TARGET_FPS_QUICK: InkOption<InterpolationTargetFps>[] = [
+  { value: 60, label: '60', mono: true },
+  { value: 120, label: '120', mono: true },
+  { value: 144, label: '144', mono: true },
+  { value: 170, label: '170', mono: true },
 ]
 
 const QUALITY_OPTIONS: InkOption<
@@ -397,6 +405,18 @@ export const UpscaleQuickButton = () => {
                 })
               }
               columns={3}
+            />
+          )}
+          {fi.enabled && fi.mode === 'targetFps' && (
+            <InkToggleGroup
+              options={TARGET_FPS_QUICK}
+              value={fi.targetFps}
+              onChange={(v) =>
+                update({
+                  frameInterpolation: { enabled: true, targetFps: v },
+                })
+              }
+              columns={4}
             />
           )}
           <QuickDivider />

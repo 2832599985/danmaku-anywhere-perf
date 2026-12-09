@@ -376,6 +376,14 @@ impl TimingRing {
         self.ema_sr_call_ms = 0.0;
     }
 
+    fn invalidate_all_estimates(&mut self) {
+        self.invalidate_sr_estimates();
+        self.last_pre_ms = 0.0;
+        self.last_rife_ms = 0.0;
+        self.ema_rife_call_ms = 0.0;
+        self.ema_post_call_ms = 0.0;
+    }
+
     fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.last_pre_ms = 0.0;
@@ -933,15 +941,39 @@ impl GpuVideoPipeline {
         self.timing_ring.reset();
     }
 
+    /// Resets both temporal state and historical per-pass timing EMAs when the user
+    /// hot-switches enhancement settings so old tier/resolution latencies cannot trigger
+    /// false overload fallback or wrong subframe predictions.
+    pub fn reset_for_enhance_change(&mut self) {
+        self.reset_temporal();
+        self.sr_overload_tier = SrQuality::Balanced;
+        self.timing_ring.invalidate_all_estimates();
+    }
+
     /// Pre-warms ONNX sessions for a requested `EnhanceConfig` and frees unused sessions/buffers.
     pub fn ensure_enhance_ready(&mut self, cfg: EnhanceConfig) {
+        self.ensure_enhance_ready_for_frame(cfg, None);
+    }
+
+    pub fn ensure_enhance_ready_for_frame(
+        &mut self,
+        cfg: EnhanceConfig,
+        frame_dims: Option<(u32, u32)>,
+    ) {
         let cfg = cfg.sanitized();
         self.trim_enhance_resources(cfg);
         if let Some(tier) = sr_tier_for_quality(cfg) {
             let _ = self.ensure_sr(tier);
         }
         if cfg.fi_enabled {
-            let _ = self.ensure_rife();
+            let want_uhd = frame_dims.is_some_and(|(_, h)| {
+                h > 1080 && matches!(cfg.fi_resolution, FiResolution::P1440 | FiResolution::P2160)
+            });
+            let _ = if want_uhd {
+                self.ensure_rife_for_profile(RifeProfileTier::Uhd4k)
+            } else {
+                self.ensure_rife()
+            };
         }
     }
 
@@ -1200,6 +1232,18 @@ impl GpuVideoPipeline {
         };
         metrics.total_gpu_ms = metrics.cuda_pre_ms + metrics.sr_ms + metrics.present_ms;
         metrics.frames_presented = 1;
+        if eff.fi_enabled {
+            let fi_mult = eff.resolve_fi_multiplier(24.0);
+            let fi_ep = format_enhance_ep(
+                eff,
+                fi_mult,
+                self.rife_runner.as_ref().map(|r| r.active_ep()),
+                self.sr_runner.as_ref().map(|s| s.active_ep()),
+                fallback,
+            );
+            self.last_active_ep = fi_ep.clone();
+            metrics.active_ep = fi_ep;
+        }
         Ok(metrics)
     }
 
@@ -3487,12 +3531,24 @@ mod tests {
         ring.last_pre_ms = 3.5;
         ring.last_rife_ms = 6.2;
         ring.last_sr_ms = 22.5;
+        ring.ema_rife_call_ms = 6.2;
         ring.ema_sr_call_ms = 22.5;
+        ring.ema_post_call_ms = 4.0;
         ring.invalidate_sr_estimates();
         assert_eq!(ring.last_sr_ms, 0.0);
         assert_eq!(ring.ema_sr_call_ms, 0.0);
         assert_eq!(ring.last_pre_ms, 3.5);
         assert_eq!(ring.last_rife_ms, 6.2);
+
+        ring.last_sr_ms = 12.0;
+        ring.ema_sr_call_ms = 12.0;
+        ring.invalidate_all_estimates();
+        assert_eq!(ring.last_pre_ms, 0.0);
+        assert_eq!(ring.last_rife_ms, 0.0);
+        assert_eq!(ring.last_sr_ms, 0.0);
+        assert_eq!(ring.ema_rife_call_ms, 0.0);
+        assert_eq!(ring.ema_sr_call_ms, 0.0);
+        assert_eq!(ring.ema_post_call_ms, 0.0);
     }
 
     #[test]
