@@ -1818,3 +1818,281 @@ fn test_anime4k_ssaa_downscale_boundary_rounding_no_oob() {
     assert_eq!(host[3], 255);
     workspace.release();
 }
+
+#[test]
+fn test_vl_weights_integrity_and_mode_differentiation() {
+    use cuda_core::vl_weights::{
+        A4K_VL_WEIGHTS, VL_OFFSET_CNNSOFT_VL, VL_OFFSET_CNNVL, VL_OFFSET_CNNX2_VL,
+        VL_OFFSET_DENOISE_X2_VL, VL_TOTAL_FLOATS,
+    };
+    assert_eq!(A4K_VL_WEIGHTS.len(), VL_TOTAL_FLOATS);
+    assert_eq!(VL_TOTAL_FLOATS, 34_672);
+    assert!(A4K_VL_WEIGHTS.iter().all(|v| v.is_finite()));
+    assert!((A4K_VL_WEIGHTS[VL_OFFSET_CNNVL + 108] - (-0.046043985)).abs() < 1e-6);
+    assert!((A4K_VL_WEIGHTS[VL_OFFSET_CNNSOFT_VL + 108] - (-0.040999945)).abs() < 1e-6);
+    assert!((A4K_VL_WEIGHTS[VL_OFFSET_CNNX2_VL + 108] - 0.0072128535).abs() < 1e-6);
+    assert!((A4K_VL_WEIGHTS[VL_OFFSET_DENOISE_X2_VL + 8540 - 4] - 0.06614842).abs() < 1e-6);
+
+    let ctx = CudaContext::retain_primary(0).expect("retain");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile");
+    let stream = ctx.create_stream().expect("stream");
+    let mut workspace = Anime4kWorkspace::new(&ctx).expect("workspace");
+
+    let src_w = 160u32;
+    let src_h = 90u32;
+    let nv12 = build_synthetic_anime_nv12(&ctx, &stream, src_w, src_h);
+
+    // 2x VL (160x90 -> 320x180) across all 6 modes + 4x VL->M cascade (160x90 -> 640x360)
+    let out_w = 320u32;
+    let out_h = 180u32;
+    let dst = ctx.alloc((out_w * out_h * 4) as usize).expect("alloc dst 2x");
+    let mut outputs = Vec::new();
+    for mode in [
+        SrMode::A,
+        SrMode::B,
+        SrMode::C,
+        SrMode::Aa,
+        SrMode::Bb,
+        SrMode::Ca,
+    ] {
+        kernels
+            .anime4k_decoded_to_rgba8(
+                &nv12.frame,
+                dst.ptr(),
+                out_w * 4,
+                out_w,
+                out_h,
+                Anime4kConfig::from_enhance(SrQuality::Quality, mode),
+                &mut workspace,
+                stream.handle(),
+            )
+            .expect("vl 2x quality");
+        stream.synchronize().expect("sync vl 2x");
+        let img = dst.download_to_vec().expect("dl vl 2x");
+        outputs.push((mode, img));
+    }
+
+    for i in 0..outputs.len() {
+        for j in (i + 1)..outputs.len() {
+            let diff_px = outputs[i]
+                .1
+                .chunks_exact(4)
+                .zip(outputs[j].1.chunks_exact(4))
+                .filter(|(a, b)| {
+                    a[0].abs_diff(b[0]) > 1 || a[1].abs_diff(b[1]) > 1 || a[2].abs_diff(b[2]) > 1
+                })
+                .count();
+            assert!(
+                diff_px > 200,
+                "VL Quality modes {:?} and {:?} must be visually distinct (diff_px={diff_px})",
+                outputs[i].0,
+                outputs[j].0
+            );
+        }
+    }
+
+    // 4x cascade (>2.4x: 160x90 -> 640x360) + intermediate fractional cascade (160x90 -> 480x270 = 3x)
+    for (ow, oh) in [(640u32, 360u32), (480u32, 270u32)] {
+        let dst4 = ctx.alloc((ow * oh * 4) as usize).expect("alloc 4x");
+        kernels
+            .anime4k_decoded_to_rgba8(
+                &nv12.frame,
+                dst4.ptr(),
+                ow * 4,
+                ow,
+                oh,
+                Anime4kConfig::from_enhance(SrQuality::Ultra, SrMode::Aa),
+                &mut workspace,
+                stream.handle(),
+            )
+            .expect("vl 4x cascade");
+        stream.synchronize().expect("sync 4x cascade");
+        let host = dst4.download_to_vec().expect("dl 4x");
+        assert_eq!(host[3], 255);
+    }
+
+    assert!(workspace.vram_bytes() > 0);
+    workspace.release();
+    assert_eq!(workspace.vram_bytes(), 0);
+}
+
+#[test]
+fn test_nchw_condition_deband_bilateral_and_edge_preservation() {
+    let ctx = CudaContext::retain_primary(0).expect("retain");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile");
+    let stream = ctx.create_stream().expect("stream");
+
+    let w = 128u32;
+    let h = 64u32;
+    let plane = (w * h) as usize;
+    let mut host_in = vec![0.0f32; plane * 3];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            // Left half: banded 8-bit sky steps (4-pixel bands incrementing 1/255 each)
+            // Right half (x >= 96): sharp cel black line against bright background
+            let v = if x < 80 {
+                (16 + (x / 16) * 2) as f32 / 255.0
+            } else if x < 96 {
+                16.0 / 255.0
+            } else {
+                235.0 / 255.0
+            };
+            host_in[y * w as usize + x] = v;
+            host_in[plane + y * w as usize + x] = v;
+            host_in[2 * plane + y * w as usize + x] = v;
+        }
+    }
+
+    let in_buf = ctx.alloc(host_in.len() * 4).expect("alloc in");
+    let out_a = ctx.alloc(host_in.len() * 4).expect("alloc out a");
+    let out_b = ctx.alloc(host_in.len() * 4).expect("alloc out b");
+    in_buf.upload_sync(bytemuck::cast_slice(&host_in)).expect("upload");
+
+    // Aliasing must error cleanly
+    assert!(kernels
+        .nchw_condition(
+            in_buf.ptr(),
+            in_buf.ptr(),
+            cuda_core::types::TensorDtype::Fp32,
+            w,
+            h,
+            w,
+            h,
+            cuda_core::ChannelOrder::Rgb,
+            0.8,
+            0.0,
+            0.0,
+            0.0,
+            stream.handle(),
+        )
+        .is_err());
+
+    // Deband pass
+    kernels
+        .nchw_condition(
+            in_buf.ptr(),
+            out_a.ptr(),
+            cuda_core::types::TensorDtype::Fp32,
+            w,
+            h,
+            w,
+            h,
+            cuda_core::ChannelOrder::Rgb,
+            0.85,
+            0.0,
+            0.0,
+            0.0,
+            stream.handle(),
+        )
+        .expect("deband condition");
+    // Bilateral + detail pass
+    kernels
+        .nchw_condition(
+            in_buf.ptr(),
+            out_b.ptr(),
+            cuda_core::types::TensorDtype::Fp32,
+            w,
+            h,
+            w,
+            h,
+            cuda_core::ChannelOrder::Rgb,
+            0.0,
+            0.65,
+            0.75,
+            0.25,
+            stream.handle(),
+        )
+        .expect("bilateral condition");
+    stream.synchronize().expect("sync condition");
+
+    let raw_a = out_a.download_to_vec().expect("dl a");
+    let raw_b = out_b.download_to_vec().expect("dl b");
+    let f_a: &[f32] = bytemuck::cast_slice(&raw_a);
+    let f_b: &[f32] = bytemuck::cast_slice(&raw_b);
+
+    // Banding boundary at x=15 -> 16 should be smoothed by deband (no sharp jump across banded sky)
+    let raw_step = (host_in[32 * w as usize + 17] - host_in[32 * w as usize + 14]).abs();
+    let deband_step = (f_a[32 * w as usize + 17] - f_a[32 * w as usize + 14]).abs();
+    assert!(
+        deband_step < raw_step * 0.85,
+        "deband should smooth shallow contour jump (raw={raw_step:.4}, deband={deband_step:.4})"
+    );
+
+    // Sharp cel boundary at x=95 -> 96 must keep >= 95% contrast!
+    let cel_jump_a = (f_a[32 * w as usize + 97] - f_a[32 * w as usize + 94]).abs();
+    assert!(cel_jump_a > 0.80, "deband blurred sharp cel edge: {cel_jump_a:.4}");
+
+    // Modes must differ
+    let diff = f_a
+        .iter()
+        .zip(f_b.iter())
+        .filter(|(x, y)| (*x - *y).abs() > 1e-4)
+        .count();
+    assert!(diff > 50, "condition modes should produce distinct tensors");
+}
+
+#[test]
+fn test_luma_guided_chroma_reduces_outline_bleed() {
+    let ctx = CudaContext::retain_primary(0).expect("retain");
+    let kernels = VideoCudaKernels::compile(&ctx).expect("compile");
+    let stream = ctx.create_stream().expect("stream");
+
+    let w = 128u32;
+    let h = 64u32;
+    let y_pitch = w as usize;
+    let mut y_plane = vec![16u8; y_pitch * h as usize];
+    let uv_w = (w / 2) as usize;
+    let uv_h = (h / 2) as usize;
+    let mut uv_plane = vec![128u8; uv_w * 2 * uv_h];
+
+    // Left half x < 64: saturated red (Y=66, Cb=96, Cr=240); right half x >= 64: pure black (Y=16, Cb=128, Cr=128)
+    for y in 0..h as usize {
+        for x in 0..64 {
+            y_plane[y * y_pitch + x] = 66;
+        }
+    }
+    for cy in 0..uv_h {
+        for cx in 0..(uv_w / 2) {
+            uv_plane[cy * y_pitch + cx * 2] = 96;
+            uv_plane[cy * y_pitch + cx * 2 + 1] = 240;
+        }
+    }
+
+    let y_buf = ctx.alloc(y_plane.len()).expect("y");
+    let uv_buf = ctx.alloc(uv_plane.len()).expect("uv");
+    y_buf.upload_sync(&y_plane).expect("up y");
+    uv_buf.upload_sync(&uv_plane).expect("up uv");
+    let frame = DecodedGpuFrame {
+        luma_ptr: y_buf.raw_ptr(),
+        chroma_ptr: uv_buf.raw_ptr(),
+        pitch: y_pitch,
+        width: w,
+        height: h,
+        format: PixelFormat::Nv12,
+        color: ColorMatrix::Bt709Limited,
+        pts_us: 0,
+        duration_us: 0,
+    };
+
+    let rgba_buf = ctx.alloc((w * h * 4) as usize).expect("rgba");
+    kernels
+        .decoded_to_rgba8(&frame, rgba_buf.ptr(), w * 4, w, h, stream.handle())
+        .expect("nv12_to_rgba8");
+    stream.synchronize().expect("sync");
+    let img = rgba_buf.download_to_vec().expect("dl");
+
+    // Flat red interior at x=20 and flat black interior at x=90 stay exact
+    let red_in = &img[(32 * w as usize + 20) * 4..];
+    assert!(red_in[0] > 180 && red_in[1] < 30 && red_in[2] < 30, "flat red={:?}", &red_in[..3]);
+    let blk_in = &img[(32 * w as usize + 90) * 4..];
+    assert!(blk_in[0] < 5 && blk_in[1] < 5 && blk_in[2] < 5, "flat black={:?}", &blk_in[..3]);
+
+    // First black pixel x=64 right next to sharp red->black step must stay near black (<20 red),
+    // proving luma-guided 4:2:0 gating prevents bilinear 0.25*Cr bleed into the outline!
+    let edge_blk = &img[(32 * w as usize + 64) * 4..];
+    assert!(
+        edge_blk[0] < 20,
+        "luma-guided 4:2:0 chroma bleed exceeded expected bound at black boundary x=64: {:?}",
+        &edge_blk[..3]
+    );
+}

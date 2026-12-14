@@ -314,7 +314,7 @@ print(f'[runtime] Extracted {count} DLLs into {runtime_dir}')
         Write-Host "[runtime] All required CUDA/cuDNN/TensorRT/ORT DLLs already present in $RuntimeDir"
     }
 
-    # Provision fast TensorRT FP16 anime SR (SuperUltraCompact + SPANF3) and RIFE v4.22_lite scale=0.5 11ch models
+    # Provision fast TensorRT FP16 anime SR (`SPANF3` default/ultra + `SuperUltraCompact` fast fallback) and RIFE v4.22_lite scale=0.5 11ch models
     $SrFastOrigName  = "HD_V3_SuperUltraCompact_fp16io.onnx"
     $SrFastOrigPath  = Join-Path $ModelsDir $SrFastOrigName
     $SrAliasPath     = Join-Path $ModelsDir "sr_2x.onnx"
@@ -531,7 +531,7 @@ if rife_7z_path != "-":
     }
 
     foreach ($pair in @(
-        @($SrFastOrigPath, $SrAliasPath),
+        @($SrUltraOrigPath, $SrAliasPath),
         @($SrFastOrigPath, $SrFastAliasPath),
         @($SrUltraOrigPath, $SrUltraAliasPath),
         @($RifeOrigPath, $RifeAliasPath)
@@ -914,9 +914,9 @@ manifest = {
     'models': {
         'sr': make_sr_entry(
             'sr_2x.onnx',
-            'HD_V3_SuperUltraCompact_fp16io.onnx',
+            'SPANF3_Perf_b5f48_clean_fp16.onnx',
             'the-database/mpv-AnimeJaNai',
-            'https://github.com/the-database/mpv-AnimeJaNai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip',
+            'https://raw.githubusercontent.com/the-database/mpv-AnimeJaNai/main/BuildMpvUpscale2xAnimeJaNai/mpv-upscale-2x_animejanai/animejanai/onnx/2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx',
             sr_meta,
         ),
         'sr_fast': make_sr_entry(

@@ -167,25 +167,42 @@ fn cuda_sharpen_for_enhance(quality: SrQuality, mode: SrMode) -> AnimeSharpenCon
             line_darken: 0.28,
         },
         SrQuality::Quality => AnimeSharpenConfig {
-            sharpen_strength: 0.0,
-            line_darken: 0.0,
+            sharpen_strength: 0.36,
+            line_darken: 0.13,
         },
         SrQuality::Ultra => AnimeSharpenConfig {
-            sharpen_strength: 0.36,
-            line_darken: 0.14,
+            sharpen_strength: 0.54,
+            line_darken: 0.20,
         },
     };
     let (s_mul, d_mul) = match mode {
         SrMode::A => (1.0, 1.0),
-        SrMode::B => (0.82, 0.72),
-        SrMode::C => (0.65, 0.45),
-        SrMode::Aa => (1.22, 1.25),
-        SrMode::Bb => (0.92, 0.85),
-        SrMode::Ca => (1.12, 1.18),
+        SrMode::B => (0.78, 0.68),
+        SrMode::C => (0.58, 0.42),
+        SrMode::Aa => (1.24, 1.28),
+        SrMode::Bb => (0.90, 0.82),
+        SrMode::Ca => (1.14, 1.18),
     };
     AnimeSharpenConfig {
         sharpen_strength: (base.sharpen_strength * s_mul).clamp(0.0, 1.5),
         line_darken: (base.line_darken * d_mul).clamp(0.0, 0.6),
+    }
+}
+
+#[inline]
+fn nchw_conditioning_for_enhance(quality: SrQuality, mode: SrMode) -> (f32, f32, f32, f32) {
+    let scale = if quality == SrQuality::Ultra {
+        1.15f32
+    } else {
+        0.90f32
+    };
+    match mode {
+        SrMode::A => (0.0, 0.0, (0.65 * scale).min(1.0), (0.14 * scale).min(0.45)),
+        SrMode::Aa => (0.25, 0.0, (0.80 * scale).min(1.0), (0.28 * scale).min(0.45)),
+        SrMode::B => (0.48, 0.18, (0.55 * scale).min(1.0), 0.0),
+        SrMode::Bb => (0.65, 0.30, (0.65 * scale).min(1.0), (0.10 * scale).min(0.45)),
+        SrMode::C => (0.80, 0.58, (0.50 * scale).min(1.0), 0.0),
+        SrMode::Ca => (0.72, 0.45, (0.65 * scale).min(1.0), (0.24 * scale).min(0.45)),
     }
 }
 
@@ -480,6 +497,7 @@ pub struct GpuVideoPipeline {
     rgba_out_buf: CudaBuffer,
     rgba_orig_buf: CudaBuffer,
     sr_in_buf: CudaBuffer,
+    sr_cond_buf: CudaBuffer,
     sr_out_buf: CudaBuffer,
     rife_prev_buf: CudaBuffer,
     rife_curr_buf: CudaBuffer,
@@ -507,6 +525,7 @@ pub struct GpuVideoPipeline {
     perf_sr_key: Option<(u32, u32, Option<SrModelTier>)>,
     sr_overload_cooldown: u32,
     sr_overload_tier: SrQuality,
+    sr_overload_keyframe_ai: bool,
 
     last_output_width: u32,
     last_output_height: u32,
@@ -542,6 +561,7 @@ impl GpuVideoPipeline {
         let rgba_out_buf = ctx.alloc(0).map_err(|e| e.to_string())?;
         let rgba_orig_buf = ctx.alloc(0).map_err(|e| e.to_string())?;
         let sr_in_buf = ctx.alloc(0).map_err(|e| e.to_string())?;
+        let sr_cond_buf = ctx.alloc(0).map_err(|e| e.to_string())?;
         let sr_out_buf = ctx.alloc(0).map_err(|e| e.to_string())?;
         let rife_prev_buf = ctx.alloc(0).map_err(|e| e.to_string())?;
         let rife_curr_buf = ctx.alloc(0).map_err(|e| e.to_string())?;
@@ -566,6 +586,7 @@ impl GpuVideoPipeline {
             rgba_out_buf,
             rgba_orig_buf,
             sr_in_buf,
+            sr_cond_buf,
             sr_out_buf,
             rife_prev_buf,
             rife_curr_buf,
@@ -589,6 +610,7 @@ impl GpuVideoPipeline {
             perf_sr_key: None,
             sr_overload_cooldown: 0,
             sr_overload_tier: SrQuality::Balanced,
+            sr_overload_keyframe_ai: false,
             last_output_width: 0,
             last_output_height: 0,
             last_active_ep: "CUDA Native".to_string(),
@@ -618,6 +640,7 @@ impl GpuVideoPipeline {
         self.rgba_out_buf.size_bytes()
             + self.rgba_orig_buf.size_bytes()
             + self.sr_in_buf.size_bytes()
+            + self.sr_cond_buf.size_bytes()
             + self.sr_out_buf.size_bytes()
             + self.rife_prev_buf.size_bytes()
             + self.rife_curr_buf.size_bytes()
@@ -668,6 +691,7 @@ impl GpuVideoPipeline {
         release_cuda_buffer(&self.ctx, &mut self.rgba_out_buf);
         release_cuda_buffer(&self.ctx, &mut self.rgba_orig_buf);
         release_cuda_buffer(&self.ctx, &mut self.sr_in_buf);
+        release_cuda_buffer(&self.ctx, &mut self.sr_cond_buf);
         release_cuda_buffer(&self.ctx, &mut self.sr_out_buf);
         release_cuda_buffer(&self.ctx, &mut self.rife_prev_buf);
         release_cuda_buffer(&self.ctx, &mut self.rife_curr_buf);
@@ -689,8 +713,10 @@ impl GpuVideoPipeline {
         let need_sr_drop =
             self.sr_runner.is_some() && (!need_ai_sr || self.loaded_sr_tier != desired_sr_tier);
         let need_rife_drop = !need_fi && self.rife_runner.is_some();
-        let need_sr_bufs =
-            !need_ai_sr && (self.sr_in_buf.size_bytes() > 0 || self.sr_out_buf.size_bytes() > 0);
+        let need_sr_bufs = !need_ai_sr
+            && (self.sr_in_buf.size_bytes() > 0
+                || self.sr_cond_buf.size_bytes() > 0
+                || self.sr_out_buf.size_bytes() > 0);
         let need_rife_bufs = !need_fi
             && (self.rife_prev_buf.size_bytes() > 0
                 || self.rife_curr_buf.size_bytes() > 0
@@ -720,6 +746,7 @@ impl GpuVideoPipeline {
         }
         if need_sr_bufs {
             release_cuda_buffer(&self.ctx, &mut self.sr_in_buf);
+            release_cuda_buffer(&self.ctx, &mut self.sr_cond_buf);
             release_cuda_buffer(&self.ctx, &mut self.sr_out_buf);
         }
         if need_rife_drop {
@@ -752,7 +779,8 @@ impl GpuVideoPipeline {
     }
 
     fn release_unused_buffers(&mut self, eff: EnhanceConfig, fi_mult: u8) -> Result<(), String> {
-        let drop_sr_in = (!eff.uses_ai_sr() || eff.fi_enabled) && self.sr_in_buf.size_bytes() > 0;
+        let drop_sr_in = !eff.uses_ai_sr() && self.sr_in_buf.size_bytes() > 0;
+        let drop_sr_cond = !eff.uses_ai_sr() && self.sr_cond_buf.size_bytes() > 0;
         let drop_sr_out = !eff.uses_ai_sr() && self.sr_out_buf.size_bytes() > 0;
         let drop_rife_all = !eff.fi_enabled
             && (self.rife_prev_buf.size_bytes() > 0
@@ -777,6 +805,7 @@ impl GpuVideoPipeline {
         let drop_orig = self.rgba_orig_buf.size_bytes() > 0;
 
         if !(drop_sr_in
+            || drop_sr_cond
             || drop_sr_out
             || drop_rife_all
             || drop_rife_q
@@ -794,6 +823,9 @@ impl GpuVideoPipeline {
         }
         if drop_sr_in {
             release_cuda_buffer(&self.ctx, &mut self.sr_in_buf);
+        }
+        if drop_sr_cond {
+            release_cuda_buffer(&self.ctx, &mut self.sr_cond_buf);
         }
         if drop_sr_out {
             release_cuda_buffer(&self.ctx, &mut self.sr_out_buf);
@@ -1034,10 +1066,21 @@ impl GpuVideoPipeline {
                 stream,
             )
             .map_err(|e| e.to_string())?;
+        let cond_in_ptr = self.prepare_conditioned_sr_input(
+            self.sr_in_buf.ptr(),
+            in_dtype,
+            pad_w,
+            pad_h,
+            decoded.width,
+            decoded.height,
+            order,
+            eff,
+            stream,
+        )?;
         {
             let sr = self.sr_runner.as_mut().unwrap();
             sr.run_with_ptrs(
-                self.sr_in_buf.ptr(),
+                cond_in_ptr,
                 self.sr_out_buf.ptr(),
                 pad_w,
                 pad_h,
@@ -1202,6 +1245,7 @@ impl GpuVideoPipeline {
         self.prev_pts_us = None;
         self.cached_render = None;
         self.sr_overload_cooldown = 0;
+        self.sr_overload_keyframe_ai = false;
         self.timing_ring.reset();
     }
 
@@ -1913,6 +1957,17 @@ impl GpuVideoPipeline {
                     stream,
                 )
                 .map_err(|e| e.to_string())?;
+            let cond_in_ptr = self.prepare_conditioned_sr_input(
+                self.sr_in_buf.ptr(),
+                in_dtype,
+                pad_w,
+                pad_h,
+                decoded.width,
+                decoded.height,
+                order,
+                eff,
+                stream,
+            )?;
             self.timing_ring.end_span(timing_slot, pre_span, stream)?;
 
             let sr_span =
@@ -1922,7 +1977,7 @@ impl GpuVideoPipeline {
                 let sr = self.sr_runner.as_mut().unwrap();
                 let sr_stats = sr
                     .run_with_ptrs(
-                        self.sr_in_buf.ptr(),
+                        cond_in_ptr,
                         self.sr_out_buf.ptr(),
                         pad_w,
                         pad_h,
@@ -2085,7 +2140,7 @@ impl GpuVideoPipeline {
             rife_in_dtype,
             rife_out_dtype,
             rife_order,
-            supports_direct_3x,
+            supports_continuous_fi,
             sr_scale,
             sr_out_dtype,
             sr_order,
@@ -2097,7 +2152,7 @@ impl GpuVideoPipeline {
             let (mut pw, mut ph) = rife
                 .padded_dims(pw_content, ph_content)
                 .map_err(|e| e.to_string())?;
-            let direct_3x = fi_mult == 3 && rife.supports_continuous_timestep();
+            let continuous_fi = rife.supports_continuous_timestep();
 
             if use_ai_sr {
                 let sr = self
@@ -2117,7 +2172,7 @@ impl GpuVideoPipeline {
                     rife.input_dtype(),
                     rife.output_dtype(),
                     map_channel_order(rife.channel_order()),
-                    direct_3x,
+                    continuous_fi,
                     sr.scale(),
                     sr.output_dtype(),
                     map_channel_order(sr.channel_order()),
@@ -2131,7 +2186,7 @@ impl GpuVideoPipeline {
                     rife.input_dtype(),
                     rife.output_dtype(),
                     map_channel_order(rife.channel_order()),
-                    direct_3x,
+                    continuous_fi,
                     1u32,
                     rife.output_dtype(),
                     map_channel_order(rife.channel_order()),
@@ -2148,7 +2203,7 @@ impl GpuVideoPipeline {
         ensure_buf_size(&self.stream, &mut self.diff_scratch_16b, 16)?;
         if fi_mult >= 3 {
             ensure_buf_size(&self.stream, &mut self.rife_q1_buf, single_out_bytes)?;
-            if fi_mult >= 4 || (fi_mult == 3 && !supports_direct_3x) {
+            if fi_mult >= 4 || (fi_mult == 3 && !supports_continuous_fi) {
                 ensure_buf_size(&self.stream, &mut self.rife_q3_buf, single_out_bytes)?;
                 if fi_mult == 3 {
                     ensure_buf_size(&self.stream, &mut self.rife_blend_buf, single_out_bytes)?;
@@ -2239,16 +2294,18 @@ impl GpuVideoPipeline {
         if use_ai_sr && self.perf_sr_key != Some(cur_sr_key) {
             self.perf_sr_key = Some(cur_sr_key);
             self.sr_overload_cooldown = 0;
+            self.sr_overload_keyframe_ai = false;
             self.timing_ring.invalidate_sr_estimates();
         }
 
-        let mut step_use_ai_sr = use_ai_sr;
+        let mut keyframe_use_ai_sr = use_ai_sr;
+        let mut subframe_use_ai_sr = use_ai_sr;
         let mut sr_overload_auto = false;
         if let (true, true, Some(budget_us)) = (use_ai_sr, allow_rife, frame_budget_us) {
             let budget_ms = (budget_us.max(4_000) as f32) / 1000.0;
             let rife_passes = if fi_mult == 2 {
                 1.0
-            } else if fi_mult == 3 && supports_direct_3x {
+            } else if fi_mult == 3 && supports_continuous_fi {
                 2.0
             } else {
                 3.0
@@ -2262,22 +2319,38 @@ impl GpuVideoPipeline {
                 };
             if self.sr_overload_cooldown > 0 {
                 self.sr_overload_cooldown -= 1;
-                step_use_ai_sr = false;
+                subframe_use_ai_sr = false;
+                keyframe_use_ai_sr = self.sr_overload_keyframe_ai;
                 sr_overload_auto = true;
             } else if self.timing_ring.ema_sr_call_ms > 0.5 {
-                let est_total_ms = rife_est
-                    + (fi_mult as f32)
-                        * (self.timing_ring.ema_sr_call_ms + self.timing_ring.ema_post_call_ms.max(0.5));
+                let per_sr_call =
+                    self.timing_ring.ema_sr_call_ms + self.timing_ring.ema_post_call_ms.max(0.5);
+                let est_total_ms = rife_est + (fi_mult as f32) * per_sr_call;
                 if est_total_ms > budget_ms * 0.92 {
+                    // Keyframe-Priority Hybrid SR: keep real keyframes on TensorRT AI SR whenever
+                    // offloading only transient RIFE subframes to fast CUDA Anime4K fits frame budget.
+                    let sub_a4k_ms = if preferred_a4k_tier == SrQuality::Quality {
+                        9.0
+                    } else {
+                        3.5
+                    };
+                    let est_hybrid_ms =
+                        rife_est + per_sr_call + ((fi_mult.saturating_sub(1)) as f32) * sub_a4k_ms;
+                    let can_keep_keyframe_ai = est_hybrid_ms <= budget_ms * 0.96
+                        || (rife_est + per_sr_call + ((fi_mult.saturating_sub(1)) as f32) * 3.5)
+                            <= budget_ms * 0.96;
                     self.sr_overload_cooldown = 48;
                     self.sr_overload_tier = preferred_a4k_tier;
-                    step_use_ai_sr = false;
+                    self.sr_overload_keyframe_ai = can_keep_keyframe_ai;
+                    subframe_use_ai_sr = false;
+                    keyframe_use_ai_sr = can_keep_keyframe_ai;
                     sr_overload_auto = true;
                 }
             }
         } else if !use_ai_sr {
             self.sr_overload_cooldown = 0;
             self.sr_overload_tier = SrQuality::Balanced;
+            self.sr_overload_keyframe_ai = false;
         }
 
         let step_eff = if sr_overload_auto {
@@ -2288,7 +2361,22 @@ impl GpuVideoPipeline {
         } else {
             eff
         };
-        let step_a4k_cfg = if step_use_ai_sr || !eff.sr_enabled {
+        let subframe_a4k_cfg = if subframe_use_ai_sr || !eff.sr_enabled {
+            None
+        } else {
+            let sub_q = if sr_overload_auto && keyframe_use_ai_sr {
+                // In hybrid AI+Anime4K mode, keep subframes lean with Balanced 4ch M when >2x FI
+                if fi_mult >= 3 {
+                    SrQuality::Balanced
+                } else {
+                    self.sr_overload_tier
+                }
+            } else {
+                step_eff.sr_quality
+            };
+            Some(Anime4kConfig::from_enhance(sub_q, step_eff.sr_mode))
+        };
+        let keyframe_a4k_cfg = if keyframe_use_ai_sr || !eff.sr_enabled {
             None
         } else {
             Some(Anime4kConfig::from_enhance(
@@ -2296,28 +2384,37 @@ impl GpuVideoPipeline {
                 step_eff.sr_mode,
             ))
         };
-        let post_sharpen = if !eff.sr_enabled {
-            AnimeSharpenConfig {
-                sharpen_strength: 0.0,
-                line_darken: 0.0,
+        let resolve_sharpen = |is_ai: bool| -> AnimeSharpenConfig {
+            if !eff.sr_enabled {
+                AnimeSharpenConfig {
+                    sharpen_strength: 0.0,
+                    line_darken: 0.0,
+                }
+            } else if !is_ai {
+                cuda_sharpen_for_enhance(step_eff.sr_quality, eff.sr_mode)
+            } else if eff.sr_quality == SrQuality::Quality
+                && (content_scaled_w < out_w || content_scaled_h < out_h)
+            {
+                cuda_sharpen_for_enhance(SrQuality::Ultra, eff.sr_mode)
+            } else {
+                cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode)
             }
-        } else if sr_overload_auto {
-            cuda_sharpen_for_enhance(self.sr_overload_tier, eff.sr_mode)
-        } else if step_use_ai_sr
-            && eff.sr_quality == SrQuality::Quality
-            && (content_scaled_w < out_w || content_scaled_h < out_h)
-        {
-            cuda_sharpen_for_enhance(SrQuality::Ultra, eff.sr_mode)
-        } else {
-            cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode)
         };
-        let (eff_pad_w, eff_pad_h, eff_content_w, eff_content_h) = if step_use_ai_sr {
+        let post_sharpen = resolve_sharpen(subframe_use_ai_sr);
+        let kf_post_sharpen = resolve_sharpen(keyframe_use_ai_sr);
+        let (eff_pad_w, eff_pad_h, eff_content_w, eff_content_h) = if subframe_use_ai_sr {
+            (out_pad_w, out_pad_h, content_scaled_w, content_scaled_h)
+        } else {
+            (pad_w, pad_h, proc_w, proc_h)
+        };
+        let (kf_eff_pad_w, kf_eff_pad_h, kf_eff_content_w, kf_eff_content_h) = if keyframe_use_ai_sr
+        {
             (out_pad_w, out_pad_h, content_scaled_w, content_scaled_h)
         } else {
             (pad_w, pad_h, proc_w, proc_h)
         };
         let subframe_pred_us = if frame_budget_us.is_some() {
-            let sr_est = if step_use_ai_sr {
+            let sr_est = if subframe_use_ai_sr {
                 self.timing_ring.ema_sr_call_ms.max(8.0)
             } else {
                 0.0
@@ -2327,7 +2424,7 @@ impl GpuVideoPipeline {
         } else {
             0
         };
-        let sr_only_pred_us = if frame_budget_us.is_some() && step_use_ai_sr {
+        let sr_only_pred_us = if frame_budget_us.is_some() && subframe_use_ai_sr {
             ((self.timing_ring.ema_sr_call_ms.max(8.0) + self.timing_ring.ema_post_call_ms.max(1.0))
                 * 750.0) as i64
         } else {
@@ -2350,7 +2447,7 @@ impl GpuVideoPipeline {
             let q3_ptr = self.rife_q3_buf.ptr();
             let blend_ptr = self.rife_blend_buf.ptr();
 
-            if fi_mult == 3 && supports_direct_3x {
+            if fi_mult == 3 && supports_continuous_fi {
                 // Direct continuous-timestep 3x FI (t = 1/3, t = 2/3) with zero alpha-blend ghosting
                 // and 33% fewer RIFE passes (2 passes instead of 3 recursive passes).
                 let pts1 = prev_pts + dt / 3;
@@ -2395,9 +2492,9 @@ impl GpuVideoPipeline {
                             eff_pad_h,
                             eff_content_w,
                             eff_content_h,
-                            step_use_ai_sr,
+                            subframe_use_ai_sr,
                             sr_overload_auto,
-                            step_a4k_cfg,
+                            subframe_a4k_cfg,
                             sr_out_dtype,
                             sr_order,
                             out_w,
@@ -2467,9 +2564,9 @@ impl GpuVideoPipeline {
                                 eff_pad_h,
                                 eff_content_w,
                                 eff_content_h,
-                                step_use_ai_sr,
+                                subframe_use_ai_sr,
                                 sr_overload_auto,
-                                step_a4k_cfg,
+                                subframe_a4k_cfg,
                                 sr_out_dtype,
                                 sr_order,
                                 out_w,
@@ -2490,6 +2587,82 @@ impl GpuVideoPipeline {
                                 &mut pace_fn,
                             )?;
                             if act2 == PaceAction::Interrupt {
+                                interrupted = true;
+                            }
+                        }
+                    }
+                }
+            } else if fi_mult == 4 && supports_continuous_fi {
+                // Direct continuous-timestep 4x FI (t = 0.25, 0.50, 0.75) strictly from real keyframes
+                // (prev -> curr), eliminating recursive mid-frame double-warp blur.
+                for (t_val, pts_t, out_ptr, tag) in [
+                    (0.25f32, prev_pts + dt / 4, q1_ptr, CachedNchwBuf::RifeQ1),
+                    (0.50f32, prev_pts + dt / 2, mid_ptr, CachedNchwBuf::RifeMid),
+                    (0.75f32, prev_pts + (dt * 3) / 4, q3_ptr, CachedNchwBuf::RifeQ3),
+                ] {
+                    if interrupted {
+                        break;
+                    }
+                    match pace_fn(pts_t.saturating_sub(subframe_pred_us), true, false) {
+                        PaceAction::Interrupt => {
+                            interrupted = true;
+                        }
+                        PaceAction::SkipSubframe => {}
+                        PaceAction::Present => {
+                            {
+                                let rife_span = self.timing_ring.start_span(
+                                    &self.ctx,
+                                    timing_slot,
+                                    TimingKind::Rife,
+                                    stream,
+                                )?;
+                                let rife = self.rife_runner.as_mut().unwrap();
+                                let r_stats = rife
+                                    .run_with_ptrs(
+                                        prev_ptr, curr_ptr, out_ptr, pad_w, pad_h, t_val, stream,
+                                        false,
+                                    )
+                                    .map_err(|e| format!("RIFE t={t_val} failed: {e}"))?;
+                                if active_ep_rife.is_none() {
+                                    active_ep_rife = Some(r_stats.active_ep);
+                                }
+                                self.timing_ring.end_span(timing_slot, rife_span, stream)?;
+                            }
+                            let act = self.emit_rife_tensor(
+                                decoded,
+                                out_ptr,
+                                tag,
+                                rife_out_dtype,
+                                rife_order,
+                                pad_w,
+                                pad_h,
+                                eff_pad_w,
+                                eff_pad_h,
+                                eff_content_w,
+                                eff_content_h,
+                                subframe_use_ai_sr,
+                                sr_overload_auto,
+                                subframe_a4k_cfg,
+                                sr_out_dtype,
+                                sr_order,
+                                out_w,
+                                out_h,
+                                post_sharpen,
+                                step_eff,
+                                fi_mult,
+                                compare,
+                                pts_t,
+                                true,
+                                sr_only_pred_us,
+                                sync_interval,
+                                timing_slot,
+                                &mut present_ms,
+                                &mut frames_presented,
+                                active_ep_rife,
+                                &mut active_ep_sr,
+                                &mut pace_fn,
+                            )?;
+                            if act == PaceAction::Interrupt {
                                 interrupted = true;
                             }
                         }
@@ -2523,9 +2696,9 @@ impl GpuVideoPipeline {
                         eff_pad_h,
                         eff_content_w,
                         eff_content_h,
-                        step_use_ai_sr,
+                        subframe_use_ai_sr,
                         sr_overload_auto,
-                        step_a4k_cfg,
+                        subframe_a4k_cfg,
                         sr_out_dtype,
                         sr_order,
                         out_w,
@@ -2602,9 +2775,9 @@ impl GpuVideoPipeline {
                                 eff_pad_h,
                                 eff_content_w,
                                 eff_content_h,
-                                step_use_ai_sr,
+                                subframe_use_ai_sr,
                                 sr_overload_auto,
-                                step_a4k_cfg,
+                                subframe_a4k_cfg,
                                 sr_out_dtype,
                                 sr_order,
                                 out_w,
@@ -2682,9 +2855,9 @@ impl GpuVideoPipeline {
                                     eff_pad_h,
                                     eff_content_w,
                                     eff_content_h,
-                                    step_use_ai_sr,
+                                    subframe_use_ai_sr,
                                     sr_overload_auto,
-                                    step_a4k_cfg,
+                                    subframe_a4k_cfg,
                                     sr_out_dtype,
                                     sr_order,
                                     out_w,
@@ -2712,7 +2885,7 @@ impl GpuVideoPipeline {
                     }
                 }
                 _ => {
-                    // 4x Recursive Bisection: t = 0.25, 0.50, 0.75
+                    // 4x Recursive Bisection fallback for models without continuous timestep support
                     let pts_q1 = prev_pts + dt / 4;
                     match pace_fn(pts_q1.saturating_sub(subframe_pred_us), true, false) {
                         PaceAction::Interrupt => {
@@ -2746,9 +2919,9 @@ impl GpuVideoPipeline {
                                 eff_pad_h,
                                 eff_content_w,
                                 eff_content_h,
-                                step_use_ai_sr,
+                                subframe_use_ai_sr,
                                 sr_overload_auto,
-                                step_a4k_cfg,
+                                subframe_a4k_cfg,
                                 sr_out_dtype,
                                 sr_order,
                                 out_w,
@@ -2787,9 +2960,9 @@ impl GpuVideoPipeline {
                             eff_pad_h,
                             eff_content_w,
                             eff_content_h,
-                            step_use_ai_sr,
+                            subframe_use_ai_sr,
                             sr_overload_auto,
-                            step_a4k_cfg,
+                            subframe_a4k_cfg,
                             sr_out_dtype,
                             sr_order,
                             out_w,
@@ -2847,9 +3020,9 @@ impl GpuVideoPipeline {
                                     eff_pad_h,
                                     eff_content_w,
                                     eff_content_h,
-                                    step_use_ai_sr,
+                                    subframe_use_ai_sr,
                                     sr_overload_auto,
-                                    step_a4k_cfg,
+                                    subframe_a4k_cfg,
                                     sr_out_dtype,
                                     sr_order,
                                     out_w,
@@ -2880,49 +3053,74 @@ impl GpuVideoPipeline {
             }
         }
 
-        // 4. Emit source frame at decoded.pts_us using full-resolution `decoded` when not running TensorRT SR,
-        // avoiding any 720p/480p downscale blur on real decoded video frames.
+        // 4. Emit source keyframe at decoded.pts_us:
+        //    - When `keyframe_use_ai_sr` is active and RIFE processed at lower FI resolution (`480p`/`720p`),
+        //      run TensorRT AI SR on full native decoded resolution instead of downscaled `rife_curr_buf`.
+        //    - When `keyframe_use_ai_sr` is false, use full native decoded frame through Anime4K/NV12 path.
         if !interrupted {
-            let act_curr = if step_use_ai_sr {
-                let curr_ptr = self.rife_curr_buf.ptr();
-                self.emit_rife_tensor(
-                    decoded,
-                    curr_ptr,
-                    CachedNchwBuf::RifePrev,
-                    rife_in_dtype,
-                    rife_order,
-                    pad_w,
-                    pad_h,
-                    eff_pad_w,
-                    eff_pad_h,
-                    eff_content_w,
-                    eff_content_h,
-                    true,
-                    sr_overload_auto,
-                    step_a4k_cfg,
-                    sr_out_dtype,
-                    sr_order,
-                    out_w,
-                    out_h,
-                    post_sharpen,
-                    step_eff,
-                    fi_mult,
-                    compare,
-                    decoded.pts_us,
-                    false,
-                    0,
-                    sync_interval,
-                    timing_slot,
-                    &mut present_ms,
-                    &mut frames_presented,
-                    active_ep_rife,
-                    &mut active_ep_sr,
-                    &mut pace_fn,
-                )?
+            let act_curr = if keyframe_use_ai_sr {
+                if (proc_w < decoded.width || proc_h < decoded.height)
+                    && decoded.width <= 1920
+                    && decoded.height <= 1080
+                {
+                    self.emit_native_keyframe_ai_sr(
+                        decoded,
+                        out_w,
+                        out_h,
+                        eff,
+                        step_eff,
+                        fi_mult,
+                        sr_overload_auto,
+                        compare,
+                        sync_interval,
+                        timing_slot,
+                        &mut present_ms,
+                        &mut frames_presented,
+                        active_ep_rife,
+                        &mut active_ep_sr,
+                        &mut pace_fn,
+                    )?
+                } else {
+                    let curr_ptr = self.rife_curr_buf.ptr();
+                    self.emit_rife_tensor(
+                        decoded,
+                        curr_ptr,
+                        CachedNchwBuf::RifePrev,
+                        rife_in_dtype,
+                        rife_order,
+                        pad_w,
+                        pad_h,
+                        kf_eff_pad_w,
+                        kf_eff_pad_h,
+                        kf_eff_content_w,
+                        kf_eff_content_h,
+                        true,
+                        sr_overload_auto,
+                        None,
+                        sr_out_dtype,
+                        sr_order,
+                        out_w,
+                        out_h,
+                        kf_post_sharpen,
+                        eff,
+                        fi_mult,
+                        compare,
+                        decoded.pts_us,
+                        false,
+                        0,
+                        sync_interval,
+                        timing_slot,
+                        &mut present_ms,
+                        &mut frames_presented,
+                        active_ep_rife,
+                        &mut active_ep_sr,
+                        &mut pace_fn,
+                    )?
+                }
             } else {
                 self.emit_decoded_source_frame(
                     decoded,
-                    step_a4k_cfg,
+                    keyframe_a4k_cfg,
                     out_w,
                     out_h,
                     compare,
@@ -2946,7 +3144,7 @@ impl GpuVideoPipeline {
         } else {
             0.0
         };
-        let sr_ms = if step_use_ai_sr {
+        let sr_ms = if keyframe_use_ai_sr || (should_interpolate && subframe_use_ai_sr) {
             self.timing_ring.last_sr_ms
         } else {
             self.timing_ring.last_sr_ms = 0.0;
@@ -2977,6 +3175,7 @@ impl GpuVideoPipeline {
             active_ep_sr.or_else(|| self.sr_runner.as_ref().map(|s| s.active_ep())),
             fallback,
             sr_overload_auto,
+            keyframe_use_ai_sr,
         );
         self.last_output_width = out_w;
         self.last_output_height = out_h;
@@ -2996,6 +3195,216 @@ impl GpuVideoPipeline {
             scene_cut_bypassed,
             interrupted,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_conditioned_sr_input(
+        &mut self,
+        src_nchw: CuDevicePtr,
+        dtype: TensorDtype,
+        pad_w: u32,
+        pad_h: u32,
+        content_w: u32,
+        content_h: u32,
+        order: ChannelOrder,
+        eff: EnhanceConfig,
+        stream: CuStreamHandle,
+    ) -> Result<CuDevicePtr, String> {
+        let (deband_s, bilat_s, clamp_s, sharpen_pre) =
+            nchw_conditioning_for_enhance(eff.sr_quality, eff.sr_mode);
+        let needed_bytes = 3usize * (pad_w as usize) * (pad_h as usize) * dtype_bytes(dtype);
+        ensure_buf_size(&self.stream, &mut self.sr_cond_buf, needed_bytes)?;
+        self.kernels
+            .nchw_condition(
+                src_nchw,
+                self.sr_cond_buf.ptr(),
+                dtype,
+                pad_w,
+                pad_h,
+                content_w.min(pad_w).max(1),
+                content_h.min(pad_h).max(1),
+                order,
+                deband_s,
+                bilat_s,
+                clamp_s,
+                sharpen_pre,
+                stream,
+            )
+            .map_err(|e| format!("nchw_condition failed: {e}"))?;
+        Ok(self.sr_cond_buf.ptr())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_native_keyframe_ai_sr<F>(
+        &mut self,
+        decoded: &DecodedGpuFrame,
+        out_w: u32,
+        out_h: u32,
+        eff: EnhanceConfig,
+        step_eff: EnhanceConfig,
+        fi_mult: u8,
+        sr_overload_auto: bool,
+        compare: CompareConfig,
+        sync_interval: u32,
+        timing_slot: Option<usize>,
+        present_ms: &mut f32,
+        frames_presented: &mut u32,
+        active_ep_rife: Option<&'static str>,
+        active_ep_sr: &mut Option<&'static str>,
+        pace_fn: &mut F,
+    ) -> Result<PaceAction, String>
+    where
+        F: FnMut(i64, bool, bool) -> PaceAction,
+    {
+        let stream = self.stream.handle();
+        let (pad_w, pad_h, in_dtype, out_dtype, order, scale) = {
+            let sr = self
+                .sr_runner
+                .as_ref()
+                .ok_or_else(|| "SrRunner not initialized".to_string())?;
+            let (pw, ph) = sr
+                .padded_dims(decoded.width, decoded.height)
+                .map_err(|e| e.to_string())?;
+            (
+                pw,
+                ph,
+                sr.input_dtype(),
+                sr.output_dtype(),
+                map_channel_order(sr.channel_order()),
+                sr.scale(),
+            )
+        };
+        let sr_content_w = decoded.width * scale;
+        let sr_content_h = decoded.height * scale;
+        let out_pad_w = pad_w * scale;
+        let out_pad_h = pad_h * scale;
+
+        ensure_buf_size(
+            &self.stream,
+            &mut self.sr_in_buf,
+            3usize * (pad_w as usize) * (pad_h as usize) * dtype_bytes(in_dtype),
+        )?;
+        ensure_buf_size(
+            &self.stream,
+            &mut self.sr_out_buf,
+            3usize * (out_pad_w as usize) * (out_pad_h as usize) * dtype_bytes(out_dtype),
+        )?;
+
+        let pre_span =
+            self.timing_ring
+                .start_span(&self.ctx, timing_slot, TimingKind::CudaPrePost, stream)?;
+        self.kernels
+            .decoded_to_nchw(
+                decoded,
+                self.sr_in_buf.ptr(),
+                in_dtype,
+                pad_w,
+                pad_h,
+                decoded.width,
+                decoded.height,
+                order,
+                stream,
+            )
+            .map_err(|e| e.to_string())?;
+        let cond_in_ptr = self.prepare_conditioned_sr_input(
+            self.sr_in_buf.ptr(),
+            in_dtype,
+            pad_w,
+            pad_h,
+            decoded.width,
+            decoded.height,
+            order,
+            eff,
+            stream,
+        )?;
+        self.timing_ring.end_span(timing_slot, pre_span, stream)?;
+
+        let sr_span =
+            self.timing_ring
+                .start_span(&self.ctx, timing_slot, TimingKind::Sr, stream)?;
+        {
+            let sr = self.sr_runner.as_mut().unwrap();
+            let s_stats = sr
+                .run_with_ptrs(cond_in_ptr, self.sr_out_buf.ptr(), pad_w, pad_h, stream, false)
+                .map_err(|e| format!("Native keyframe SR failed: {e}"))?;
+            *active_ep_sr = Some(s_stats.active_ep);
+        }
+        self.timing_ring.end_span(timing_slot, sr_span, stream)?;
+
+        let sharpen = if eff.sr_quality == SrQuality::Quality
+            && (sr_content_w < out_w || sr_content_h < out_h)
+        {
+            cuda_sharpen_for_enhance(SrQuality::Ultra, eff.sr_mode)
+        } else {
+            cuda_sharpen_for_enhance(eff.sr_quality, eff.sr_mode)
+        };
+
+        let post_span =
+            self.timing_ring
+                .start_span(&self.ctx, timing_slot, TimingKind::CudaPrePost, stream)?;
+        self.postprocess_nchw_to_rgba_scaled(
+            decoded,
+            self.sr_out_buf.ptr(),
+            out_dtype,
+            out_pad_w,
+            out_pad_h,
+            sr_content_w,
+            sr_content_h,
+            order,
+            out_w,
+            out_h,
+            sharpen,
+            None,
+            compare,
+        )?;
+        self.timing_ring.end_span(timing_slot, post_span, stream)?;
+
+        match pace_fn(decoded.pts_us, false, true) {
+            PaceAction::Present => {}
+            other => {
+                self.cached_render = None;
+                return Ok(other);
+            }
+        }
+
+        *present_ms += self.present_rgba_out(out_w, out_h, sync_interval)?;
+        *frames_presented += 1;
+
+        let ep_now = format_enhance_ep_with_overload(
+            step_eff,
+            fi_mult,
+            active_ep_rife.or_else(|| self.rife_runner.as_ref().map(|r| r.active_ep())),
+            active_ep_sr.or_else(|| self.sr_runner.as_ref().map(|s| s.active_ep())),
+            FallbackState::None,
+            sr_overload_auto,
+            true,
+        );
+        self.cached_render = Some(CachedNchwRender {
+            src_pts_us: decoded.pts_us,
+            src_luma_ptr: decoded.luma_ptr,
+            src_chroma_ptr: decoded.chroma_ptr,
+            src_w: decoded.width,
+            src_h: decoded.height,
+            is_subframe: false,
+            sr_enabled: eff.sr_enabled,
+            sr_mode: eff.sr_mode,
+            sr_quality: eff.sr_quality,
+            fi_enabled: eff.fi_enabled,
+            fi_resolution: eff.fi_resolution,
+            out_w,
+            out_h,
+            buf: CachedNchwBuf::SrOut,
+            dtype: out_dtype,
+            order,
+            tensor_w: out_pad_w,
+            tensor_h: out_pad_h,
+            content_w: sr_content_w,
+            content_h: sr_content_h,
+            sharpen,
+            a4k_cfg: None,
+            active_ep: ep_now,
+        });
+        Ok(PaceAction::Present)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3124,13 +3533,47 @@ impl GpuVideoPipeline {
 
         let stream = self.stream.handle();
         let (tensor_ptr, dtype, order, cache_tag) = if use_ai_sr {
+            let (sr_in_dtype, sr_in_order, sr_scale) = {
+                let sr = self.sr_runner.as_ref().unwrap();
+                (
+                    sr.input_dtype(),
+                    map_channel_order(sr.channel_order()),
+                    sr.scale().max(1),
+                )
+            };
+            let content_w = content_scaled_w / sr_scale;
+            let content_h = content_scaled_h / sr_scale;
+            let cond_in_ptr = if src_dtype == sr_in_dtype && src_order == sr_in_order {
+                let pre_span = self.timing_ring.start_span(
+                    &self.ctx,
+                    timing_slot,
+                    TimingKind::CudaPrePost,
+                    stream,
+                )?;
+                let p = self.prepare_conditioned_sr_input(
+                    src_ptr,
+                    src_dtype,
+                    pad_w,
+                    pad_h,
+                    content_w,
+                    content_h,
+                    src_order,
+                    eff,
+                    stream,
+                )?;
+                self.timing_ring.end_span(timing_slot, pre_span, stream)?;
+                p
+            } else {
+                src_ptr
+            };
+
             let sr_span =
                 self.timing_ring
                     .start_span(&self.ctx, timing_slot, TimingKind::Sr, stream)?;
             {
                 let sr = self.sr_runner.as_mut().unwrap();
                 let s_stats = sr
-                    .run_with_ptrs(src_ptr, self.sr_out_buf.ptr(), pad_w, pad_h, stream, false)
+                    .run_with_ptrs(cond_in_ptr, self.sr_out_buf.ptr(), pad_w, pad_h, stream, false)
                     .map_err(|e| format!("SR inference failed: {e}"))?;
                 *active_ep_sr = Some(s_stats.active_ep);
             }
@@ -3202,6 +3645,7 @@ impl GpuVideoPipeline {
             }),
             FallbackState::None,
             sr_overload_auto,
+            use_ai_sr,
         );
         self.cached_render = Some(CachedNchwRender {
             src_pts_us: decoded.pts_us,
@@ -3375,13 +3819,22 @@ fn format_enhance_ep_with_overload(
     sr_ep: Option<&str>,
     fallback: FallbackState,
     sr_overload_auto: bool,
+    keyframe_ai_sr: bool,
 ) -> String {
     if sr_overload_auto {
-        let base = format!(
-            "{} · Anime4K {} · {fi_mult}× FI (SR auto)",
-            rife_ep.unwrap_or("TensorRT FP16"),
-            sr_mode_label(eff.sr_mode)
-        );
+        let base = if keyframe_ai_sr {
+            format!(
+                "{} · Hybrid AI+Anime4K {} · {fi_mult}× FI (SR auto)",
+                rife_ep.unwrap_or("TensorRT FP16"),
+                sr_mode_label(eff.sr_mode)
+            )
+        } else {
+            format!(
+                "{} · Anime4K {} · {fi_mult}× FI (SR auto)",
+                rife_ep.unwrap_or("TensorRT FP16"),
+                sr_mode_label(eff.sr_mode)
+            )
+        };
         let suffix = fallback.suffix();
         return if suffix.is_empty() {
             base
@@ -4146,6 +4599,159 @@ mod tests {
         assert_eq!(clean.rgba, expected.rgba);
         pipeline.clear_black();
         assert!(pipeline.capture_screenshot().is_err());
+        drop(frames);
+    }
+
+    #[test]
+    fn quality_ai_sr_modes_differ_and_native_kf_preserved_under_low_fi_res() {
+        let Ok(mut pipeline) = GpuVideoPipeline::new_offscreen(1280, 720) else {
+            return;
+        };
+        let Some((_w, _h, fps, _decoder, frames)) =
+            decode_sample_frames(pipeline.cuda_context().handle(), 2)
+        else {
+            return;
+        };
+        let f0 = &frames[0];
+
+        // 1. All 6 modes (A, B, C, A+A, B+B, C+A) under Quality (AI SR) must produce distinct outputs.
+        let mut renders = Vec::new();
+        for mode in [
+            SrMode::A,
+            SrMode::B,
+            SrMode::C,
+            SrMode::Aa,
+            SrMode::Bb,
+            SrMode::Ca,
+        ] {
+            let cfg = EnhanceConfig {
+                sr_enabled: true,
+                sr_mode: mode,
+                sr_quality: SrQuality::Quality,
+                target_scale: TargetScale::X2,
+                ..EnhanceConfig::default()
+            };
+            let _ = pipeline
+                .process_and_present_enhance(
+                    f0,
+                    cfg,
+                    fps,
+                    CompareConfig::default(),
+                    0,
+                    false,
+                    |_| true,
+                )
+                .expect("process Quality mode");
+            let shot = pipeline.capture_screenshot().expect("capture Quality shot");
+            renders.push((mode, shot.rgba));
+        }
+        for i in 0..renders.len() {
+            for j in (i + 1)..renders.len() {
+                let diff_px = renders[i]
+                    .1
+                    .chunks_exact(4)
+                    .zip(renders[j].1.chunks_exact(4))
+                    .filter(|(a, b)| {
+                        a[0].abs_diff(b[0]) > 1 || a[1].abs_diff(b[1]) > 1 || a[2].abs_diff(b[2]) > 1
+                    })
+                    .count();
+                assert!(
+                    diff_px > 100,
+                    "AI SR Quality modes {:?} and {:?} must be visually distinct (diff_px={diff_px})",
+                    renders[i].0,
+                    renders[j].0
+                );
+            }
+        }
+
+        // 2. Construct two crisp 1280x720 NV12 GPU frames and test 480p FI + Quality AI SR + 4x FI:
+        //    real decoded keyframes must keep native 1280x720 -> 2560x1440 resolution instead of 480p RIFE downscale.
+        let ctx = pipeline.cuda_context().clone();
+        let w = 1280u32;
+        let h = 720u32;
+        let y_pitch = w as usize;
+        let uv_h = (h / 2) as usize;
+        // Smooth gradient background + crisp moving anime-style character block shifted by 16px
+        // so GPU motion diff stays well above duplicate (0.25) and below scene-cut (25.0).
+        let mut y_bytes = vec![48u8; y_pitch * h as usize];
+        let mut y_bytes1 = vec![48u8; y_pitch * h as usize];
+        for yy in 0..h as usize {
+            for xx in 0..w as usize {
+                let bg = (40 + ((xx + yy) * 40 / (w as usize + h as usize))) as u8;
+                let in_b0 = (200..440).contains(&xx) && (180..420).contains(&yy);
+                let in_b1 = (224..464).contains(&xx) && (180..420).contains(&yy);
+                y_bytes[yy * y_pitch + xx] = if in_b0 { 200 } else { bg };
+                y_bytes1[yy * y_pitch + xx] = if in_b1 { 200 } else { bg };
+            }
+        }
+        let mut uv_bytes = vec![128u8; y_pitch * uv_h];
+        for cy in 0..uv_h {
+            for cx in 0..(w as usize / 2) {
+                uv_bytes[cy * y_pitch + cx * 2] = 104;
+                uv_bytes[cy * y_pitch + cx * 2 + 1] = 180;
+            }
+        }
+        let y_buf0 = ctx.alloc(y_bytes.len()).expect("y0");
+        let uv_buf0 = ctx.alloc(uv_bytes.len()).expect("uv0");
+        y_buf0.upload_sync(&y_bytes).expect("up y0");
+        uv_buf0.upload_sync(&uv_bytes).expect("up uv0");
+        let y_buf1 = ctx.alloc(y_bytes1.len()).expect("y1");
+        let uv_buf1 = ctx.alloc(uv_bytes.len()).expect("uv1");
+        y_buf1.upload_sync(&y_bytes1).expect("up y1");
+        uv_buf1.upload_sync(&uv_bytes).expect("up uv1");
+
+        let df0 = DecodedGpuFrame {
+            luma_ptr: y_buf0.raw_ptr(),
+            chroma_ptr: uv_buf0.raw_ptr(),
+            pitch: y_pitch,
+            width: w,
+            height: h,
+            format: cuda_core::types::PixelFormat::Nv12,
+            color: cuda_core::types::ColorMatrix::Bt709Limited,
+            pts_us: 0,
+            duration_us: 41_667,
+        };
+        let df1 = DecodedGpuFrame {
+            luma_ptr: y_buf1.raw_ptr(),
+            chroma_ptr: uv_buf1.raw_ptr(),
+            pitch: y_pitch,
+            width: w,
+            height: h,
+            format: cuda_core::types::PixelFormat::Nv12,
+            color: cuda_core::types::ColorMatrix::Bt709Limited,
+            pts_us: 41_667,
+            duration_us: 41_667,
+        };
+        let low_fi_cfg = EnhanceConfig {
+            sr_enabled: true,
+            sr_mode: SrMode::A,
+            sr_quality: SrQuality::Quality,
+            target_scale: TargetScale::X2,
+            fi_enabled: true,
+            fi_resolution: FiResolution::P480,
+            fi_mode: FiMode::Multiplier,
+            fi_multiplier: 4,
+            fi_target_fps: 96,
+        };
+        let s0 = pipeline
+            .process_and_present_enhance(&df0, low_fi_cfg, fps, CompareConfig::default(), 0, true, |_| true)
+            .expect("step0 720p w/ 480p FI");
+        assert_eq!((s0.output_width, s0.output_height), (2560, 1440));
+        let s1 = pipeline
+            .process_and_present_enhance(&df1, low_fi_cfg, fps, CompareConfig::default(), 0, true, |_| true)
+            .expect("step1 720p w/ 480p FI 4x");
+        assert_eq!(s1.frames_presented, 4);
+        if pipeline.sr_runner.is_some() {
+            let cached = pipeline.cached_render.as_ref().expect("cached keyframe render");
+            assert_eq!(
+                (cached.content_w, cached.content_h),
+                (2560, 1440),
+                "decoded keyframe must run SR at full native 1280x720->2560x1440 despite 480p FI"
+            );
+        }
+
+        pipeline.clear_black();
+        pipeline.release_all_enhance_sessions();
         drop(frames);
     }
 }

@@ -2,6 +2,7 @@ pub mod driver;
 pub mod error;
 pub mod kernels;
 pub mod nvrtc;
+pub mod vl_weights;
 
 pub use cuda_types as types;
 pub use driver::ffi::{

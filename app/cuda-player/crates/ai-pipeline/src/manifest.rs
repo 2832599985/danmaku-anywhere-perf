@@ -38,12 +38,12 @@ pub enum RifeInputLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SrModelTier {
-    /// Fastest AI 2x SR tier (`models.sr_fast` -> `sr_fast_2x.onnx` -> fallback `sr`).
+    /// Fastest AI 2x SR tier (`models.sr_fast` -> `sr_fast_2x.onnx` / SuperUltraCompact -> fallback `sr`).
     Fast,
-    /// Default AI 2x SR tier (`models.sr` -> `sr_2x.onnx`).
+    /// Default high-quality AI 2x SR tier (`models.sr` -> `sr_2x.onnx` / SPANF3).
     #[default]
     Default,
-    /// Highest quality AI 2x SR tier (`models.sr_ultra` -> `sr_ultra_2x.onnx` -> fallback `sr`).
+    /// Highest quality AI 2x SR tier (`models.sr_ultra` -> `sr_ultra_2x.onnx` / SPANF3 -> fallback `sr`).
     Ultra,
 }
 
