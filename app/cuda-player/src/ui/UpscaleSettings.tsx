@@ -117,13 +117,18 @@ export const UpscaleSettings = () => {
   const supported = cudaRuntime ? cudaRuntime.cudaReady : true
   const fi = upscale.frameInterpolation
 
-  const interpolationCaption =
-    interpolationStatus === 'active'
+  const targetMet =
+    fi.enabled &&
+    fi.mode === 'targetFps' &&
+    (cudaTelemetry?.sourceFps ?? 0) >= fi.targetFps
+  const interpolationCaption = targetMet
+    ? '片源帧率已达到目标，无需补帧'
+    : interpolationStatus === 'active'
       ? 'CUDA RIFE 零拷贝补帧运行中 · Active'
       : interpolationStatus === 'fallback'
         ? upscale.enabled
-          ? 'RIFE 模型未就绪，已回退到 CUDA 超分 · Fell back'
-          : 'RIFE 模型未就绪，补帧未生效 · Fell back'
+          ? 'RIFE 不可用或与超分模型不兼容，仅运行超分 · Fell back'
+          : 'RIFE 不可用，补帧未生效 · Fell back'
         : fi.enabled && cudaRuntime && !cudaRuntime.ortReady
           ? 'ONNX Runtime 未就绪，补帧暂不可用 · ORT Missing'
           : fi.enabled && cudaRuntime && !cudaRuntime.rifeModelReady
@@ -136,15 +141,17 @@ export const UpscaleSettings = () => {
       upscale.performanceTier === 'ultra')
   const srFallbackCaption = !wantsAiSr
     ? null
-    : cudaTelemetry?.activeEp.includes('(SR auto)')
-      ? 'TensorRT AI 超分超出当前补帧帧率预算，已自动切换为 CUDA Anime4K CNN 保流畅'
-      : cudaTelemetry?.activeEp.includes('SR fallback')
-        ? 'TensorRT / ORT 超分已回退到 CUDA Anime4K · SR Fallback'
-        : cudaRuntime && !cudaRuntime.ortReady
-          ? 'ONNX Runtime 未就绪，高画质档位将回退到 CUDA Anime4K · ORT Missing'
-          : cudaRuntime && !cudaRuntime.srModelReady
-            ? 'AI 超分模型未就绪，高画质档位将回退到 CUDA Anime4K · Model Missing'
-            : null
+    : cudaTelemetry?.activeEp.includes('Hybrid AI+Anime4K')
+      ? '混合超分：原始帧使用 AI 超分，补帧使用 CUDA Anime4K'
+      : cudaTelemetry?.activeEp.includes('(SR auto)')
+        ? 'TensorRT AI 超分超出当前补帧帧率预算，已自动切换为 CUDA Anime4K CNN 保流畅'
+        : cudaTelemetry?.activeEp.includes('SR fallback')
+          ? 'TensorRT / ORT 超分已回退到 CUDA Anime4K · SR Fallback'
+          : cudaRuntime && !cudaRuntime.ortReady
+            ? 'ONNX Runtime 未就绪，高画质档位将回退到 CUDA Anime4K · ORT Missing'
+            : cudaRuntime && !cudaRuntime.srModelReady
+              ? 'AI 超分模型未就绪，高画质档位将回退到 CUDA Anime4K · Model Missing'
+              : null
 
   // Preset detection
   const presets: {
@@ -658,7 +665,7 @@ export const UpscaleSettings = () => {
                 }}
               >
                 {fi.mode === 'targetFps'
-                  ? '实际倍率随片源帧率自动调整；输出帧率不会超过显示器刷新率。'
+                  ? '按目标帧率安排补帧，片源已达目标时不补帧。实际帧率受模型、显卡性能、重复帧和转场影响。'
                   : '输出帧率 = 片源帧率 × 倍率，且不会超过显示器刷新率。'}
                 {
                   ' 补帧仅做分辨率上限限制（不超过片源原生高度），1080p 视频选 1080p/2K/4K 均保持 1080p 原生精度；2K/4K 片源最高可开到原生 2K/4K。'

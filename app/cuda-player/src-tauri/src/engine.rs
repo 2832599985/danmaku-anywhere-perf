@@ -1197,7 +1197,7 @@ impl TelemetryTracker {
         } else {
             0.0
         };
-        self.sr_ms = if enhance.uses_ai_sr() && !m.active_ep.contains("(SR auto)") {
+        self.sr_ms = if enhance.uses_ai_sr() && m.sr_ms > 0.0 {
             smooth(self.sr_ms, m.sr_ms)
         } else {
             0.0
@@ -1382,7 +1382,7 @@ fn playback_thread_main(
                         let enhance = *shared.enhance.lock();
                         let compare = *shared.compare.lock();
                         if let Ok(metrics) =
-                            pipeline.redraw_paused_enhance(frame, enhance, compare, 0)
+                            pipeline.redraw_paused_at_fps(frame, enhance, compare, 0, m.media_info.fps as f32)
                         {
                             tracker.record_paused_redraw(&metrics, enhance);
                             let tel = tracker.sync_snapshot(
@@ -1881,7 +1881,7 @@ fn handle_command(
                     if let Some(frame) = m.current_frame.as_ref() {
                         let compare = *shared.compare.lock();
                         if let Ok(metrics) =
-                            pipeline.redraw_paused_enhance(frame, enhance, compare, 0)
+                            pipeline.redraw_paused_at_fps(frame, enhance, compare, 0, m.media_info.fps as f32)
                         {
                             tracker.record_paused_redraw(&metrics, enhance);
                         }
@@ -2201,7 +2201,7 @@ fn handle_play_pause(
                 if let Some(frame) = m.current_frame.as_ref() {
                     let enhance = *shared.enhance.lock();
                     let compare = *shared.compare.lock();
-                    let _ = pipeline.redraw_paused_enhance(frame, enhance, compare, 0);
+                    let _ = pipeline.redraw_paused_at_fps(frame, enhance, compare, 0, m.media_info.fps as f32);
                 }
             }
         }

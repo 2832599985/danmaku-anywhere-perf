@@ -191,6 +191,31 @@ describe('CudaUpscaleBridge & upscaleSettingsToEnhanceConfig', () => {
     bridge.destroy()
   })
 
+  it('retries the same settings after a transient IPC failure', async () => {
+    engineCheckRuntimeMock.mockResolvedValue(INITIAL_RUNTIME_STATUS)
+    engineSetEnhanceMock.mockRejectedValueOnce(new Error('temporary'))
+    const onStatus = vi.fn()
+    const bridge = new CudaUpscaleBridge({
+      onStatus,
+      onInterpolationStatus: vi.fn(),
+      onStats: vi.fn(),
+      onTelemetry: vi.fn(),
+      onRuntime: vi.fn(),
+    })
+    bridge.setHasMedia(true)
+    const cfg = { ...DEFAULT_SETTINGS.upscale, enabled: true }
+    bridge.apply(cfg)
+    await vi.waitFor(() =>
+      expect(onStatus).toHaveBeenLastCalledWith('error', 'temporary')
+    )
+    bridge.apply(cfg)
+    await vi.waitFor(() =>
+      expect(onStatus).toHaveBeenLastCalledWith('active', null)
+    )
+    expect(engineSetEnhanceMock).toHaveBeenCalledTimes(2)
+    bridge.destroy()
+  })
+
   it('coalesces rapid hot-switches during playback without dropping the final config', async () => {
     engineCheckRuntimeMock.mockResolvedValueOnce(INITIAL_RUNTIME_STATUS)
     let resolveFirst!: () => void

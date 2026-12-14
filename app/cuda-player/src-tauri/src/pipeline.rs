@@ -61,23 +61,70 @@ fn frame_uses_ai_sr(cfg: EnhanceConfig, frame_dims: Option<(u32, u32)>) -> bool 
     let Some((w, h)) = frame_dims else {
         return true;
     };
-    if !cfg.fi_enabled {
-        return w <= 1920 && h <= 1080;
+    // FI resolution must never qualify a downsampled source for native SR.
+    w <= 1920 && h <= 1080
+}
+
+// Assign each original frame to its nearest output tick. Use absolute PTS rather
+// than accumulating rounded durations, so seeking and fractional rates don't drift.
+#[derive(Clone, Copy)]
+struct TargetGrid {
+    hz: i128,
+    end: i128,
+    count: u8,
+}
+
+impl TargetGrid {
+    fn new(prev: i64, curr: i64, fps: u16) -> Self {
+        let hz = i128::from(fps.max(1));
+        let tick = |pts: i64| (i128::from(pts) * hz + 500_000).div_euclid(1_000_000);
+        let end = tick(curr);
+        // Bound work across PTS gaps (170 fps at the minimum supported 5 fps).
+        let count = (end - tick(prev)).clamp(1, 34) as u8;
+        Self { hz, end, count }
     }
-    let max_h = match cfg.fi_resolution {
-        FiResolution::P480 => 480u32,
-        FiResolution::P720 => 720u32,
-        FiResolution::P1080 => 1080u32,
-        FiResolution::P1440 => 1440u32,
-        FiResolution::P2160 => 2160u32,
-    };
-    let (pw, ph) = if h > max_h {
-        let sw = ((w as f64 * (max_h as f64) / (h.max(1) as f64)).round() as u32).max(2) & !1;
-        (sw, max_h)
+
+    fn pts(self, before_end: u8) -> i64 {
+        let tick = self.end - i128::from(before_end);
+        ((tick * 1_000_000 + self.hz / 2).div_euclid(self.hz))
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+}
+
+fn overload_plan(
+    budget_ms: f32,
+    rife_ms: f32,
+    sr_ms: f32,
+    mult: u8,
+    mode: SrMode,
+) -> (SrQuality, bool) {
+    // Conservative RTX 4060 1080p -> 4K timings. Mode C omits the restore pass.
+    let quality_ms = if mode == SrMode::C { 10.0 } else { 20.0 };
+    let remaining = budget_ms * 0.96 - rife_ms;
+    let subframes = f32::from(mult.saturating_sub(1));
+    if sr_ms + subframes * quality_ms <= remaining {
+        (SrQuality::Quality, true)
+    } else if sr_ms + subframes * 4.5 <= remaining {
+        (SrQuality::Balanced, true)
+    } else if f32::from(mult) * quality_ms <= remaining {
+        (SrQuality::Quality, false)
     } else {
-        (w, h)
-    };
-    pw <= 1920 && ph <= 1080
+        (SrQuality::Balanced, false)
+    }
+}
+
+fn fi_label(cfg: EnhanceConfig, mult: u8) -> String {
+    if cfg.fi_mode == cuda_types::FiMode::TargetFps {
+        format!("{} fps target FI", cfg.fi_target_fps)
+    } else {
+        format!("{mult}× FI")
+    }
+}
+
+fn playback_config(mut cfg: EnhanceConfig, fps: f32) -> EnhanceConfig {
+    cfg = cfg.sanitized();
+    cfg.fi_enabled = cfg.resolve_fi_multiplier(fps) > 1;
+    cfg
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -778,10 +825,10 @@ impl GpuVideoPipeline {
         self.trim_enhance_resources(EnhanceConfig::default());
     }
 
-    fn release_unused_buffers(&mut self, eff: EnhanceConfig, fi_mult: u8) -> Result<(), String> {
-        let drop_sr_in = !eff.uses_ai_sr() && self.sr_in_buf.size_bytes() > 0;
-        let drop_sr_cond = !eff.uses_ai_sr() && self.sr_cond_buf.size_bytes() > 0;
-        let drop_sr_out = !eff.uses_ai_sr() && self.sr_out_buf.size_bytes() > 0;
+    fn release_unused_buffers(&mut self, eff: EnhanceConfig, fi_mult: u8, native_ai: bool) -> Result<(), String> {
+        let drop_sr_in = !native_ai && self.sr_in_buf.size_bytes() > 0;
+        let drop_sr_cond = !native_ai && self.sr_cond_buf.size_bytes() > 0;
+        let drop_sr_out = !native_ai && self.sr_out_buf.size_bytes() > 0;
         let drop_rife_all = !eff.fi_enabled
             && (self.rife_prev_buf.size_bytes() > 0
                 || self.rife_curr_buf.size_bytes() > 0
@@ -797,9 +844,9 @@ impl GpuVideoPipeline {
         let drop_rife_q3_only =
             eff.fi_enabled && direct_3x && self.rife_q3_buf.size_bytes() > 0;
         let drop_rife_blend =
-            (!eff.fi_enabled || fi_mult != 3 || direct_3x) && self.rife_blend_buf.size_bytes() > 0;
+            (!eff.fi_enabled || fi_mult < 3 || direct_3x) && self.rife_blend_buf.size_bytes() > 0;
         let keep_a4k_for_overload = eff.sr_enabled && eff.fi_enabled && self.sr_overload_cooldown > 0;
-        let drop_a4k = !(eff.sr_enabled && !eff.uses_ai_sr())
+        let drop_a4k = !(eff.sr_enabled && !native_ai)
             && !keep_a4k_for_overload
             && self.a4k_workspace.vram_bytes() > 0;
         let drop_orig = self.rgba_orig_buf.size_bytes() > 0;
@@ -1429,13 +1476,15 @@ impl GpuVideoPipeline {
         if eff.fi_enabled && need_ai_sr && eff.uses_ai_sr() {
             let compatible = match (&self.rife_runner, &self.sr_runner) {
                 (Some(r), Some(s)) => {
-                    r.output_dtype() == s.input_dtype() && r.channel_order() == s.channel_order()
+                    r.input_dtype() == s.input_dtype() && r.output_dtype() == s.input_dtype()
+                        && r.channel_order() == s.channel_order()
                 }
                 _ => false,
             };
             if !compatible {
                 tracing::warn!("RIFE and SR tensor specs differ; keeping AI SR only");
                 eff.fi_enabled = false;
+                rife_fell_back = true;
             }
         }
         let fallback = match (rife_fell_back, sr_fell_back) {
@@ -1455,11 +1504,24 @@ impl GpuVideoPipeline {
         compare: CompareConfig,
         sync_interval: u32,
     ) -> Result<FrameStepMetrics, String> {
+        let fps = 1_000_000.0 / decoded.duration_us as f32;
+        self.redraw_paused_at_fps(decoded, cfg, compare, sync_interval, fps)
+    }
+
+    pub fn redraw_paused_at_fps(
+        &mut self,
+        decoded: &DecodedGpuFrame,
+        cfg: EnhanceConfig,
+        compare: CompareConfig,
+        sync_interval: u32,
+        fps: f32,
+    ) -> Result<FrameStepMetrics, String> {
+        let cfg = playback_config(cfg, fps);
         let (eff, fallback) =
             self.resolve_effective_enhance_for_frame(cfg, Some((decoded.width, decoded.height)));
         let (out_w, out_h) = eff.resolve_output_dims(decoded.width, decoded.height);
 
-        if let Some(cached) = self.cached_render.clone() {
+        if let Some(mut cached) = self.cached_render.clone() {
             if cached.matches_source(decoded)
                 && cached.sr_enabled == eff.sr_enabled
                 && cached.sr_mode == eff.sr_mode
@@ -1507,6 +1569,11 @@ impl GpuVideoPipeline {
                         self.present_rgba_out(cached.out_w, cached.out_h, sync_interval)?;
                     self.last_output_width = cached.out_w;
                     self.last_output_height = cached.out_h;
+                    cached.active_ep = format_enhance_ep(
+                        eff, eff.resolve_fi_multiplier(fps),
+                        self.rife_runner.as_ref().map(|r| r.active_ep()),
+                        self.sr_runner.as_ref().map(|s| s.active_ep()), fallback,
+                    );
                     self.last_active_ep = cached.active_ep.clone();
                     return Ok(FrameStepMetrics {
                         cuda_pre_ms: post_ms,
@@ -1533,7 +1600,7 @@ impl GpuVideoPipeline {
         let mut metrics = self.process_and_present_enhance_inner(
             decoded,
             single_cfg,
-            24.0,
+            fps,
             fallback,
             compare,
             sync_interval,
@@ -1544,7 +1611,7 @@ impl GpuVideoPipeline {
         self.stream.synchronize().map_err(|e| e.to_string())?;
         self.timing_ring.harvest_completed();
         metrics.cuda_pre_ms = self.timing_ring.last_pre_ms;
-        metrics.sr_ms = if single_cfg.uses_ai_sr() {
+        metrics.sr_ms = if frame_uses_ai_sr(single_cfg, Some((decoded.width, decoded.height))) {
             self.timing_ring.last_sr_ms
         } else {
             0.0
@@ -1552,12 +1619,13 @@ impl GpuVideoPipeline {
         metrics.total_gpu_ms = metrics.cuda_pre_ms + metrics.sr_ms + metrics.present_ms;
         metrics.frames_presented = 1;
         if eff.fi_enabled {
-            let fi_mult = eff.resolve_fi_multiplier(24.0);
+            let fi_mult = eff.resolve_fi_multiplier(fps);
             let fi_ep = format_enhance_ep(
                 eff,
                 fi_mult,
                 self.rife_runner.as_ref().map(|r| r.active_ep()),
-                self.sr_runner.as_ref().map(|s| s.active_ep()),
+                self.sr_runner.as_ref().filter(|_| decoded.width <= 1920 && decoded.height <= 1080)
+                    .map(|s| s.active_ep()),
                 fallback,
             );
             self.last_active_ep = fi_ep.clone();
@@ -1660,6 +1728,7 @@ impl GpuVideoPipeline {
     where
         F: FnMut(i64, bool, bool) -> PaceAction,
     {
+        let cfg = playback_config(cfg, source_fps);
         let (eff, fallback) =
             self.resolve_effective_enhance_for_frame(cfg, Some((decoded.width, decoded.height)));
         self.process_and_present_enhance_inner(
@@ -1718,8 +1787,14 @@ impl GpuVideoPipeline {
         self.ctx.make_current().map_err(|e| e.to_string())?;
         let stream = self.stream.handle();
         let (out_w, out_h) = eff.resolve_output_dims(decoded.width, decoded.height);
-        let fi_mult = eff.resolve_fi_multiplier(source_fps);
-        self.release_unused_buffers(eff, fi_mult)?;
+        let peak = eff.resolve_fi_multiplier(source_fps);
+        let native_ai = frame_uses_ai_sr(eff, Some((decoded.width, decoded.height)));
+        let target_mode = eff.fi_enabled && eff.fi_mode == cuda_types::FiMode::TargetFps;
+        let direct_target = target_mode && self.rife_runner.as_ref()
+            .is_some_and(|r| r.supports_continuous_timestep());
+        let buffers_mult = if direct_target { 2 } else if target_mode { 4 } else { peak };
+        self.release_unused_buffers(eff, buffers_mult, native_ai)?;
+        let fi_mult = peak;
         let timing_slot = self.timing_ring.begin_frame();
 
         // -------------------------------------------------------------------
@@ -2130,7 +2205,7 @@ impl GpuVideoPipeline {
             (decoded.width, decoded.height)
         };
         // TensorRT SR profiles cap inputs at 1088x1920; native >1080p frames use CUDA Anime4K CNN cleanly.
-        let use_ai_sr = eff.uses_ai_sr() && pw_content <= 1920 && ph_content <= 1080;
+        let use_ai_sr = native_ai;
 
         let (
             proc_w,
@@ -2201,11 +2276,11 @@ impl GpuVideoPipeline {
         ensure_buf_size(&self.stream, &mut self.rife_curr_buf, single_in_bytes)?;
         ensure_buf_size(&self.stream, &mut self.rife_mid_buf, single_out_bytes)?;
         ensure_buf_size(&self.stream, &mut self.diff_scratch_16b, 16)?;
-        if fi_mult >= 3 {
+        if buffers_mult >= 3 {
             ensure_buf_size(&self.stream, &mut self.rife_q1_buf, single_out_bytes)?;
-            if fi_mult >= 4 || (fi_mult == 3 && !supports_continuous_fi) {
+            if buffers_mult >= 4 || (buffers_mult == 3 && !supports_continuous_fi) {
                 ensure_buf_size(&self.stream, &mut self.rife_q3_buf, single_out_bytes)?;
-                if fi_mult == 3 {
+                if !supports_continuous_fi {
                     ensure_buf_size(&self.stream, &mut self.rife_blend_buf, single_out_bytes)?;
                 }
             }
@@ -2290,6 +2365,20 @@ impl GpuVideoPipeline {
             }
         }
 
+        let grid = target_mode.then(|| TargetGrid::new(
+            self.prev_pts_us.unwrap_or(decoded.pts_us), decoded.pts_us, eff.fi_target_fps,
+        ));
+        let fi_mult = match grid {
+            Some(g) if supports_continuous_fi => g.count,
+            Some(g) => g.count.min(4),
+            None => fi_mult,
+        };
+        should_interpolate &= fi_mult > 1;
+        let mut pace_fn = |pts, subframe: bool, wait| {
+            let due = if subframe { pts } else { grid.map_or(pts, |g| g.pts(0)) };
+            pace_fn(due, subframe, wait)
+        };
+
         let cur_sr_key = (pad_w, pad_h, self.loaded_sr_tier);
         if use_ai_sr && self.perf_sr_key != Some(cur_sr_key) {
             self.perf_sr_key = Some(cur_sr_key);
@@ -2303,25 +2392,22 @@ impl GpuVideoPipeline {
         let mut sr_overload_auto = false;
         if let (true, true, Some(budget_us)) = (use_ai_sr, allow_rife, frame_budget_us) {
             let budget_ms = (budget_us.max(4_000) as f32) / 1000.0;
-            let rife_passes = if fi_mult == 2 {
-                1.0
-            } else if fi_mult == 3 && supports_continuous_fi {
-                2.0
-            } else {
+            let rife_passes = if fi_mult == 3 && !supports_continuous_fi {
                 3.0
+            } else {
+                f32::from(fi_mult - 1)
             };
             let rife_est = rife_passes * self.timing_ring.ema_rife_call_ms.max(2.0);
-            let preferred_a4k_tier =
-                if (fi_mult as f32) * 14.0 + rife_est <= budget_ms * 0.92 {
-                    SrQuality::Quality
-                } else {
-                    SrQuality::Balanced
-                };
             if self.sr_overload_cooldown > 0 {
                 self.sr_overload_cooldown -= 1;
                 subframe_use_ai_sr = false;
                 keyframe_use_ai_sr = self.sr_overload_keyframe_ai;
                 sr_overload_auto = true;
+                // Full fallback produces no SR samples. Retire the stale epoch so
+                // the next frame probes current performance instead of locking out AI.
+                if self.sr_overload_cooldown == 0 && !keyframe_use_ai_sr {
+                    self.timing_ring.invalidate_sr_estimates();
+                }
             } else if self.timing_ring.ema_sr_call_ms > 0.5 {
                 let per_sr_call =
                     self.timing_ring.ema_sr_call_ms + self.timing_ring.ema_post_call_ms.max(0.5);
@@ -2329,16 +2415,9 @@ impl GpuVideoPipeline {
                 if est_total_ms > budget_ms * 0.92 {
                     // Keyframe-Priority Hybrid SR: keep real keyframes on TensorRT AI SR whenever
                     // offloading only transient RIFE subframes to fast CUDA Anime4K fits frame budget.
-                    let sub_a4k_ms = if preferred_a4k_tier == SrQuality::Quality {
-                        9.0
-                    } else {
-                        3.5
-                    };
-                    let est_hybrid_ms =
-                        rife_est + per_sr_call + ((fi_mult.saturating_sub(1)) as f32) * sub_a4k_ms;
-                    let can_keep_keyframe_ai = est_hybrid_ms <= budget_ms * 0.96
-                        || (rife_est + per_sr_call + ((fi_mult.saturating_sub(1)) as f32) * 3.5)
-                            <= budget_ms * 0.96;
+                    let (preferred_a4k_tier, can_keep_keyframe_ai) = overload_plan(
+                        budget_ms, rife_est, per_sr_call, fi_mult, eff.sr_mode,
+                    );
                     self.sr_overload_cooldown = 48;
                     self.sr_overload_tier = preferred_a4k_tier;
                     self.sr_overload_keyframe_ai = can_keep_keyframe_ai;
@@ -2364,17 +2443,7 @@ impl GpuVideoPipeline {
         let subframe_a4k_cfg = if subframe_use_ai_sr || !eff.sr_enabled {
             None
         } else {
-            let sub_q = if sr_overload_auto && keyframe_use_ai_sr {
-                // In hybrid AI+Anime4K mode, keep subframes lean with Balanced 4ch M when >2x FI
-                if fi_mult >= 3 {
-                    SrQuality::Balanced
-                } else {
-                    self.sr_overload_tier
-                }
-            } else {
-                step_eff.sr_quality
-            };
-            Some(Anime4kConfig::from_enhance(sub_q, step_eff.sr_mode))
+            Some(Anime4kConfig::from_enhance(step_eff.sr_quality, step_eff.sr_mode))
         };
         let keyframe_a4k_cfg = if keyframe_use_ai_sr || !eff.sr_enabled {
             None
@@ -2447,7 +2516,7 @@ impl GpuVideoPipeline {
             let q3_ptr = self.rife_q3_buf.ptr();
             let blend_ptr = self.rife_blend_buf.ptr();
 
-            if fi_mult == 3 && supports_continuous_fi {
+            if fi_mult == 3 && supports_continuous_fi && !target_mode {
                 // Direct continuous-timestep 3x FI (t = 1/3, t = 2/3) with zero alpha-blend ghosting
                 // and 33% fewer RIFE passes (2 passes instead of 3 recursive passes).
                 let pts1 = prev_pts + dt / 3;
@@ -2592,14 +2661,21 @@ impl GpuVideoPipeline {
                         }
                     }
                 }
-            } else if fi_mult == 4 && supports_continuous_fi {
-                // Direct continuous-timestep 4x FI (t = 0.25, 0.50, 0.75) strictly from real keyframes
-                // (prev -> curr), eliminating recursive mid-frame double-warp blur.
-                for (t_val, pts_t, out_ptr, tag) in [
-                    (0.25f32, prev_pts + dt / 4, q1_ptr, CachedNchwBuf::RifeQ1),
-                    (0.50f32, prev_pts + dt / 2, mid_ptr, CachedNchwBuf::RifeMid),
-                    (0.75f32, prev_pts + (dt * 3) / 4, q3_ptr, CachedNchwBuf::RifeQ3),
-                ] {
+            } else if (fi_mult == 4 || target_mode) && supports_continuous_fi {
+                // Each prediction reads only the two originals. The CUDA stream
+                // consumes the previous result before reusing the midpoint buffer.
+                for i in 1..fi_mult {
+                    let (pts_t, out_ptr, tag) = if let Some(g) = grid {
+                        (g.pts(fi_mult - i), mid_ptr, CachedNchwBuf::RifeMid)
+                    } else {
+                        let (ptr, tag) = match i {
+                            1 => (q1_ptr, CachedNchwBuf::RifeQ1),
+                            2 => (mid_ptr, CachedNchwBuf::RifeMid),
+                            _ => (q3_ptr, CachedNchwBuf::RifeQ3),
+                        };
+                        (prev_pts + dt * i64::from(i) / 4, ptr, tag)
+                    };
+                    let t_val = (pts_t - prev_pts) as f32 / dt as f32;
                     if interrupted {
                         break;
                     }
@@ -3172,7 +3248,7 @@ impl GpuVideoPipeline {
             step_eff,
             fi_mult,
             active_ep_rife.or_else(|| self.rife_runner.as_ref().map(|r| r.active_ep())),
-            active_ep_sr.or_else(|| self.sr_runner.as_ref().map(|s| s.active_ep())),
+            active_ep_sr.or_else(|| self.sr_runner.as_ref().filter(|_| native_ai).map(|s| s.active_ep())),
             fallback,
             sr_overload_auto,
             keyframe_use_ai_sr,
@@ -3822,15 +3898,16 @@ fn format_enhance_ep_with_overload(
     keyframe_ai_sr: bool,
 ) -> String {
     if sr_overload_auto {
+        let fi = fi_label(eff, fi_mult);
         let base = if keyframe_ai_sr {
             format!(
-                "{} · Hybrid AI+Anime4K {} · {fi_mult}× FI (SR auto)",
+                "{} · Hybrid AI+Anime4K {} · {fi} (SR auto)",
                 rife_ep.unwrap_or("TensorRT FP16"),
                 sr_mode_label(eff.sr_mode)
             )
         } else {
             format!(
-                "{} · Anime4K {} · {fi_mult}× FI (SR auto)",
+                "{} · Anime4K {} · {fi} (SR auto)",
                 rife_ep.unwrap_or("TensorRT FP16"),
                 sr_mode_label(eff.sr_mode)
             )
@@ -3852,19 +3929,20 @@ fn format_enhance_ep(
     sr_ep: Option<&str>,
     fallback: FallbackState,
 ) -> String {
+    let fi = fi_label(eff, fi_mult);
     let base = match (eff.sr_enabled, eff.uses_ai_sr(), eff.fi_enabled) {
         (false, _, false) => "CUDA Native".to_string(),
         (true, false, false) => format!("CUDA Anime4K · {}", sr_mode_label(eff.sr_mode)),
         (_, true, false) => sr_ep.unwrap_or("TensorRT FP16").to_string(),
         (false, _, true) => {
             let r = rife_ep.unwrap_or("TensorRT FP16");
-            format!("{r} · {fi_mult}× FI")
+            format!("{r} · {fi}")
         }
-        (true, false, true) => match rife_ep {
-            Some(r) => format!("{r} · Anime4K {} · {fi_mult}× FI", sr_mode_label(eff.sr_mode)),
-            None => format!("CUDA Anime4K · {} · {fi_mult}× FI", sr_mode_label(eff.sr_mode)),
+        (true, _, true) if sr_ep.is_none() || !eff.uses_ai_sr() => match rife_ep {
+            Some(r) => format!("{r} · Anime4K {} · {fi}", sr_mode_label(eff.sr_mode)),
+            None => format!("CUDA Anime4K · {} · {fi}", sr_mode_label(eff.sr_mode)),
         },
-        (_, true, true) => {
+        (_, _, true) => {
             let engine = match (rife_ep, sr_ep) {
                 (Some(r), Some(s)) if r.contains("TensorRT") || s.contains("TensorRT") => {
                     "TensorRT FP16"
@@ -3873,7 +3951,7 @@ fn format_enhance_ep(
                 (Some(r), None) => r,
                 (None, None) => "CUDA Native",
             };
-            format!("{engine} · {fi_mult}× FI")
+            format!("{engine} · {fi}")
         }
     };
     let suffix = fallback.suffix();
@@ -3923,6 +4001,43 @@ mod tests {
     use cuda_types::{FiMode, TargetScale};
     use nvdec::{Demuxer, GpuFrame, NvdecConfig, NvdecDecoder};
     use std::path::Path;
+
+    #[test]
+    fn target_grid_preserves_sources_and_uniform_output_without_drift() {
+        for (src, target) in [(24, 60), (24, 120), (24, 144), (24, 170), (30, 60), (50, 60)] {
+            let mut last = 0;
+            let mut count = 0;
+            for i in 1..=src {
+                let prev = ((i - 1) * 1_000_000 + src / 2) / src;
+                let curr = (i * 1_000_000 + src / 2) / src;
+                let grid = TargetGrid::new(prev, curr, target);
+                for before in (0..grid.count).rev() {
+                    let pts = grid.pts(before);
+                    assert!(((pts - last) * i64::from(target) - 1_000_000).abs() < i64::from(target));
+                    if before != 0 {
+                        assert!(prev < pts && pts < curr);
+                    }
+                    last = pts;
+                    count += 1;
+                }
+            }
+            assert_eq!(count, target);
+            assert_eq!(last, 1_000_000);
+        }
+        let cfg = EnhanceConfig {
+            fi_enabled: true, fi_mode: FiMode::TargetFps, fi_target_fps: 60,
+            ..EnhanceConfig::default()
+        };
+        assert!(!playback_config(cfg, 60.0).fi_enabled);
+        assert!(playback_config(cfg, 30.0).fi_enabled);
+    }
+
+    #[test]
+    fn hybrid_selects_the_tier_that_fits_the_budget() {
+        assert_eq!(overload_plan(41.667, 5.0, 24.5, 2, SrMode::A), (SrQuality::Balanced, true));
+        assert_eq!(overload_plan(41.667, 5.0, 24.5, 2, SrMode::C), (SrQuality::Quality, true));
+        assert_eq!(overload_plan(41.667, 12.4, 24.5, 3, SrMode::A), (SrQuality::Balanced, false));
+    }
 
     fn decode_sample_frames(
         cuda_ctx: cuda_types::CuContextHandle,
@@ -4336,7 +4451,7 @@ mod tests {
         else {
             return;
         };
-        if frames.len() < 2 {
+        if frames.len() < 3 {
             return;
         }
 
@@ -4460,7 +4575,18 @@ mod tests {
             pipeline.timing_ring.harvest_completed();
             assert_eq!(pipeline.timing_ring.last_sr_ms, 0.0);
 
-            // 2x FI stays within dual-CNN Anime4K Quality budget when AI SR overloads (higher sharpness).
+            pipeline.sr_overload_cooldown = 1;
+            for (index, auto) in [(1, true), (2, false)] {
+                let step = pipeline.process_and_present_enhance_budgeted(
+                    &frames[index], ai_fi, fps, CompareConfig::default(), 0,
+                    true, Some(41_667), |_, _, _| PaceAction::Present,
+                ).expect("AI recovery probe");
+                assert_eq!(step.active_ep.contains("(SR auto)"), auto);
+            }
+            pipeline.stream.synchronize().expect("sync AI probe");
+            pipeline.timing_ring.harvest_completed();
+
+            // 2x FI can keep AI keyframes only with Balanced subframes.
             let ai_fi_2x = EnhanceConfig {
                 fi_multiplier: 2,
                 fi_resolution: FiResolution::P1440,
@@ -4482,7 +4608,8 @@ mod tests {
                     |_, _, _| PaceAction::Present,
                 )
                 .expect("ai 2x FI overload Quality step");
-            assert_eq!(pipeline.sr_overload_tier, SrQuality::Quality);
+            assert_eq!(pipeline.sr_overload_tier, SrQuality::Balanced);
+            assert!(pipeline.sr_overload_keyframe_ai);
             assert!(adapted_2x.active_ep.contains("(SR auto)"));
         }
 
@@ -4547,7 +4674,7 @@ mod tests {
             fi_resolution: FiResolution::P1080,
             ..ai_only
         };
-        assert!(frame_uses_ai_sr(ai_fi_1080, Some((3840, 2160))));
+        assert!(!frame_uses_ai_sr(ai_fi_1080, Some((3840, 2160))));
 
         let ai_fi_4k = EnhanceConfig {
             fi_enabled: true,
@@ -4750,9 +4877,75 @@ mod tests {
             );
         }
 
+        if pipeline.rife_runner.as_ref().is_some_and(|r| r.supports_continuous_timestep()) {
+            for (target, expected) in [
+                (60, vec![0, 16_667, 33_333, 50_000, 66_667, 83_333]),
+                (120, vec![0, 8_333, 16_667, 25_000, 33_333, 41_667, 50_000,
+                           58_333, 66_667, 75_000, 83_333]),
+            ] {
+                pipeline.reset_temporal();
+                let cfg = EnhanceConfig {
+                    sr_enabled: false,
+                    fi_mode: FiMode::TargetFps,
+                    fi_target_fps: target,
+                    ..low_fi_cfg
+                };
+                let df2 = DecodedGpuFrame { pts_us: 83_333, ..df0 };
+                let mut pts = Vec::new();
+                for frame in [&df0, &df1, &df2] {
+                    pipeline.process_and_present_enhance(
+                        frame, cfg, 24.0, CompareConfig::default(), 0, true,
+                        |t| { pts.push(t); true },
+                    ).expect("target FPS render");
+                }
+                assert_eq!(pts, expected);
+            }
+        }
         pipeline.clear_black();
         pipeline.release_all_enhance_sessions();
         drop(frames);
+    }
+
+    #[test]
+    fn uhd_source_pixels_survive_downscaled_fi_and_workspace_cleanup() {
+        let Ok(mut pipeline) = GpuVideoPipeline::new_offscreen(1280, 720) else {
+            return;
+        };
+        let ctx = pipeline.cuda_context().clone();
+        let pixels = 3840 * 2160;
+        let y = ctx.alloc(pixels).unwrap();
+        let uv = ctx.alloc(pixels / 2).unwrap();
+        // One-pixel lines would disappear in a 1080p round trip.
+        y.upload_sync(&[40u8, 200, 40, 40].repeat(pixels / 4)).unwrap();
+        uv.upload_sync(&vec![128u8; pixels / 2]).unwrap();
+        let frame = DecodedGpuFrame {
+            luma_ptr: y.raw_ptr(), chroma_ptr: uv.raw_ptr(), pitch: 3840,
+            width: 3840, height: 2160,
+            format: cuda_core::types::PixelFormat::Nv12,
+            color: cuda_core::types::ColorMatrix::Bt709Limited,
+            pts_us: 0, duration_us: 41_667,
+        };
+        let mut cfg = EnhanceConfig {
+            sr_enabled: true, sr_quality: SrQuality::Quality,
+            target_scale: TargetScale::Native, fi_enabled: false,
+            fi_resolution: FiResolution::P1080, ..EnhanceConfig::default()
+        };
+        pipeline.process_and_present_enhance(
+            &frame, cfg, 24.0, CompareConfig::default(), 0, false, |_| true,
+        ).unwrap();
+        let original = pipeline.capture_screenshot().unwrap();
+        let bytes = pipeline.a4k_workspace.vram_bytes();
+        assert!(bytes > 0);
+        pipeline.release_unused_buffers(cfg, 1, false).unwrap();
+        assert_eq!(pipeline.a4k_workspace.vram_bytes(), bytes);
+        cfg.fi_enabled = true;
+        let step = pipeline.process_and_present_enhance(
+            &frame, cfg, 24.0, CompareConfig::default(), 0, true, |_| true,
+        ).unwrap();
+        assert!(step.active_ep.contains("Anime4K"));
+        assert!(!step.active_ep.contains("RIFE fallback"));
+        let with_fi = pipeline.capture_screenshot().unwrap();
+        assert!(original.rgba == with_fi.rgba, "FI changed UHD source pixels");
     }
 }
 

@@ -129,7 +129,12 @@ export class CudaUpscaleBridge {
     tel: PipelineTelemetry | null = this.lastTelemetry
   ): InterpolationStatus {
     if (!this.hasMedia || !cfg.fiEnabled) return 'off'
+    if (tel && this.targetMet(cfg, tel)) return 'off'
     return this.isInterpolationFallback(tel) ? 'fallback' : 'active'
+  }
+
+  private targetMet(cfg: EnhanceConfig, tel: PipelineTelemetry): boolean {
+    return cfg.fiMode === 'targetFps' && tel.sourceFps >= cfg.fiTargetFps
   }
 
   private isEffectivelyActive(
@@ -138,7 +143,7 @@ export class CudaUpscaleBridge {
   ): boolean {
     if (!this.hasMedia) return false
     if (cfg.srEnabled) return true
-    if (cfg.fiEnabled && !this.isInterpolationFallback(tel)) return true
+    if (this.computeInterpolationStatus(cfg, tel) === 'active') return true
     return false
   }
 
@@ -277,6 +282,8 @@ export class CudaUpscaleBridge {
           }
         } catch (err) {
           if (this.destroyed) return
+          if (this.seq !== sentSeq) continue
+          this.lastAppliedKey = ''
           const msg = err instanceof Error ? err.message : String(err)
           this.emitStatus('error', msg)
           if (this.seq === sentSeq) break
@@ -295,7 +302,7 @@ export class CudaUpscaleBridge {
       return
     }
     const cfg = this.latestConfig
-    const fiRequested = Boolean(cfg?.fiEnabled)
+    const fiRequested = Boolean(cfg?.fiEnabled && !this.targetMet(cfg, tel))
     const srRequested = Boolean(cfg?.srEnabled)
     const fellBack = fiRequested && this.isInterpolationFallback(tel)
     const totalGpuMs =

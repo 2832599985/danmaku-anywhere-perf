@@ -321,7 +321,7 @@ impl EnhanceConfig {
         (w.max(2), h.max(2))
     }
 
-    /// Resolves effective temporal interpolation multiplier (`1`, `2`, `3`, or `4`).
+    /// Peak frames per source interval. Target mode schedules individual ticks by PTS.
     pub fn resolve_fi_multiplier(self, source_fps: f32) -> u8 {
         if !self.fi_enabled {
             return 1;
@@ -334,7 +334,7 @@ impl EnhanceConfig {
                 } else {
                     24.0
                 };
-                ((self.fi_target_fps as f32) / src).ceil().clamp(2.0, 4.0) as u8
+                ((self.fi_target_fps as f32) / src).ceil().clamp(1.0, 34.0) as u8
             }
         }
     }
@@ -632,9 +632,12 @@ mod tests {
         assert_ne!(cfg.fi_resolution, FiResolution::P2160);
         assert_eq!(cfg.resolve_fi_multiplier(24.0), 4);
         cfg.fi_mode = FiMode::TargetFps;
+        assert_eq!(cfg.resolve_fi_multiplier(24.0), 5);
         cfg.fi_target_fps = 60;
         assert_eq!(cfg.resolve_fi_multiplier(24.0), 3);
         assert_eq!(cfg.resolve_fi_multiplier(30.0), 2);
+        assert_eq!(cfg.resolve_fi_multiplier(60.0), 1);
+        assert_eq!(cfg.resolve_fi_multiplier(120.0), 1);
         cfg.fi_target_fps = 120;
         assert_eq!(cfg.resolve_fi_multiplier(30.0), 4);
         cfg.fi_target_fps = 170;
