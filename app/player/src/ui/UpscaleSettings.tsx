@@ -4,12 +4,12 @@ import { usePlayerStore } from '@/store/playerStore'
 import type {
   InterpolationMode,
   InterpolationMultiplier,
-  InterpolationResolution,
   InterpolationTargetFps,
   PerformanceTier,
   TargetResolution,
   UpscaleModeId,
 } from '@/store/settings'
+import { INTERPOLATION_RESOLUTIONS } from '@/store/settings'
 import {
   GREEN,
   hardShadow,
@@ -124,8 +124,10 @@ export const UpscaleSettings = () => {
     interpolationStatus === 'active'
       ? '补帧运行中 · Active'
       : interpolationStatus === 'fallback'
-        ? '已回退到 Anime4K（GPU 不支持）· Fell back'
-        : null
+        ? '补帧未生效，请检查 WebGPU 支持和模型加载状态 · Fell back'
+        : fi.enabled && fi.mode === 'targetFps' && upscaleStatus === 'active'
+          ? '片源帧率已达到目标，无需补帧'
+          : null
 
   // Preset detection
   const presets: {
@@ -505,28 +507,12 @@ export const UpscaleSettings = () => {
                   RESOLUTION
                 </Typography>
                 <InkToggleGroup
-                  options={[
-                    {
-                      value: '480p' as InterpolationResolution,
-                      label: '480p',
-                      mono: true,
-                    },
-                    {
-                      value: '720p' as InterpolationResolution,
-                      label: '720p',
-                      mono: true,
-                    },
-                    {
-                      value: '1080p' as InterpolationResolution,
-                      label: '1080p',
-                      mono: true,
-                    },
-                  ]}
+                  options={INTERPOLATION_RESOLUTIONS}
                   value={fi.resolution}
                   onChange={(v) =>
                     updateUpscale({ frameInterpolation: { resolution: v } })
                   }
-                  columns={3}
+                  columns={4}
                 />
               </Box>
 
@@ -584,10 +570,12 @@ export const UpscaleSettings = () => {
                 }}
               >
                 {fi.mode === 'targetFps'
-                  ? '实际倍率随片源帧率自动调整；输出帧率不会超过显示器刷新率。'
-                  : '输出帧率 = 片源帧率 × 倍率，且不会超过显示器刷新率。'}
-                {fi.resolution === '1080p' &&
-                  ' 1080p 下补帧开销约为 720p 的 2 倍，倍率上限自动压到 4×。'}
+                  ? '按目标帧率安排补帧，片源已达目标时不补帧。实际输出受处理分辨率、GPU 性能和刷新率限制。'
+                  : '倍率为请求值，实际输出受分辨率、显卡性能和刷新率限制。'}
+                {' 分辨率仅限制补帧，不放大片源。'}
+                {fi.resolution === '1080p' && ' 1080p（1920×1080）最高 4×。'}
+                {fi.resolution === '2k' &&
+                  ' 2K（2560×1440）最高 2×；1080p 片源仍按 1080p 处理。'}
               </Typography>
             </>
           )}
@@ -607,6 +595,9 @@ export const UpscaleSettings = () => {
               }}
             >
               {interpolationCaption}
+              {interpolationStatus === 'active' &&
+                upscaleStats?.interpolation &&
+                ` · ${upscaleStats.interpolation.width}×${upscaleStats.interpolation.height} · 当前上限 ${upscaleStats.interpolation.ceiling}×`}
             </Typography>
           )}
 

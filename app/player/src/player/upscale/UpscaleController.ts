@@ -6,6 +6,7 @@ import {
   resolveEffectChain,
   waitForVideoReady,
 } from '@danmaku-anywhere/upscale-engine'
+import type { UpscaleStats } from '@/store/playerStore'
 import {
   MODE_ID_TO_BASE_MODE,
   type TargetResolution,
@@ -23,15 +24,7 @@ export type UpscaleStatus = 'idle' | 'initializing' | 'active' | 'error'
 export type InterpolationStatus = 'off' | 'active' | 'fallback'
 
 /** Per-report HUD numbers derived from the engine's diagnostics summary. */
-export interface UpscaleStatsReport {
-  /** True on-screen frame rate: source frames + interpolated sub-frames. */
-  fps: number
-  /** Source-video rate on its own (what the file carries). */
-  sourceFps: number
-  cpuFrameMs: number
-  /** interpolation-generated frames per second (0 when off). */
-  generatedFps: number
-}
+export type UpscaleStatsReport = UpscaleStats
 
 export interface UpscaleControllerCallbacks {
   onStatus?: (status: UpscaleStatus, error?: string | null) => void
@@ -137,6 +130,7 @@ export class UpscaleController {
    * installed and takes the in-place update path instead of a second create.
    */
   private serial: Promise<void> = Promise.resolve()
+  private lifecycle = 0
   /** current A/B split ratio, null = compare off. */
   private compareRatio: number | null = null
 
@@ -229,17 +223,24 @@ export class UpscaleController {
 
   /** Translate the engine's diagnostics summary into HUD numbers. */
   private reportStats(summary: {
+    elapsedMs: number
     presentedFrames: number
     presentedGeneratedFrames: number
     averageCpuFrameMs: number
   }): void {
+    const fi = this.renderer?.getInterpolationStats()
+    if (fi)
+      this.callbacks.onInterpolationStatus?.(fi.targetMet ? 'off' : 'active')
     const rate = computeOutputRate({
       presentedFrames: summary.presentedFrames,
       presentedGeneratedFrames: summary.presentedGeneratedFrames,
-      seconds: DIAGNOSTICS_INTERVAL_MS / 1000,
+      seconds: summary.elapsedMs / 1000,
     })
     this.callbacks.onStats?.({
       ...rate,
+      interpolation: fi
+        ? { ...fi.content, ceiling: fi.factorCeiling }
+        : undefined,
       cpuFrameMs: summary.averageCpuFrameMs,
     })
   }
@@ -253,7 +254,7 @@ export class UpscaleController {
       'data-danmaku-anywhere-frame-interpolation'
     )
     this.callbacks.onInterpolationStatus?.(
-      attr === 'fallback' ? 'fallback' : 'active'
+      attr === 'active' ? 'active' : 'fallback'
     )
   }
 
@@ -267,6 +268,9 @@ export class UpscaleController {
       return
     }
     if (!this.supported()) {
+      this.callbacks.onInterpolationStatus?.(
+        settings.frameInterpolation.enabled ? 'fallback' : 'off'
+      )
       this.callbacks.onStatus?.('error', 'WebGPU is not available')
       return
     }
@@ -274,8 +278,10 @@ export class UpscaleController {
     // Renderer.create() concurrently on the same canvas (see `serial`). When
     // the previous call was an enable, this.renderer is installed by the time
     // we run and we take the in-place update path instead of a second create.
+    const lifecycle = this.lifecycle
     const run = this.serial.then(async () => {
-      if (this.destroyed || !settings.enabled) return
+      if (this.destroyed || lifecycle !== this.lifecycle || !settings.enabled)
+        return
       if (this.renderer) await this.update(settings)
       else await this.enable(settings)
     })
@@ -332,8 +338,8 @@ export class UpscaleController {
             // A late error from a renderer that has already been replaced must
             // not disable the live one.
             if (this.renderer !== renderer) return
-            this.callbacks.onStatus?.('error', error.message)
             this.disable()
+            this.callbacks.onStatus?.('error', error.message)
           },
         })
 
@@ -374,6 +380,7 @@ export class UpscaleController {
       const message = error instanceof Error ? error.message : String(error)
       this.callbacks.onStatus?.('error', message)
       this.teardown()
+      this.callbacks.onInterpolationStatus?.('off')
     }
   }
 
@@ -415,6 +422,7 @@ export class UpscaleController {
 
   /** Turn upscaling off but keep the controller reusable. */
   disable(): void {
+    this.lifecycle++
     this.epoch++
     this.teardown()
     this.callbacks.onStatus?.('idle')
@@ -423,8 +431,10 @@ export class UpscaleController {
 
   /** Drop the renderer so the next apply() rebuilds against fresh media. */
   reset(): void {
+    this.lifecycle++
     this.epoch++
     this.teardown()
+    this.callbacks.onInterpolationStatus?.('off')
   }
 
   destroy(): void {

@@ -63,7 +63,7 @@ const REPEAT_MAX_DIFFERENCE = 8
 /** Mean per-channel difference above which the pair is a cut between shots. */
 const SCENE_CUT_MEAN_DIFFERENCE = 32
 
-const blitShader = `
+const blitShader = (content: Dimensions) => `
 struct VertexOutput {
   @builtin(position) position: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -92,7 +92,9 @@ fn vertexMain(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 
 @fragment
 fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
-  return textureSampleLevel(sourceTexture, sourceSampler, input.uv, 0.0);
+  // Fill the model's alignment border by extending the last texel, not by stretching the picture.
+  let uv = input.position.xy / vec2<f32>(${content.width}.0, ${content.height}.0);
+  return textureSampleLevel(sourceTexture, sourceSampler, uv, 0.0);
 }
 `
 
@@ -140,6 +142,8 @@ export interface FrameCaptureTiming {
  * scheduler gave up on work the GPU could still do".
  */
 export interface FrameInterpolationStats {
+  content: Dimensions
+  targetMet: boolean
   /** Pairs that produced at least one generated frame. */
   produced: number
   /** Generated frames enqueued for display. */
@@ -212,39 +216,34 @@ interface FramegenRuntimeModule {
   ): Promise<FramegenRuntime>
 }
 
-const alignDown = (value: number) =>
-  Math.max(ALIGNMENT, Math.floor(value / ALIGNMENT) * ALIGNMENT)
+export function interpolationContent(
+  source: Dimensions,
+  resolution: FrameInterpolationResolution,
+  maxTextureDimension = Number.POSITIVE_INFINITY
+): Dimensions {
+  const maximumHeight =
+    { '480p': 480, '720p': 720, '1080p': 1080, '2k': 1440 }[resolution] ?? 720
+  const limit = Math.floor(maxTextureDimension / ALIGNMENT) * ALIGNMENT
+  const scale = Math.min(
+    1,
+    maximumHeight / Math.max(1, source.height),
+    limit / Math.max(1, source.width),
+    limit / Math.max(1, source.height)
+  )
+  return {
+    width: Math.max(1, Math.round(source.width * scale)),
+    height: Math.max(1, Math.round(source.height * scale)),
+  }
+}
 
 export function calculateInterpolationDimensions(
   source: Dimensions,
   resolution: FrameInterpolationResolution,
   maxTextureDimension = Number.POSITIVE_INFINITY
 ): Dimensions {
-  const maximumHeight =
-    resolution === '1080p' ? 1080 : resolution === '720p' ? 720 : 480
-  const scale = Math.min(
-    1,
-    maximumHeight / Math.max(1, source.height),
-    maxTextureDimension / Math.max(1, source.width),
-    maxTextureDimension / Math.max(1, source.height)
-  )
-  const fittedWidth = Math.max(1, source.width * scale)
-  const fittedHeight = Math.max(1, source.height * scale)
-  const height = alignDown(fittedHeight)
-
-  // Both sides must land on the model's 16-pixel grid, so flooring each one
-  // independently can skew the aspect ratio by >2% (640x360 -> 640x352), which
-  // then shows up as a squashed picture once Anime4K scales back out. Choose
-  // the aligned width that best preserves the source aspect instead.
-  const aspect = fittedWidth / fittedHeight
-  const lower = alignDown(height * aspect)
-  const upper = lower + ALIGNMENT
-  const aspectError = (candidate: number) =>
-    Math.abs(candidate / height - aspect)
-  const preferUpper =
-    upper <= maxTextureDimension && aspectError(upper) < aspectError(lower)
-
-  return { width: preferUpper ? upper : lower, height }
+  const content = interpolationContent(source, resolution, maxTextureDimension)
+  const pad = (n: number) => Math.ceil(n / ALIGNMENT) * ALIGNMENT
+  return { width: pad(content.width), height: pad(content.height) }
 }
 
 /**
@@ -329,7 +328,7 @@ export function computeMaxInterpolationFactor(
 /**
  * The factor to apply to a specific source pair. Explicit multiplier wins;
  * otherwise it is derived from the target fps and the live source fps, so 24fps
- * and 30fps sources both approach the target. Always in [2, maxFactor].
+ * and 30fps sources both approach the target. One means source-only.
  */
 export function resolveInterpolationFactor(
   options: InterpolationFactorOptions,
@@ -341,7 +340,7 @@ export function resolveInterpolationFactor(
     return Math.max(2, Math.min(cap, Math.floor(options.multiplier)))
   }
   if (options.targetFps && sourceFps > 0) {
-    return Math.max(2, Math.min(cap, Math.round(options.targetFps / sourceFps)))
+    return Math.max(1, Math.min(cap, Math.ceil(options.targetFps / sourceFps)))
   }
   return 2
 }
@@ -435,9 +434,29 @@ export function updateInterpolationOverload(
 }
 
 export function shouldInterpolateInterval(intervalMs: number): boolean {
-  // The first release targets 24/25/30 fps video. At >=45 fps a 2x stream
-  // cannot be displayed on the common 60 Hz path and only adds GPU pressure.
-  return intervalMs >= 22 && intervalMs <= 100
+  // High refresh displays can present e.g. 60 -> 120. The adaptive ceiling
+  // still applies to every pair, including explicit multiplier requests.
+  return intervalMs >= 8 && intervalMs <= 100
+}
+
+export function targetFramePlan(
+  previous: number,
+  current: number,
+  fps: number,
+  cap: number
+) {
+  const start = previous * fps
+  const end = current * fps
+  const count = Math.round(end) - Math.round(start)
+  if (end - start <= 1.0001) return { factor: 1, offset: 0 }
+  if (end - start > cap + 0.00001) return { factor: cap, offset: 0 }
+  return {
+    factor: Math.max(1, count),
+    offset: ((Math.round(end) - end) * 1000) / fps,
+    // Framegen's t is relative to original media times, not snapped presentation times.
+    phase: Math.round(start) - start,
+    span: end - start,
+  }
 }
 
 /**
@@ -507,6 +526,7 @@ export function isMediaTimelineDiscontinuity(options: {
 
 export class FrameInterpolator {
   public readonly dimensions: Dimensions
+  public readonly content: Dimensions
 
   private static runtimeModulePromise: Promise<FramegenRuntimeModule> | null =
     null
@@ -527,9 +547,10 @@ export class FrameInterpolator {
   private readonly midTextures: GPUTexture[]
   private readonly retainCounts = new Map<GPUTexture, number>()
   private readonly queue: QueuedFrame[] = []
-  private readonly captureTexture: GPUTexture
+  private readonly nativeTextures: GPUTexture[] = []
   private readonly capturePipeline: GPURenderPipeline
-  private readonly captureBindGroup: GPUBindGroup
+  private readonly captureSampler: GPUSampler
+  private readonly captureGroups = new WeakMap<GPUTexture, GPUBindGroup>()
   private readonly classifyContext: CanvasRenderingContext2D
 
   private lastTexture: GPUTexture | null = null
@@ -540,6 +561,7 @@ export class FrameInterpolator {
   /** 160x90 RGBA of the previous captured frame, for the repeat test. */
   private lastThumbnailData: Uint8ClampedArray | null = null
   private intervalMs = 1000 / 30
+  private extraLeadMs = 0
   private sourceIndex = 0
   private midIndex = 0
   private pairTail: Promise<void> = Promise.resolve()
@@ -587,9 +609,13 @@ export class FrameInterpolator {
     this.video = createOptions.video
     this.runtime = runtime
     this.dimensions = dimensions
+    this.content = interpolationContent(
+      { width: this.video.videoWidth, height: this.video.videoHeight },
+      createOptions.options.resolution,
+      createOptions.maxTextureDimension
+    )
     this.onWarning = createOptions.onWarning
     this.onFrameGenerated = createOptions.onFrameGenerated
-    this.video.addEventListener('seeking', this.handleSeeking)
 
     this.factorOptions = {
       multiplier: createOptions.options.multiplier,
@@ -604,38 +630,33 @@ export class FrameInterpolator {
     )
     this.overload = createInterpolationOverloadState(this.maxFactor)
 
-    this.sourceTextures = Array.from({ length: SOURCE_POOL_SIZE }, (_, index) =>
-      this.createFrameTexture(
-        `danmaku-anywhere-framegen-source-${index}`,
-        false
-      )
+    const highRes = dimensions.width * dimensions.height > 1920 * 1088
+    this.sourceTextures = Array.from(
+      { length: highRes ? 5 : SOURCE_POOL_SIZE },
+      (_, index) =>
+        this.createFrameTexture(
+          `danmaku-anywhere-framegen-source-${index}`,
+          false
+        )
     )
     // Each source pair may enqueue up to (maxFactor - 1) generated frames, and a
     // couple of pairs can be in flight, so scale the pool with the factor —
     // bounded, because the whole pool is allocated eagerly.
     const midPoolSize = Math.min(
-      MAX_MID_POOL_SIZE,
+      highRes ? 3 : MAX_MID_POOL_SIZE,
       Math.max(4, (this.maxFactor - 1) * 3 + 2)
     )
     this.midTextures = Array.from({ length: midPoolSize }, (_, index) =>
       this.createFrameTexture(`danmaku-anywhere-framegen-mid-${index}`, true)
     )
 
-    this.captureTexture = this.device.createTexture({
-      label: 'danmaku-anywhere-framegen-capture',
-      size: [this.video.videoWidth, this.video.videoHeight, 1],
-      format: 'rgba8unorm',
-      usage:
-        GPUTextureUsage.COPY_DST |
-        GPUTextureUsage.TEXTURE_BINDING |
-        GPUTextureUsage.RENDER_ATTACHMENT,
-    })
-
-    const captureSampler = this.device.createSampler({
+    this.captureSampler = this.device.createSampler({
       magFilter: 'linear',
       minFilter: 'linear',
     })
-    const captureModule = this.device.createShaderModule({ code: blitShader })
+    const captureModule = this.device.createShaderModule({
+      code: blitShader(this.content),
+    })
     this.capturePipeline = this.device.createRenderPipeline({
       layout: 'auto',
       vertex: { module: captureModule, entryPoint: 'vertexMain' },
@@ -645,13 +666,6 @@ export class FrameInterpolator {
         targets: [{ format: 'rgba8unorm' }],
       },
       primitive: { topology: 'triangle-list' },
-    })
-    this.captureBindGroup = this.device.createBindGroup({
-      layout: this.capturePipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: this.captureTexture.createView() },
-        { binding: 1, resource: captureSampler },
-      ],
     })
 
     // The repeat test runs on the CPU. Doing it on the GPU meant a mapAsync
@@ -666,6 +680,7 @@ export class FrameInterpolator {
       throw new Error('Failed to create a 2D context for the repeat test')
     }
     this.classifyContext = context
+    this.video.addEventListener('seeking', this.handleSeeking)
   }
 
   public static async create(
@@ -675,7 +690,7 @@ export class FrameInterpolator {
       throw new Error('Frame interpolation requires WebGPU shader-f16 support')
     }
 
-    // Validate the source rather than the aligned result: alignDown() floors at
+    // Validate the source rather than the aligned result: padding rounds up to
     // ALIGNMENT, so a check on the returned dimensions can never fail. A video
     // whose metadata has not arrived yet reports 0x0, which would otherwise
     // build a zero-sized capture texture and emit validation errors for every
@@ -707,33 +722,41 @@ export class FrameInterpolator {
       ) as Promise<FramegenRuntimeModule>),
       FrameInterpolator.loadWeights(options.options),
     ])
-    const runtime = await runtimeModule.createRT(options.device, {
-      w: dimensions.width,
-      h: dimensions.height,
-      weightsBin: weights.bin,
-      weightsManifest: weights.manifest,
-      textureInput: true,
-      textureOutput: true,
-      staticGuard: true,
-      sparseRefine: true,
-    })
-    // The texture pools are the largest allocation the engine makes. Without an
-    // error scope an exhausted GPU reports out-of-memory asynchronously, so
-    // create() would resolve and the renderer would mark interpolation active
-    // over a broken pool instead of falling back to Anime4K only.
+    // Large inference buffers can exceed device limits before we even allocate
+    // the texture pool. Catch both asynchronous GPU errors and JS exceptions.
     options.device.pushErrorScope('out-of-memory')
+    options.device.pushErrorScope('validation')
+    let runtime: FramegenRuntime | undefined
     let interpolator: FrameInterpolator
     try {
+      runtime = await runtimeModule.createRT(options.device, {
+        w: dimensions.width,
+        h: dimensions.height,
+        weightsBin: weights.bin,
+        weightsManifest: weights.manifest,
+        textureInput: true,
+        textureOutput: true,
+        staticGuard: true,
+        sparseRefine: true,
+      })
       interpolator = new FrameInterpolator(options, runtime, dimensions)
     } catch (error) {
-      await options.device.popErrorScope()
+      await Promise.all([
+        options.device.popErrorScope(),
+        options.device.popErrorScope(),
+      ])
+      runtime?.destroy()
       throw error
     }
-    const outOfMemory = await options.device.popErrorScope()
-    if (outOfMemory) {
+    const [validation, outOfMemory] = await Promise.all([
+      options.device.popErrorScope(),
+      options.device.popErrorScope(),
+    ])
+    const gpuError = validation ?? outOfMemory
+    if (gpuError) {
       interpolator.destroy()
       throw new Error(
-        `Frame interpolation ran out of GPU memory: ${outOfMemory.message}`
+        `Frame interpolation initialization failed: ${gpuError.message}`
       )
     }
     return interpolator
@@ -778,7 +801,7 @@ export class FrameInterpolator {
       usage:
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.RENDER_ATTACHMENT |
-        (storage ? GPUTextureUsage.STORAGE_BINDING : 0),
+        (storage ? GPUTextureUsage.STORAGE_BINDING : GPUTextureUsage.COPY_DST),
     })
   }
 
@@ -848,18 +871,52 @@ export class FrameInterpolator {
     if (this.lastTexture) this.release(this.lastTexture)
     this.lastTexture = null
     this.lastDisplayAt = 0
+    this.extraLeadMs = 0
     this.lastMediaTime = null
     this.lastExpectedDisplayTime = null
     this.lastPresentedFrames = null
     this.lastThumbnailData = null
   }
 
-  private capture(texture: GPUTexture): void {
+  // Queue native originals independently of the aligned / reduced Framegen
+  // tensors. Allocate only as many snapshots as the presentation delay needs.
+  private nativeSnapshot(input: GPUTexture): GPUTexture | null {
+    const { videoWidth, videoHeight } = this.video
+    if (input.width === videoWidth && input.height === videoHeight) return input
+    const free = this.nativeTextures.find((t) => !this.retainCounts.has(t))
+    if (free) return free
+    if (this.nativeTextures.length >= 4) return null
+    const texture = this.device.createTexture({
+      label: 'danmaku-anywhere-framegen-native',
+      size: [videoWidth, videoHeight, 1],
+      format: 'rgba8unorm',
+      usage:
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.RENDER_ATTACHMENT,
+    })
+    this.nativeTextures.push(texture)
+    return texture
+  }
+
+  private capture(texture: GPUTexture, native: GPUTexture): void {
     this.device.queue.copyExternalImageToTexture(
       { source: this.video },
-      { texture: this.captureTexture },
+      { texture: native },
       [this.video.videoWidth, this.video.videoHeight]
     )
+    if (native === texture) return
+    let group = this.captureGroups.get(native)
+    if (!group) {
+      group = this.device.createBindGroup({
+        layout: this.capturePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: native.createView() },
+          { binding: 1, resource: this.captureSampler },
+        ],
+      })
+      this.captureGroups.set(native, group)
+    }
     const encoder = this.device.createCommandEncoder()
     const pass = encoder.beginRenderPass({
       colorAttachments: [
@@ -872,7 +929,7 @@ export class FrameInterpolator {
       ],
     })
     pass.setPipeline(this.capturePipeline)
-    pass.setBindGroup(0, this.captureBindGroup)
+    pass.setBindGroup(0, group)
     pass.draw(3)
     pass.end()
     this.device.queue.submit([encoder.finish()])
@@ -890,7 +947,7 @@ export class FrameInterpolator {
     }
 
     const mediaTime = timing.mediaTime ?? this.video.currentTime
-    const previousMediaTime = this.lastMediaTime
+    let previousMediaTime = this.lastMediaTime
     if (
       isMediaTimelineDiscontinuity({
         previousMediaTime,
@@ -905,6 +962,7 @@ export class FrameInterpolator {
         timing.presentedFrames < this.lastPresentedFrames)
     ) {
       this.resetTimeline()
+      previousMediaTime = null
     }
     this.lastMediaTime = mediaTime
     this.lastExpectedDisplayTime = timing.expectedDisplayTime ?? null
@@ -916,7 +974,8 @@ export class FrameInterpolator {
       this.sourceTextures,
       'sourceIndex'
     )
-    if (!currentTexture) {
+    const native = currentTexture && this.nativeSnapshot(currentTexture)
+    if (!currentTexture || !native) {
       // Saturation pins the real frames too, and in this mode the interpolator
       // queue is the renderer's only input — doing nothing here freezes the
       // canvas on the last processed frame while playback continues. Invalidate
@@ -943,7 +1002,7 @@ export class FrameInterpolator {
     // Thumbnail first: both this and the texture copy below snapshot the frame
     // the video element is showing right now, so they must be issued together.
     const thumbnail = this.createThumbnail()
-    this.capture(currentTexture)
+    this.capture(currentTexture, native)
 
     // Derive the source cadence from media time rather than from
     // `expectedDisplayTime`. The compositor's expected display time jitters by
@@ -966,14 +1025,32 @@ export class FrameInterpolator {
     const expectedFactor = Math.min(
       resolveInterpolationFactor(
         this.factorOptions,
-        1000 / this.intervalMs,
+        1000 / (this.intervalMs * playbackRate),
         this.maxFactor
       ),
       this.overload.factorCeiling
     )
+    const target = this.factorOptions.targetFps
+    const plan =
+      target &&
+      (this.factorOptions.multiplier ?? 0) < 2 &&
+      previousMediaTime !== null
+        ? targetFramePlan(
+            previousMediaTime,
+            mediaTime,
+            target,
+            this.overload.factorCeiling
+          )
+        : { factor: expectedFactor, offset: 0 }
     const currentDisplayAt =
-      cadenceAt + calculateFrameProcessingDelay(this.intervalMs, expectedFactor)
-    const queued = this.enqueue(currentTexture, currentDisplayAt, false)
+      cadenceAt +
+      Math.min(
+        MAX_PROCESSING_DELAY_MS,
+        calculateFrameProcessingDelay(this.intervalMs, expectedFactor) +
+          this.extraLeadMs
+      ) +
+      plan.offset / playbackRate
+    const queued = this.enqueue(native, currentDisplayAt, false)
 
     const previousTexture = this.lastTexture
     const previousDisplayAt = this.lastDisplayAt
@@ -993,7 +1070,8 @@ export class FrameInterpolator {
             currentDisplayAt,
             capturedAt,
             thumbnail,
-            queued
+            queued,
+            plan
           )
         )
         .catch((error) => {
@@ -1039,8 +1117,10 @@ export class FrameInterpolator {
     currentDisplayAt: number,
     capturedAt: number,
     thumbnail: Promise<ImageBitmap | null>,
-    queued: QueuedFrame
+    queued: QueuedFrame,
+    plan: ReturnType<typeof targetFramePlan>
   ): Promise<void> {
+    const { factor } = plan
     const startedAt = performance.now()
     this.tally.queueWaitTotal += startedAt - capturedAt
     this.tally.queueWaitSamples += 1
@@ -1082,7 +1162,7 @@ export class FrameInterpolator {
         this.tally.bypassed += 1
         return
       }
-      if (!shouldInterpolateInterval(this.intervalMs)) {
+      if (factor <= 1 || !shouldInterpolateInterval(this.intervalMs)) {
         this.tally.cadence += 1
         return
       }
@@ -1091,24 +1171,14 @@ export class FrameInterpolator {
       // creates an unbounded pair backlog where every result arrives too late,
       // so interpolation can never catch up to live playback. Timed here, after
       // the thumbnail await, because that is the point of no return.
-      if ((previousDisplayAt + currentDisplayAt) / 2 <= performance.now() + 4) {
+      // Even if the midpoint is late, a later 3x/4x subframe may still fit.
+      const lastSlot =
+        currentDisplayAt - (currentDisplayAt - previousDisplayAt) / factor
+      if (lastSlot <= performance.now() + 4) {
         this.tally.late += 1
         this.recordPairOutcome('late')
         return
       }
-
-      // Choose how many frames to synthesize for this pair. Explicit multiplier
-      // is constant; a target-fps request adapts to the live source cadence.
-      // The adaptive ceiling can lower it below the request under load.
-      const sourceFps = this.intervalMs > 0 ? 1000 / this.intervalMs : 0
-      const factor = Math.min(
-        resolveInterpolationFactor(
-          this.factorOptions,
-          sourceFps,
-          this.maxFactor
-        ),
-        this.overload.factorCeiling
-      )
 
       // Acquire a mid texture and compute the display time for each sub-frame at
       // t = k/factor. Skip sub-frames that are already stale.
@@ -1121,9 +1191,10 @@ export class FrameInterpolator {
       const generated: { texture: GPUTexture; t: number; displayAt: number }[] =
         []
       for (let k = 1; k < factor; k++) {
-        const t = k / factor
+        const fraction = k / factor
+        const t = plan.span ? (k + plan.phase) / plan.span : fraction
         const subDisplayAt =
-          previousDisplayAt + (currentDisplayAt - previousDisplayAt) * t
+          previousDisplayAt + (currentDisplayAt - previousDisplayAt) * fraction
         if (subDisplayAt <= now + 4) continue
         const texture = this.acquireTexture(this.midTextures, 'midIndex')
         if (!texture) break // pool exhausted — present what we have
@@ -1206,6 +1277,13 @@ export class FrameInterpolator {
    */
   private recordPairOutcome(outcome: InterpolationPairOutcome): void {
     const previous = this.overload
+    // Give expensive captures a little more classification time before
+    // dropping the factor. Retire the margin gradually when the queue clears.
+    if (outcome === 'late') {
+      this.extraLeadMs = Math.min(12, this.extraLeadMs + 4)
+    } else {
+      this.extraLeadMs = Math.max(0, this.extraLeadMs - 0.125)
+    }
     this.overload = updateInterpolationOverload(
       previous,
       outcome,
@@ -1227,6 +1305,14 @@ export class FrameInterpolator {
       samples > 0 ? total / samples : 0
     return {
       produced: t.produced,
+      content: this.content,
+      targetMet:
+        !!this.factorOptions.targetFps &&
+        (this.factorOptions.multiplier ?? 0) < 2 &&
+        this.intervalMs *
+          (Math.abs(this.video.playbackRate) || 1) *
+          this.factorOptions.targetFps <=
+          1000.1,
       generatedFrames: t.enqueued,
       duplicate: t.duplicate,
       elided: t.elided,
@@ -1300,6 +1386,6 @@ export class FrameInterpolator {
     }
     for (const texture of this.sourceTextures) texture.destroy()
     for (const texture of this.midTextures) texture.destroy()
-    this.captureTexture.destroy()
+    for (const texture of this.nativeTextures) texture.destroy()
   }
 }

@@ -133,6 +133,7 @@ export interface RendererDiagnosticsOptions {
 }
 
 export interface RendererDiagnosticsSummary {
+  elapsedMs: number
   mode: RendererDiagnosticMode
   inputTextureFormat: 'rgba16float' | 'rgba8unorm'
   presentationMode: RendererPresentationMode
@@ -424,6 +425,8 @@ export class Renderer {
 
       // 启动渲染循环，尝试渲染第一帧并启动持续渲染
       this.attachVideoListeners()
+      // Adapter negotiation and model compilation are not playback time.
+      this.resetDiagnosticsWindow()
       this.renderFirstFrameAndStartLoop()
     } catch (error) {
       if (error instanceof RendererInitializationError) {
@@ -497,6 +500,7 @@ export class Renderer {
     this.frameInterpolator?.destroy()
     this.frameInterpolator = undefined
     delete this.canvas.dataset.danmakuAnywhereFrameInterpolationGenerated
+    delete this.canvas.dataset.danmakuAnywhereFrameInterpolationSize
     if (!this.frameInterpolation?.enabled) {
       delete this.canvas.dataset.danmakuAnywhereFrameInterpolation
       return
@@ -530,6 +534,8 @@ export class Renderer {
             String(count)
         },
       })
+      const { width, height } = this.frameInterpolator.content
+      this.canvas.dataset.danmakuAnywhereFrameInterpolationSize = `${width}x${height}`
       console.log(
         `[DanmakuAnywhere][Framegen] interpolation ready at ${this.frameInterpolator.dimensions.width}x${this.frameInterpolator.dimensions.height}.`
       )
@@ -586,10 +592,8 @@ export class Renderer {
       width: this.video.videoWidth,
       height: this.video.videoHeight,
     }
-    const inputDimensions = this.frameInterpolator?.dimensions ?? {
-      width: this.video.videoWidth,
-      height: this.video.videoHeight,
-    }
+    // Only Framegen runs at the FI limit. The enhancement chain must see native originals.
+    const inputDimensions = this.sourceDimensions
     this.videoFrameTexture = this.device.createTexture({
       size: [inputDimensions.width, inputDimensions.height, 1],
       format: this.diagnostics.inputTextureFormat,
@@ -1057,6 +1061,7 @@ export class Renderer {
     this.interpolationInputSampler = undefined
     this.interpolationInputBindGroups = new WeakMap()
     if (!this.frameInterpolator) return
+    const { content, dimensions } = this.frameInterpolator
 
     const module = this.device.createShaderModule({
       code: `
@@ -1088,7 +1093,12 @@ fn vertexMain(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 
 @fragment
 fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
-  return textureSampleLevel(inputTexture, inputSampler, input.uv, 0.0);
+  // Only the generated textures carry model padding. Native snapshots are unpadded.
+  let size = textureDimensions(inputTexture);
+  let padded = all(size == vec2<u32>(${dimensions.width}u, ${dimensions.height}u));
+  let valid = vec2<f32>(${content.width}.0, ${content.height}.0);
+  let cropped = min(input.uv * valid, valid - vec2<f32>(0.5)) / vec2<f32>(size);
+  return textureSampleLevel(inputTexture, inputSampler, select(input.uv, cropped, padded), 0.0);
 }
 `,
     })
@@ -1402,6 +1412,7 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
     const callbackIntervals = Math.max(1, frames - 1)
     const quality = this.video.getVideoPlaybackQuality?.()
     this.onDiagnostics?.({
+      elapsedMs: performance.now() - this.diagnosticsWindowStartedAt,
       mode: this.diagnostics.mode,
       inputTextureFormat: this.diagnostics.inputTextureFormat,
       presentationMode: this.presentationMode,
@@ -1429,7 +1440,13 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
       videoDroppedFrames: quality?.droppedVideoFrames ?? 0,
       videoTotalFrames: quality?.totalVideoFrames ?? 0,
     })
+    this.resetDiagnosticsWindow()
+  }
+
+  private resetDiagnosticsWindow(): void {
     this.diagnosticsWindowStartedAt = performance.now()
+    this.diagnosticsLastCallbackAt = null
+    this.diagnosticsLastPresentedFrames = null
     this.diagnosticsFrames = 0
     this.diagnosticsPresentedFrames = 0
     this.diagnosticsPresentedGeneratedFrames = 0
@@ -1890,15 +1907,7 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
           width: this.video.videoWidth,
           height: this.video.videoHeight,
         }
-        // 显式重新加宽：TS 会把上面的 `= undefined` 一路窄化下来，看不见
-        // initializeFrameInterpolator() 内部对该字段的重新赋值。
-        const activeInterpolator = this.frameInterpolator as
-          | FrameInterpolator
-          | undefined
-        const processingDimensions = activeInterpolator?.dimensions ?? {
-          width: this.video.videoWidth,
-          height: this.video.videoHeight,
-        }
+        const processingDimensions = this.sourceDimensions
         const key = `${processingDimensions.width}x${processingDimensions.height}`
         const cached = this.pipelineCache.get(key)
         if (cached) {
@@ -1972,8 +1981,9 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
         this.requestedTargetDimensions.width !== targetDimensions.width ||
         this.requestedTargetDimensions.height !== targetDimensions.height
       const interpolationChanged =
+        (frameInterpolation?.enabled && !this.frameInterpolator) ||
         JSON.stringify(this.frameInterpolation) !==
-        JSON.stringify(frameInterpolation)
+          JSON.stringify(frameInterpolation)
 
       if (!effectsChanged && !dimensionsChanged && !interpolationChanged) {
         console.log(
@@ -1982,6 +1992,10 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
         return
       }
 
+      const previousEffects = this.effects
+      const previousTarget = this.targetDimensions
+      const previousRequested = this.requestedTargetDimensions
+      const previousInterpolation = this.frameInterpolation
       if (dimensionsChanged) {
         console.log(
           `[Anime4KWebExt] Updating target dimensions to ${targetDimensions.width}x${targetDimensions.height}.`
@@ -2006,18 +2020,24 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
           this.frameInterpolation = frameInterpolation
           this.frameInterpolator?.destroy()
           this.frameInterpolator = undefined
-          this.clearPipelineCache()
           try {
             await this.device.queue.onSubmittedWorkDone()
           } catch {
             // Device loss is handled by the existing recovery path.
           }
           if (this.destroyed) return
-          this.hasProcessedFrame = false
-          // 旧链留到新链就绪后再销毁（见 catch 分支的回滚）
-          if (previousSet) this.pipelines = []
           await this.initializeFrameInterpolator()
           if (this.destroyed) return
+          this.resetDiagnosticsWindow()
+          // The input chain stays native across all FI tiers, including disabled.
+          // Keep the last picture and compiled Anime4K pipelines on FI-only changes.
+          if (previousSet && !effectsChanged && !dimensionsChanged) {
+            this.createInterpolationInputPipeline()
+            return
+          }
+          this.clearPipelineCache()
+          this.hasProcessedFrame = false
+          if (previousSet) this.pipelines = []
           this.createResources()
           await this.buildPipelines()
           if (this.destroyed) return
@@ -2043,6 +2063,24 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
         this.createRenderBindGroup()
         console.log('[Anime4KWebExt] Renderer configuration updated.')
       } catch (error) {
+        this.effects = previousEffects
+        this.targetDimensions = previousTarget
+        this.requestedTargetDimensions = previousRequested
+        if (this.canvas.width !== previousTarget.width)
+          this.canvas.width = previousTarget.width
+        if (this.canvas.height !== previousTarget.height)
+          this.canvas.height = previousTarget.height
+        if (interpolationChanged) {
+          this.frameInterpolation = previousInterpolation
+          this.frameInterpolator?.destroy()
+          this.frameInterpolator = undefined
+          if (previousInterpolation?.enabled) {
+            this.canvas.dataset.danmakuAnywhereFrameInterpolation = 'fallback'
+            this.onFrameInterpolationFallback?.(error)
+          } else {
+            delete this.canvas.dataset.danmakuAnywhereFrameInterpolation
+          }
+        }
         this.restorePipelineSet(
           previousSet,
           previousDimensions,

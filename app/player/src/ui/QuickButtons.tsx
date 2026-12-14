@@ -9,6 +9,7 @@ import { usePlayerStore } from '@/store/playerStore'
 import {
   DEFAULT_DANMAKU,
   DEFAULT_SUBTITLE,
+  INTERPOLATION_RESOLUTIONS,
   type InterpolationMultiplier,
 } from '@/store/settings'
 import { aiGenLabel } from '@/subtitle/generate'
@@ -274,6 +275,9 @@ export const UpscaleQuickButton = () => {
   const upscaleStatus = usePlayerStore((s) => s.upscaleStatus)
   const upscaleError = usePlayerStore((s) => s.upscaleError)
   const interpolationStatus = usePlayerStore((s) => s.interpolationStatus)
+  const fiCeiling = usePlayerStore(
+    (s) => s.upscaleStats?.interpolation?.ceiling
+  )
   const compareRatio = usePlayerStore((s) => s.compareRatio)
   const isHdr = usePlayerStore((s) => s.isHdr)
   const showPerformanceHud = usePlayerStore(
@@ -285,14 +289,18 @@ export const UpscaleQuickButton = () => {
   const fi = upscale.frameInterpolation
 
   const running = upscaleStatus === 'active'
+  const fiLabel =
+    fi.mode === 'multiplier'
+      ? `${Math.min(fi.multiplier, fiCeiling ?? fi.multiplier)}×`
+      : `目标 ${fi.targetFps}`
   const status = !upscale.enabled
     ? '关'
     : upscaleStatus === 'initializing'
       ? '启动中'
       : upscaleStatus === 'error'
         ? '出错'
-        : fi.enabled
-          ? `${SCALE_LABEL[upscale.targetResolution]} · 补帧 ${fi.mode === 'multiplier' ? `${fi.multiplier}×` : fi.targetFps}`
+        : fi.enabled && interpolationStatus === 'active'
+          ? `${SCALE_LABEL[upscale.targetResolution]} · 补帧 ${fiLabel}`
           : SCALE_LABEL[upscale.targetResolution]
 
   return (
@@ -361,6 +369,17 @@ export const UpscaleQuickButton = () => {
               label="补帧"
             />
           </QuickRow>
+          {fi.enabled && (
+            <InkToggleGroup
+              options={INTERPOLATION_RESOLUTIONS}
+              value={fi.resolution}
+              onChange={(resolution) =>
+                update({ frameInterpolation: { resolution } })
+              }
+              columns={4}
+              disabled={!upscale.enabled}
+            />
+          )}
           {fi.enabled && fi.mode === 'multiplier' && (
             <InkToggleGroup
               options={MULTIPLIERS}

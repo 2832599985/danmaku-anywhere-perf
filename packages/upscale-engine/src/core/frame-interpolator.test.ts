@@ -7,9 +7,11 @@ import {
   computeResolutionFactorCap,
   createInterpolationOverloadState,
   type InterpolationOverloadState,
+  interpolationContent,
   isMediaTimelineDiscontinuity,
   resolveInterpolationFactor,
   shouldInterpolateInterval,
+  targetFramePlan,
   updateInterpolationOverload,
 } from './frame-interpolator'
 
@@ -44,33 +46,42 @@ describe('frame interpolation helpers', () => {
     ).toEqual({ width: 1280, height: 720 })
     expect(
       calculateInterpolationDimensions({ width: 854, height: 480 }, '480p')
-    ).toEqual({ width: 848, height: 480 })
+    ).toEqual({ width: 864, height: 480 })
     expect(
       calculateInterpolationDimensions({ width: 1920, height: 1080 }, '1080p')
-    ).toEqual({ width: 1904, height: 1072 })
+    ).toEqual({ width: 1920, height: 1088 })
     expect(
       calculateInterpolationDimensions({ width: 3840, height: 2160 }, '1080p')
-    ).toEqual({ width: 1904, height: 1072 })
+    ).toEqual({ width: 1920, height: 1088 })
+    expect(
+      calculateInterpolationDimensions({ width: 3840, height: 2160 }, '2k')
+    ).toEqual({ width: 2560, height: 1440 })
   })
 
-  it('picks the 16-aligned width that best preserves the source aspect', () => {
-    // 360 floors to 352; keeping width at 640 would squash the picture by 2.2%.
+  it('pads instead of downscaling non-aligned sources', () => {
     const dims = calculateInterpolationDimensions(
       { width: 640, height: 360 },
       '720p'
     )
-    expect(dims).toEqual({ width: 624, height: 352 })
-    const sourceAspect = 640 / 360
-    expect(Math.abs(dims.width / dims.height - sourceAspect)).toBeLessThan(
-      Math.abs(640 / dims.height - sourceAspect)
-    )
+    expect(dims).toEqual({ width: 640, height: 368 })
+    expect(
+      interpolationContent({ width: 3840, height: 2160 }, '1080p')
+    ).toEqual({ width: 1920, height: 1080 })
+    expect(interpolationContent({ width: 1920, height: 1080 }, '2k')).toEqual({
+      width: 1920,
+      height: 1080,
+    })
+    expect(
+      calculateInterpolationDimensions(
+        { width: 3840, height: 2160 },
+        '2k',
+        2048
+      )
+    ).toEqual({ width: 2048, height: 1152 })
   })
 
   it('does not upscale a source before interpolation', () => {
-    const dims = calculateInterpolationDimensions(
-      { width: 640, height: 360 },
-      '720p'
-    )
+    const dims = interpolationContent({ width: 640, height: 360 }, '720p')
     expect(dims.height).toBeLessThanOrEqual(360)
     expect(dims.width).toBeLessThanOrEqual(640)
   })
@@ -79,16 +90,18 @@ describe('frame interpolation helpers', () => {
     // (factor - 1) x pixels is the real cost: 720p sustains the full 8x,
     // 1080p must fall back to 4x, and 480p is never the limiting factor.
     expect(computeResolutionFactorCap({ width: 1280, height: 720 })).toBe(8)
-    expect(computeResolutionFactorCap({ width: 1904, height: 1072 })).toBe(4)
+    expect(computeResolutionFactorCap({ width: 1920, height: 1088 })).toBe(4)
+    expect(computeResolutionFactorCap({ width: 2560, height: 1440 })).toBe(2)
     expect(computeResolutionFactorCap({ width: 848, height: 480 })).toBe(8)
     // never below 2 (interpolation would be pointless) even for huge frames
     expect(computeResolutionFactorCap({ width: 7680, height: 4320 })).toBe(2)
   })
 
-  it('targets 24-30 fps sources and bypasses already-high frame rates', () => {
+  it('allows high refresh interpolation but rejects pathological cadence', () => {
     expect(shouldInterpolateInterval(1000 / 24)).toBe(true)
     expect(shouldInterpolateInterval(1000 / 30)).toBe(true)
-    expect(shouldInterpolateInterval(1000 / 60)).toBe(false)
+    expect(shouldInterpolateInterval(1000 / 60)).toBe(true)
+    expect(shouldInterpolateInterval(2)).toBe(false)
   })
 
   it('leaves room for the first sub-frame of every factor', () => {
@@ -243,13 +256,32 @@ describe('interpolation factor selection', () => {
     expect(resolveInterpolationFactor({ targetFps: 120 }, 24)).toBe(5)
     // 30fps source -> 60 -> exactly 2
     expect(resolveInterpolationFactor({ targetFps: 60 }, 30)).toBe(2)
-    // 170Hz target on a 24fps source approaches 7x
-    expect(resolveInterpolationFactor({ targetFps: 170 }, 24)).toBe(7)
+    // 170Hz needs room for occasional 8x intervals.
+    expect(resolveInterpolationFactor({ targetFps: 170 }, 24)).toBe(8)
   })
 
-  it('never returns less than 2 and respects the cap for targetFps', () => {
-    expect(resolveInterpolationFactor({ targetFps: 60 }, 120)).toBe(2)
+  it('does not double sources that meet the target and respects the cap', () => {
+    expect(resolveInterpolationFactor({ targetFps: 60 }, 120)).toBe(1)
+    expect(targetFramePlan(1 / 120, 2 / 120, 60, 4)).toEqual({
+      factor: 1,
+      offset: 0,
+    })
     expect(resolveInterpolationFactor({ targetFps: 170 }, 24, 4)).toBe(4)
+  })
+
+  it('preserves a uniform output grid over fractional target ratios', () => {
+    for (const target of [60, 90, 120, 144, 170]) {
+      let previous = 0
+      let total = 0
+      for (let i = 1; i <= 24; i++) {
+        const plan = targetFramePlan((i - 1) / 24, i / 24, target, 8)
+        const due = (i * 1000) / 24 + plan.offset
+        expect((due - previous) / plan.factor).toBeCloseTo(1000 / target)
+        previous = due
+        total += plan.factor
+      }
+      expect(total).toBe(target)
+    }
   })
 
   it('sizes the max factor against the lowest expected source fps', () => {

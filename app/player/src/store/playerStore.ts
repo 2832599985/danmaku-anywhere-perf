@@ -103,6 +103,7 @@ export interface DanmakuSearchPrefill {
 
 /** Live renderer statistics for the HUD (session-only, ~1s cadence). */
 export interface UpscaleStats {
+  interpolation?: { width: number; height: number; ceiling: number }
   /**
    * True on-screen frame rate: the source frames plus the interpolated
    * sub-frames the engine produced, capped by how often the canvas was

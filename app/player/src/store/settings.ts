@@ -27,7 +27,14 @@ export type TargetResolution =
   | '4k'
   | 'native'
 
-export type InterpolationResolution = '480p' | '720p' | '1080p'
+export type InterpolationResolution = '480p' | '720p' | '1080p' | '2k'
+
+export const INTERPOLATION_RESOLUTIONS = [
+  { value: '480p', label: '480p', mono: true },
+  { value: '720p', label: '720p', mono: true },
+  { value: '1080p', label: '1080p', mono: true },
+  { value: '2k', label: '2K', mono: true },
+] satisfies { value: InterpolationResolution; label: string; mono: boolean }[]
 
 /** How the interpolation factor is chosen. */
 export type InterpolationMode = 'multiplier' | 'targetFps'
