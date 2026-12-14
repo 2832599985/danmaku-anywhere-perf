@@ -1943,6 +1943,9 @@ fn test_nchw_condition_deband_bilateral_and_edge_preservation() {
         }
     }
 
+    // A thin blue detail has little luma contrast but must still block debanding.
+    let blue = 2 * plane + 16 * w as usize + 40;
+    host_in[blue + 1] += 0.1;
     let in_buf = ctx.alloc(host_in.len() * 4).expect("alloc in");
     let out_a = ctx.alloc(host_in.len() * 4).expect("alloc out a");
     let out_b = ctx.alloc(host_in.len() * 4).expect("alloc out b");
@@ -2009,6 +2012,7 @@ fn test_nchw_condition_deband_bilateral_and_edge_preservation() {
     let raw_b = out_b.download_to_vec().expect("dl b");
     let f_a: &[f32] = bytemuck::cast_slice(&raw_a);
     let f_b: &[f32] = bytemuck::cast_slice(&raw_b);
+    assert_eq!(f_a[blue], host_in[blue], "deband touched a chroma edge");
 
     // Banding boundary at x=15 -> 16 should be smoothed by deband (no sharp jump across banded sky)
     let raw_step = (host_in[32 * w as usize + 17] - host_in[32 * w as usize + 14]).abs();
@@ -2095,4 +2099,23 @@ fn test_luma_guided_chroma_reduces_outline_bleed() {
         "luma-guided 4:2:0 chroma bleed exceeded expected bound at black boundary x=64: {:?}",
         &edge_blk[..3]
     );
+
+    // Opposing luma steps in adjacent columns must not cancel the edge gate.
+    // The upper chroma row is saturated red, the lower row is neutral.
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            y_plane[y * y_pitch + x] = if (y < 32) == (x % 2 == 0) { 180 } else { 16 };
+        }
+    }
+    uv_plane.fill(128);
+    for pair in uv_plane[..16 * y_pitch].chunks_exact_mut(2) {
+        pair[1] = 240;
+    }
+    y_buf.upload_sync(&y_plane).unwrap();
+    uv_buf.upload_sync(&uv_plane).unwrap();
+    kernels.decoded_to_rgba8(&frame, rgba_buf.ptr(), w * 4, w, h, stream.handle()).unwrap();
+    stream.synchronize().unwrap();
+    let img = rgba_buf.download_to_vec().unwrap();
+    let red = img[(32 * y_pitch + 20) * 4];
+    assert!(red <= 2, "red leakage across opposing edges: {red}");
 }

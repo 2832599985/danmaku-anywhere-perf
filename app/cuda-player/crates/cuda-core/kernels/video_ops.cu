@@ -561,7 +561,7 @@ __device__ __forceinline__ void sample_yuv_rgb(
     if (content_w == src_w && content_h == src_h) {
         int yc_x = (int)cx;
         int yc_y = (int)cy;
-        int x_opp = (ux0 * 2 == yc_x && (yc_x & 1) == 0) ? (yc_x - 1) : (yc_x + 1);
+        int x_opp = (yc_x & 1) == 0 ? (yc_x - 1) : (yc_x + 1);
         int y_opp = (yc_y & 1) == 0 ? (yc_y - 1) : (yc_y + 1);
         float y_ox = is_p016
             ? read_p016_y(y_plane, y_pitch, x_opp, yc_y, (int)src_w, (int)src_h)
@@ -709,26 +709,33 @@ __device__ __forceinline__ void sample_yuv_1to1_pair_rgb(
     float inv_r = ((color_matrix & 1) == 0)
         ? (is_p016 ? (1.0f / 56064.0f) : (1.0f / 219.0f))
         : (is_p016 ? (1.0f / 65535.0f) : (1.0f / 255.0f));
-    float dvy = ((y0_raw - y0_v_raw) + (y1_raw - y1_v_raw)) * 0.5f * inv_r;
-    float ey = dev_expf(-dvy * dvy * 24.0f);
-    float ufy_adj = ((dy & 1u) == 0u) ? (1.0f - (1.0f - ufy) * ey) : (ufy * ey);
+    // Opposite gradients in adjacent pixels cancel if averaged before gating.
+    // Keep their vertical chroma weights independent on diagonal outlines.
+    float dy0 = (y0_raw - y0_v_raw) * inv_r;
+    float dy1 = (y1_raw - y1_v_raw) * inv_r;
+    float ey0 = dev_expf(-dy0 * dy0 * 24.0f);
+    float ey1 = dev_expf(-dy1 * dy1 * 24.0f);
+    float fy0 = (dy & 1u) ? ufy * ey0 : 1.0f - (1.0f - ufy) * ey0;
+    float fy1 = (dy & 1u) ? ufy * ey1 : 1.0f - (1.0f - ufy) * ey1;
 
-    float uc_l = ut_l + (ub_l - ut_l) * ufy_adj;
-    float uc_c = ut_c + (ub_c - ut_c) * ufy_adj;
-    float uc_r = ut_r + (ub_r - ut_r) * ufy_adj;
-    float vc_l = vt_l + (vb_l - vt_l) * ufy_adj;
-    float vc_c = vt_c + (vb_c - vt_c) * ufy_adj;
-    float vc_r = vt_r + (vb_r - vt_r) * ufy_adj;
+    float uc_l = ut_l + (ub_l - ut_l) * fy0;
+    float uc_c0 = ut_c + (ub_c - ut_c) * fy0;
+    float uc_c1 = ut_c + (ub_c - ut_c) * fy1;
+    float uc_r = ut_r + (ub_r - ut_r) * fy1;
+    float vc_l = vt_l + (vb_l - vt_l) * fy0;
+    float vc_c0 = vt_c + (vb_c - vt_c) * fy0;
+    float vc_c1 = vt_c + (vb_c - vt_c) * fy1;
+    float vc_r = vt_r + (vb_r - vt_r) * fy1;
 
     float dl0 = (y0_raw - y_l_raw) * inv_r;
     float dl1 = (y_r_raw - y1_raw) * inv_r;
     float w_l = 0.25f * dev_expf(-dl0 * dl0 * 24.0f);
     float w_r = 0.25f * dev_expf(-dl1 * dl1 * 24.0f);
 
-    float u0_raw = uc_l * w_l + uc_c * (1.0f - w_l);
-    float v0_raw = vc_l * w_l + vc_c * (1.0f - w_l);
-    float u1_raw = uc_c * (1.0f - w_r) + uc_r * w_r;
-    float v1_raw = vc_c * (1.0f - w_r) + vc_r * w_r;
+    float u0_raw = uc_l * w_l + uc_c0 * (1.0f - w_l);
+    float v0_raw = vc_l * w_l + vc_c0 * (1.0f - w_l);
+    float u1_raw = uc_c1 * (1.0f - w_r) + uc_r * w_r;
+    float v1_raw = vc_c1 * (1.0f - w_r) + vc_r * w_r;
 
     float cb0, cr0, cb1, cr1;
     normalize_chroma(u0_raw, v0_raw, color_matrix, is_p016, cb0, cr0);
@@ -1932,7 +1939,7 @@ extern "C" __global__ void nchw_blend_lerp(
 //   [112..1864)  Layers 1..6: 6 x (18 mat4x4 x 16 + 4 bias = 292 floats)
 //   [1864..2088) Layer 7: 14 mat4x4 x 16 floats
 //   [2088..2092) Layer 7 bias: 4 floats
-__constant__ float A4K_CNN_WEIGHTS[3][2092] = {
+__constant__ __align__(16) float A4K_CNN_WEIGHTS[3][2092] = {
   { // 0: CNNM
     -0.09991986f, 0.13782342f, -0.031251684f, -0.06356843f, -0.3437488f, 0.05450952f, 0.34347802f, 0.46335372f, 0.08607224f, 0.044988394f, 0.137179f, 0.17976908f,
     -0.024212424f, -0.09278509f, -0.00040907756f, 0.34552294f, -0.13254678f, 0.113105185f, 0.005667946f, -0.00036919137f, -0.06375679f, 0.009184115f, 0.115518734f, -0.115506776f,
@@ -2807,10 +2814,12 @@ __device__ __forceinline__ void mat4_col4_accum(
     const float* m, float4 v,
     float& ax, float& ay, float& az, float& aw
 ) {
-    ax += m[0] * v.x + m[4] * v.y + m[8]  * v.z + m[12] * v.w;
-    ay += m[1] * v.x + m[5] * v.y + m[9]  * v.z + m[13] * v.w;
-    az += m[2] * v.x + m[6] * v.y + m[10] * v.z + m[14] * v.w;
-    aw += m[3] * v.x + m[7] * v.y + m[11] * v.z + m[15] * v.w;
+    const float4* cols = reinterpret_cast<const float4*>(m);
+    const float4 a = cols[0], b = cols[1], c = cols[2], d = cols[3];
+    ax += a.x * v.x + b.x * v.y + c.x * v.z + d.x * v.w;
+    ay += a.y * v.x + b.y * v.y + c.y * v.z + d.y * v.w;
+    az += a.z * v.x + b.z * v.y + c.z * v.z + d.z * v.w;
+    aw += a.w * v.x + b.w * v.y + c.w * v.z + d.w * v.w;
 }
 
 __device__ __forceinline__ float4 u2_read_f16(uint2 u) {
@@ -3500,6 +3509,10 @@ extern "C" __global__ void a4k_half4_resample_f16(
 }
 
 // Adaptive GPU Debanding (half4 -> half4): removes 8-bit contour banding while keeping sharp edges intact.
+__device__ __forceinline__ float rgb_delta_max(float4 a, float4 b) {
+    return dev_maxf(dev_fabs(a.x - b.x), dev_maxf(dev_fabs(a.y - b.y), dev_fabs(a.z - b.z)));
+}
+
 extern "C" __global__ void a4k_deband_f16(
     const ushort4* src_f16,
     ushort4* dst_f16,
@@ -3532,25 +3545,19 @@ extern "C" __global__ void a4k_deband_f16(
     float4 p2 = read_f16x4_clamped(src_f16, (int)((float)dx - sn + 0.5f), (int)((float)dy + cs + 0.5f), w, h);
     float4 p3 = read_f16x4_clamped(src_f16, (int)((float)dx + sn + 0.5f), (int)((float)dy - cs + 0.5f), w, h);
 
-    // Local 1-pixel contrast guard so crisp cel outlines & 1px details never soften
+    // Protect thin details even when the two sides have identical luminance.
     float4 n_l = read_f16x4_clamped(src_f16, (int)dx - 1, (int)dy, w, h);
     float4 n_r = read_f16x4_clamped(src_f16, (int)dx + 1, (int)dy, w, h);
     float4 n_u = read_f16x4_clamped(src_f16, (int)dx, (int)dy - 1, w, h);
     float4 n_d = read_f16x4_clamped(src_f16, (int)dx, (int)dy + 1, w, h);
     float local_edge = dev_maxf(
-        dev_maxf(dev_fabs(n_r.w - n_l.w), dev_fabs(n_d.w - n_u.w)),
-        dev_maxf(dev_fabs(n_r.x - c.x), dev_fabs(n_d.z - c.z))
+        dev_maxf(rgb_delta_max(n_r, c), rgb_delta_max(n_l, c)),
+        dev_maxf(rgb_delta_max(n_d, c), rgb_delta_max(n_u, c))
     );
 
     float max_diff = dev_maxf(
-        dev_maxf(
-            dev_maxf(dev_fabs(p0.x - c.x), dev_fabs(p1.x - c.x)),
-            dev_maxf(dev_fabs(p0.y - c.y), dev_fabs(p1.y - c.y))
-        ),
-        dev_maxf(
-            dev_maxf(dev_fabs(p2.x - c.x), dev_fabs(p3.x - c.x)),
-            dev_maxf(dev_fabs(p2.z - c.z), dev_fabs(p3.z - c.z))
-        )
+        dev_maxf(rgb_delta_max(p0, c), rgb_delta_max(p1, c)),
+        dev_maxf(rgb_delta_max(p2, c), rgb_delta_max(p3, c))
     );
     max_diff = dev_maxf(max_diff, local_edge);
 
@@ -3627,12 +3634,16 @@ extern "C" __global__ void nchw_condition(
         float lum = c.w;
 
         // 1) Adaptive IGN Deband on flat/gradient zones
-        if (deband_strength > 1e-4f) {
-            const float thresh = 0.024f;
+        const float thresh = 0.024f;
+        float edge1 = dev_maxf(
+            dev_maxf(rgb_delta_max(s_px[ty][tx + 1], c), rgb_delta_max(s_px[ty][tx - 1], c)),
+            dev_maxf(rgb_delta_max(s_px[ty + 1][tx], c), rgb_delta_max(s_px[ty - 1][tx], c))
+        );
+        if (deband_strength > 1e-4f && edge1 < thresh) {
             float theta = 6.2831853f * ign_noise(dx, dy);
             float rad = 7.5f * (0.45f + 0.55f * ign_noise(dx + 13u, dy + 29u));
-            int xo = (int)(dev_cosf(theta) * rad + 0.5f);
-            int yo = (int)(dev_sinf(theta) * rad + 0.5f);
+            int xo = dev_floor_i(dev_cosf(theta) * rad + 0.5f);
+            int yo = dev_floor_i(dev_sinf(theta) * rad + 0.5f);
             int xs[4] = { (int)dx + xo, (int)dx - xo, (int)dx - yo, (int)dx + yo };
             int ys[4] = { (int)dy + yo, (int)dy - yo, (int)dy + xo, (int)dy - xo };
             float sr_d = 0.0f, sg_d = 0.0f, sb_d = 0.0f, max_d = 0.0f;
@@ -3644,10 +3655,6 @@ extern "C" __global__ void nchw_condition(
                 sr_d += pr; sg_d += pg; sb_d += pb;
                 max_d = dev_maxf(max_d, dev_maxf(dev_fabs(pr - r), dev_maxf(dev_fabs(pg - g), dev_fabs(pb - b))));
             }
-            float edge1 = dev_maxf(
-                dev_fabs(s_px[ty][tx + 1].w - s_px[ty][tx - 1].w),
-                dev_fabs(s_px[ty + 1][tx].w - s_px[ty - 1][tx].w)
-            );
             max_d = dev_maxf(max_d, edge1);
             if (max_d < thresh) {
                 float wb = dev_clamp01(deband_strength) * (1.0f - max_d / thresh);
@@ -3687,7 +3694,10 @@ extern "C" __global__ void nchw_condition(
         }
 
         // 3) 5x5 ClampHighlights + 3x3 edge-clamped micro-clarity
-        if (clamp_strength > 1e-4f) {
+        // A non-maximum in the cross cannot be the isolated peak of a 5x5 window.
+        if (clamp_strength > 1e-4f &&
+            c.w > dev_maxf(dev_maxf(s_px[ty][tx - 1].w, s_px[ty][tx + 1].w),
+                           dev_maxf(s_px[ty - 1][tx].w, s_px[ty + 1][tx].w))) {
             float lmax = 0.0f;
             #pragma unroll
             for (int oy = -2; oy <= 2; ++oy) {
@@ -3757,7 +3767,7 @@ extern "C" __global__ void a4k_cnn_vl_layer0_f16(
     int net_offset
 ) {
     __shared__ uint2 s_tile[10][34];
-    __shared__ float s_w[224];
+    __shared__ __align__(16) float s_w[224];
     int bx = (int)blockIdx.x * 32 - 1;
     int by = (int)blockIdx.y * 8 - 1;
     int tid = (int)threadIdx.y * 32 + (int)threadIdx.x;
@@ -3817,22 +3827,22 @@ extern "C" __global__ void a4k_cnn_vl_hidden_f16(
     const float* __restrict__ vl_weights,
     int layer_offset
 ) {
-    __shared__ uint2 s_t0[10][34];
-    __shared__ uint2 s_t1[10][34];
-    __shared__ float s_w[1160];
+    __shared__ uint2 s_t0[18][34];
+    __shared__ uint2 s_t1[18][34];
+    __shared__ __align__(16) float s_w[1160];
     int bx = (int)blockIdx.x * 32 - 1;
-    int by = (int)blockIdx.y * 8 - 1;
+    int by = (int)blockIdx.y * 16 - 1;
     int tid = (int)threadIdx.y * 32 + (int)threadIdx.x;
 
     const float4* w4 = (const float4*)(vl_weights + layer_offset);
     float4* sw4 = (float4*)s_w;
-    for (int i = tid; i < 290; i += 256) {
+    for (int i = tid; i < 290; i += 128) {
         sw4[i] = w4[i];
     }
 
     const uint2* src0_u2 = (const uint2*)in_tf;
     const uint2* src1_u2 = (const uint2*)in_tf1;
-    for (int i = tid; i < 340; i += 256) {
+    for (int i = tid; i < 612; i += 128) {
         int ly = i / 34;
         int lx = i % 34;
         int sx = dev_clamp_i(bx + lx, 0, (int)width - 1);
@@ -3844,61 +3854,55 @@ extern "C" __global__ void a4k_cnn_vl_hidden_f16(
     __syncthreads();
 
     unsigned int dx = blockIdx.x * 32u + threadIdx.x;
-    unsigned int dy = blockIdx.y * 8u + threadIdx.y;
+    unsigned int dy = blockIdx.y * 16u + threadIdx.y;
     if (dx >= width || dy >= height) return;
 
     int tx = (int)threadIdx.x + 1;
     int ty = (int)threadIdx.y + 1;
     size_t idx = (size_t)dy * width + dx;
 
-    // Pass A: head 0 (channels 0..3) using s_w[0..580)
+    // Each 32x4 block covers a 16-row tile. Reuse the same weight columns
+    // for four rows per thread and both output heads per signed activation.
     {
         const float* w = s_w;
-        float ax = w[576], ay = w[577], az = w[578], aw = w[579];
+        const float* b = s_w + 580;
+        float4 a[4], c[4];
+        a[0] = a[1] = a[2] = a[3] = make_float4(w[576], w[577], w[578], w[579]);
+        c[0] = c[1] = c[2] = c[3] = make_float4(b[576], b[577], b[578], b[579]);
         int tap = 0;
         #pragma unroll 1
         for (int ox = -1; ox <= 1; ++ox) {
-            #pragma unroll
+            #pragma unroll 1
             for (int oy = -1; oy <= 1; ++oy) {
-                float4 v0 = u2_read_f16(s_t0[ty + oy][tx + ox]);
-                float4 v1 = u2_read_f16(s_t1[ty + oy][tx + ox]);
-                float4 g0 = make_float4(dev_maxf(v0.x, 0.0f), dev_maxf(v0.y, 0.0f), dev_maxf(v0.z, 0.0f), dev_maxf(v0.w, 0.0f));
-                float4 g1 = make_float4(dev_maxf(v1.x, 0.0f), dev_maxf(v1.y, 0.0f), dev_maxf(v1.z, 0.0f), dev_maxf(v1.w, 0.0f));
-                float4 g2 = make_float4(dev_maxf(-v0.x, 0.0f), dev_maxf(-v0.y, 0.0f), dev_maxf(-v0.z, 0.0f), dev_maxf(-v0.w, 0.0f));
-                float4 g3 = make_float4(dev_maxf(-v1.x, 0.0f), dev_maxf(-v1.y, 0.0f), dev_maxf(-v1.z, 0.0f), dev_maxf(-v1.w, 0.0f));
-                mat4_col4_accum(w + tap * 16,        g0, ax, ay, az, aw);
-                mat4_col4_accum(w + (9 + tap) * 16,  g1, ax, ay, az, aw);
-                mat4_col4_accum(w + (18 + tap) * 16, g2, ax, ay, az, aw);
-                mat4_col4_accum(w + (27 + tap) * 16, g3, ax, ay, az, aw);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    float4 v0 = u2_read_f16(s_t0[ty + oy + 4 * r][tx + ox]);
+                    float4 v1 = u2_read_f16(s_t1[ty + oy + 4 * r][tx + ox]);
+                    float4 g0 = make_float4(dev_maxf(v0.x, 0.0f), dev_maxf(v0.y, 0.0f), dev_maxf(v0.z, 0.0f), dev_maxf(v0.w, 0.0f));
+                    float4 g1 = make_float4(dev_maxf(v1.x, 0.0f), dev_maxf(v1.y, 0.0f), dev_maxf(v1.z, 0.0f), dev_maxf(v1.w, 0.0f));
+                    float4 g2 = make_float4(dev_maxf(-v0.x, 0.0f), dev_maxf(-v0.y, 0.0f), dev_maxf(-v0.z, 0.0f), dev_maxf(-v0.w, 0.0f));
+                    float4 g3 = make_float4(dev_maxf(-v1.x, 0.0f), dev_maxf(-v1.y, 0.0f), dev_maxf(-v1.z, 0.0f), dev_maxf(-v1.w, 0.0f));
+                    float4& u = a[r];
+                    float4& v = c[r];
+                    mat4_col4_accum(w + tap * 16,        g0, u.x, u.y, u.z, u.w);
+                    mat4_col4_accum(w + (9 + tap) * 16,  g1, u.x, u.y, u.z, u.w);
+                    mat4_col4_accum(w + (18 + tap) * 16, g2, u.x, u.y, u.z, u.w);
+                    mat4_col4_accum(w + (27 + tap) * 16, g3, u.x, u.y, u.z, u.w);
+                    mat4_col4_accum(b + tap * 16,        g0, v.x, v.y, v.z, v.w);
+                    mat4_col4_accum(b + (9 + tap) * 16,  g1, v.x, v.y, v.z, v.w);
+                    mat4_col4_accum(b + (18 + tap) * 16, g2, v.x, v.y, v.z, v.w);
+                    mat4_col4_accum(b + (27 + tap) * 16, g3, v.x, v.y, v.z, v.w);
+                }
                 ++tap;
             }
         }
-        ((uint2*)out_tf)[idx] = float4_to_u2f16(ax, ay, az, aw);
-    }
-
-    // Pass B: head 1 (channels 4..7) using s_w[580..1160)
-    {
-        const float* w = s_w + 580;
-        float ax = w[576], ay = w[577], az = w[578], aw = w[579];
-        int tap = 0;
-        #pragma unroll 1
-        for (int ox = -1; ox <= 1; ++ox) {
-            #pragma unroll
-            for (int oy = -1; oy <= 1; ++oy) {
-                float4 v0 = u2_read_f16(s_t0[ty + oy][tx + ox]);
-                float4 v1 = u2_read_f16(s_t1[ty + oy][tx + ox]);
-                float4 g0 = make_float4(dev_maxf(v0.x, 0.0f), dev_maxf(v0.y, 0.0f), dev_maxf(v0.z, 0.0f), dev_maxf(v0.w, 0.0f));
-                float4 g1 = make_float4(dev_maxf(v1.x, 0.0f), dev_maxf(v1.y, 0.0f), dev_maxf(v1.z, 0.0f), dev_maxf(v1.w, 0.0f));
-                float4 g2 = make_float4(dev_maxf(-v0.x, 0.0f), dev_maxf(-v0.y, 0.0f), dev_maxf(-v0.z, 0.0f), dev_maxf(-v0.w, 0.0f));
-                float4 g3 = make_float4(dev_maxf(-v1.x, 0.0f), dev_maxf(-v1.y, 0.0f), dev_maxf(-v1.z, 0.0f), dev_maxf(-v1.w, 0.0f));
-                mat4_col4_accum(w + tap * 16,        g0, ax, ay, az, aw);
-                mat4_col4_accum(w + (9 + tap) * 16,  g1, ax, ay, az, aw);
-                mat4_col4_accum(w + (18 + tap) * 16, g2, ax, ay, az, aw);
-                mat4_col4_accum(w + (27 + tap) * 16, g3, ax, ay, az, aw);
-                ++tap;
-            }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (dy + 4*r >= height) break;
+            size_t dst = idx + 4*r*width;
+            ((uint2*)out_tf)[dst] = float4_to_u2f16(a[r].x, a[r].y, a[r].z, a[r].w);
+            ((uint2*)out_tf1)[dst] = float4_to_u2f16(c[r].x, c[r].y, c[r].z, c[r].w);
         }
-        ((uint2*)out_tf1)[idx] = float4_to_u2f16(ax, ay, az, aw);
     }
 }
 
@@ -3914,7 +3918,7 @@ extern "C" __global__ void a4k_cnn_vl_restore_out_f16(
     int out_offset,
     float residual_scale
 ) {
-    __shared__ float s_w[452];
+    __shared__ __align__(16) float s_w[452];
     int tid = (int)threadIdx.y * 32 + (int)threadIdx.x;
     const float4* w4 = (const float4*)(vl_weights + out_offset);
     float4* sw4 = (float4*)s_w;
@@ -4080,7 +4084,7 @@ extern "C" __global__ void a4k_cnn_vl_upscale_x2_to_rgba8(
     float polish_darklines
 ) {
     __shared__ uint2 s_main[10][34];
-    __shared__ float s_w[1356];
+    __shared__ __align__(16) float s_w[1356];
     int bx = (int)blockIdx.x * 32 - 1;
     int by = (int)blockIdx.y * 8 - 1;
     int tid = (int)threadIdx.y * 32 + (int)threadIdx.x;
@@ -4135,7 +4139,7 @@ extern "C" __global__ void a4k_cnn_vl_upscale_x2_to_f16(
     float polish_darklines
 ) {
     __shared__ uint2 s_main[10][34];
-    __shared__ float s_w[1356];
+    __shared__ __align__(16) float s_w[1356];
     int bx = (int)blockIdx.x * 32 - 1;
     int by = (int)blockIdx.y * 8 - 1;
     int tid = (int)threadIdx.y * 32 + (int)threadIdx.x;

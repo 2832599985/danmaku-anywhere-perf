@@ -99,7 +99,7 @@ fn overload_plan(
     mode: SrMode,
 ) -> (SrQuality, bool) {
     // Conservative RTX 4060 1080p -> 4K timings. Mode C omits the restore pass.
-    let quality_ms = if mode == SrMode::C { 10.0 } else { 20.0 };
+    let quality_ms = if mode == SrMode::C { 9.0 } else { 17.0 };
     let remaining = budget_ms * 0.96 - rife_ms;
     let subframes = f32::from(mult.saturating_sub(1));
     if sr_ms + subframes * quality_ms <= remaining {
@@ -834,17 +834,10 @@ impl GpuVideoPipeline {
                 || self.rife_curr_buf.size_bytes() > 0
                 || self.rife_mid_buf.size_bytes() > 0
                 || self.diff_scratch_16b.size_bytes() > 0);
-        let direct_3x = fi_mult == 3
-            && self
-                .rife_runner
-                .as_ref()
-                .is_some_and(|r| r.supports_continuous_timestep());
         let drop_rife_q = (!eff.fi_enabled || fi_mult < 3)
             && (self.rife_q1_buf.size_bytes() > 0 || self.rife_q3_buf.size_bytes() > 0);
-        let drop_rife_q3_only =
-            eff.fi_enabled && direct_3x && self.rife_q3_buf.size_bytes() > 0;
         let drop_rife_blend =
-            (!eff.fi_enabled || fi_mult < 3 || direct_3x) && self.rife_blend_buf.size_bytes() > 0;
+            (!eff.fi_enabled || fi_mult < 3) && self.rife_blend_buf.size_bytes() > 0;
         let keep_a4k_for_overload = eff.sr_enabled && eff.fi_enabled && self.sr_overload_cooldown > 0;
         let drop_a4k = !(eff.sr_enabled && !native_ai)
             && !keep_a4k_for_overload
@@ -856,7 +849,6 @@ impl GpuVideoPipeline {
             || drop_sr_out
             || drop_rife_all
             || drop_rife_q
-            || drop_rife_q3_only
             || drop_rife_blend
             || drop_a4k
             || drop_orig)
@@ -865,7 +857,7 @@ impl GpuVideoPipeline {
         }
 
         self.stream.synchronize().map_err(|e| e.to_string())?;
-        if drop_sr_out || drop_rife_all || drop_rife_q || drop_rife_q3_only || drop_rife_blend {
+        if drop_sr_out || drop_rife_all || drop_rife_q || drop_rife_blend {
             self.cached_render = None;
         }
         if drop_sr_in {
@@ -888,8 +880,6 @@ impl GpuVideoPipeline {
         }
         if drop_rife_q {
             release_cuda_buffer(&self.ctx, &mut self.rife_q1_buf);
-            release_cuda_buffer(&self.ctx, &mut self.rife_q3_buf);
-        } else if drop_rife_q3_only {
             release_cuda_buffer(&self.ctx, &mut self.rife_q3_buf);
         }
         if drop_rife_blend {
@@ -1790,9 +1780,11 @@ impl GpuVideoPipeline {
         let peak = eff.resolve_fi_multiplier(source_fps);
         let native_ai = frame_uses_ai_sr(eff, Some((decoded.width, decoded.height)));
         let target_mode = eff.fi_enabled && eff.fi_mode == cuda_types::FiMode::TargetFps;
-        let direct_target = target_mode && self.rife_runner.as_ref()
+        // Direct timesteps only read prev/curr; the same stream consumes each
+        // result before the next inference. Only recursive models need quarters.
+        let direct = eff.fi_enabled && self.rife_runner.as_ref()
             .is_some_and(|r| r.supports_continuous_timestep());
-        let buffers_mult = if direct_target { 2 } else if target_mode { 4 } else { peak };
+        let buffers_mult = if direct { 2 } else if target_mode { 4 } else { peak };
         self.release_unused_buffers(eff, buffers_mult, native_ai)?;
         let fi_mult = peak;
         let timing_slot = self.timing_ring.begin_frame();
@@ -2278,11 +2270,9 @@ impl GpuVideoPipeline {
         ensure_buf_size(&self.stream, &mut self.diff_scratch_16b, 16)?;
         if buffers_mult >= 3 {
             ensure_buf_size(&self.stream, &mut self.rife_q1_buf, single_out_bytes)?;
-            if buffers_mult >= 4 || (buffers_mult == 3 && !supports_continuous_fi) {
-                ensure_buf_size(&self.stream, &mut self.rife_q3_buf, single_out_bytes)?;
-                if !supports_continuous_fi {
-                    ensure_buf_size(&self.stream, &mut self.rife_blend_buf, single_out_bytes)?;
-                }
+            ensure_buf_size(&self.stream, &mut self.rife_q3_buf, single_out_bytes)?;
+            if target_mode || buffers_mult == 3 {
+                ensure_buf_size(&self.stream, &mut self.rife_blend_buf, single_out_bytes)?;
             }
         }
 
@@ -2608,7 +2598,7 @@ impl GpuVideoPipeline {
                                     .run_with_ptrs(
                                         prev_ptr,
                                         curr_ptr,
-                                        q1_ptr,
+                                        mid_ptr,
                                         pad_w,
                                         pad_h,
                                         2.0 / 3.0,
@@ -2623,8 +2613,8 @@ impl GpuVideoPipeline {
                             }
                             let act2 = self.emit_rife_tensor(
                                 decoded,
-                                q1_ptr,
-                                CachedNchwBuf::RifeQ1,
+                                mid_ptr,
+                                CachedNchwBuf::RifeMid,
                                 rife_out_dtype,
                                 rife_order,
                                 pad_w,
@@ -2661,21 +2651,18 @@ impl GpuVideoPipeline {
                         }
                     }
                 }
-            } else if (fi_mult == 4 || target_mode) && supports_continuous_fi {
+            } else if supports_continuous_fi {
                 // Each prediction reads only the two originals. The CUDA stream
                 // consumes the previous result before reusing the midpoint buffer.
+                // Preflight 2x here too: don't spend a full inference on a late midpoint.
                 for i in 1..fi_mult {
-                    let (pts_t, out_ptr, tag) = if let Some(g) = grid {
-                        (g.pts(fi_mult - i), mid_ptr, CachedNchwBuf::RifeMid)
+                    let (pts_t, t_val) = if let Some(g) = grid {
+                        let pts = g.pts(fi_mult - i);
+                        (pts, (pts - prev_pts) as f32 / dt as f32)
                     } else {
-                        let (ptr, tag) = match i {
-                            1 => (q1_ptr, CachedNchwBuf::RifeQ1),
-                            2 => (mid_ptr, CachedNchwBuf::RifeMid),
-                            _ => (q3_ptr, CachedNchwBuf::RifeQ3),
-                        };
-                        (prev_pts + dt * i64::from(i) / 4, ptr, tag)
+                        (prev_pts + dt * i64::from(i) / i64::from(fi_mult),
+                         f32::from(i) / f32::from(fi_mult))
                     };
-                    let t_val = (pts_t - prev_pts) as f32 / dt as f32;
                     if interrupted {
                         break;
                     }
@@ -2695,7 +2682,7 @@ impl GpuVideoPipeline {
                                 let rife = self.rife_runner.as_mut().unwrap();
                                 let r_stats = rife
                                     .run_with_ptrs(
-                                        prev_ptr, curr_ptr, out_ptr, pad_w, pad_h, t_val, stream,
+                                        prev_ptr, curr_ptr, mid_ptr, pad_w, pad_h, t_val, stream,
                                         false,
                                     )
                                     .map_err(|e| format!("RIFE t={t_val} failed: {e}"))?;
@@ -2706,8 +2693,8 @@ impl GpuVideoPipeline {
                             }
                             let act = self.emit_rife_tensor(
                                 decoded,
-                                out_ptr,
-                                tag,
+                                mid_ptr,
+                                CachedNchwBuf::RifeMid,
                                 rife_out_dtype,
                                 rife_order,
                                 pad_w,
@@ -4557,6 +4544,7 @@ mod tests {
                 .is_some_and(|r| r.supports_continuous_timestep())
             {
                 assert_eq!(pipeline.rife_blend_buf.size_bytes(), 0);
+                assert_eq!(pipeline.rife_q1_buf.size_bytes(), 0);
                 assert_eq!(pipeline.rife_q3_buf.size_bytes(), 0);
             }
             assert!(
@@ -4878,6 +4866,30 @@ mod tests {
         }
 
         if pipeline.rife_runner.as_ref().is_some_and(|r| r.supports_continuous_timestep()) {
+            assert_eq!(pipeline.rife_q1_buf.size_bytes(), 0);
+            assert_eq!(pipeline.rife_q3_buf.size_bytes(), 0);
+            pipeline.stream.synchronize().unwrap();
+            pipeline.timing_ring.harvest_completed();
+            pipeline.timing_ring.ema_rife_call_ms = 0.0;
+            let next = DecodedGpuFrame { pts_us: 83_333, ..df0 };
+            let mut skipped = 0;
+            let step = pipeline.process_and_present_enhance_budgeted(
+                &next, EnhanceConfig { fi_multiplier: 2, ..low_fi_cfg }, 24.0,
+                CompareConfig::default(), 0, true, Some(41_667),
+                |_, subframe, _| {
+                    if subframe {
+                        skipped += 1;
+                        PaceAction::SkipSubframe
+                    } else {
+                        PaceAction::Present
+                    }
+                },
+            ).unwrap();
+            pipeline.stream.synchronize().unwrap();
+            pipeline.timing_ring.harvest_completed();
+            assert_eq!(skipped, 1);
+            assert_eq!(step.frames_presented, 1);
+            assert_eq!(pipeline.timing_ring.ema_rife_call_ms, 0.0);
             for (target, expected) in [
                 (60, vec![0, 16_667, 33_333, 50_000, 66_667, 83_333]),
                 (120, vec![0, 8_333, 16_667, 25_000, 33_333, 41_667, 50_000,

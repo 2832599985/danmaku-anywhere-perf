@@ -2189,7 +2189,7 @@ impl VideoCudaKernels {
             ];
             unsafe {
                 self.fn_a4k_cnn_vl_hidden_f16
-                    .launch(grid, block, 0, stream, &mut ph)?;
+                    .launch([grid[0], grid[1].div_ceil(2), 1], [32, 4, 1], 0, stream, &mut ph)?;
             }
         }
 
@@ -2267,7 +2267,7 @@ impl VideoCudaKernels {
             ];
             unsafe {
                 self.fn_a4k_cnn_vl_hidden_f16
-                    .launch(grid, block, 0, stream, &mut ph)?;
+                    .launch([grid[0], grid[1].div_ceil(2), 1], [32, 4, 1], 0, stream, &mut ph)?;
             }
         }
         Ok(())
