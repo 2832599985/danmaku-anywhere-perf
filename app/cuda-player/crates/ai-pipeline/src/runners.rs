@@ -590,6 +590,22 @@ pub struct RifeRunner {
     last_gpu_ms: f32,
 }
 
+// Packed11 uses two spatial coordinate planes and two constant scales.
+// Convert each distinct coordinate once; leave the constant planes on-device.
+fn rife_grid<T: Copy>(width: usize, height: usize, convert: impl Fn(f32) -> T) -> Vec<T> {
+    let wx = width.saturating_sub(1).max(1) as f32;
+    let hy = height.saturating_sub(1).max(1) as f32;
+    let row: Vec<_> = (0..width).map(|x| convert(2.0 * x as f32 / wx - 1.0)).collect();
+    let mut grid = Vec::with_capacity(2 * width * height);
+    for _ in 0..height {
+        grid.extend_from_slice(&row);
+    }
+    for y in 0..height {
+        grid.resize(grid.len() + width, convert(2.0 * y as f32 / hy - 1.0));
+    }
+    grid
+}
+
 impl RifeRunner {
     pub fn load_default(stream: CuStreamHandle) -> Result<Self> {
         Self::load_for_profile(RifeProfileTier::Fhd1080, stream)
@@ -813,6 +829,20 @@ impl RifeRunner {
         self.schema
     }
 
+    /// The two image planes staged by the last successful Packed11 inference.
+    /// Valid only for additional timesteps of that same pair, on the same stream,
+    /// before any new pair, resize or call to `prepare`.
+    pub fn staged_pair(&self, width: u32, height: u32) -> Option<(CuDevicePtr, CuDevicePtr)> {
+        if self.schema != RifeSchemaKind::Packed11Ch
+            || self.cached_packed11_hw != Some((width, height))
+        {
+            return None;
+        }
+        let base = self.input_buf_a.ptr();
+        let bytes = 3 * width as u64 * height as u64 * dtype_bytes(self.input_dtype) as u64;
+        Some((base, CuDevicePtr(base.0 + bytes)))
+    }
+
     pub fn input_dtype(&self) -> TensorDtype {
         self.input_dtype
     }
@@ -963,46 +993,26 @@ impl RifeRunner {
         let mul_w = 2.0f32 / wm1;
         let mul_h = 2.0f32 / hm1;
         let const_ptr = CuDevicePtr(self.input_buf_a.ptr().0 + (7 * plane_bytes) as u64);
+        let scale_x = CuDevicePtr(const_ptr.0 + (2 * plane_bytes) as u64);
+        let scale_y = CuDevicePtr(const_ptr.0 + (3 * plane_bytes) as u64);
+        let (w, h) = (padded_width as usize, padded_height as usize);
 
         match self.input_dtype {
             TensorDtype::Fp16 => {
-                let mut host = vec![0u16; 4 * plane_elems];
-                let mul_w_h = f32_to_f16(mul_w);
-                let mul_h_h = f32_to_f16(mul_h);
-                let (mx_slice, rest) = host.split_at_mut(plane_elems);
-                let (my_slice, rest) = rest.split_at_mut(plane_elems);
-                let (mw_slice, mh_slice) = rest.split_at_mut(plane_elems);
-                for y in 0..padded_height as usize {
-                    let my_val = f32_to_f16(2.0f32 * (y as f32) / hm1 - 1.0f32);
-                    let row_off = y * padded_width as usize;
-                    for x in 0..padded_width as usize {
-                        mx_slice[row_off + x] = f32_to_f16(2.0f32 * (x as f32) / wm1 - 1.0f32);
-                        my_slice[row_off + x] = my_val;
-                    }
-                }
-                mw_slice.fill(mul_w_h);
-                mh_slice.fill(mul_h_h);
+                self.driver.memset_d16_async(scale_x, f32_to_f16(mul_w), plane_elems, stream)?;
+                self.driver.memset_d16_async(scale_y, f32_to_f16(mul_h), plane_elems, stream)?;
+                let host = rife_grid(w, h, f32_to_f16);
                 self.driver.memcpy_htod_async(const_ptr, &host, stream)?;
+                self.driver.synchronize_stream(stream)?;
             }
             TensorDtype::Fp32 => {
-                let mut host = vec![0.0f32; 4 * plane_elems];
-                let (mx_slice, rest) = host.split_at_mut(plane_elems);
-                let (my_slice, rest) = rest.split_at_mut(plane_elems);
-                let (mw_slice, mh_slice) = rest.split_at_mut(plane_elems);
-                for y in 0..padded_height as usize {
-                    let my_val = 2.0f32 * (y as f32) / hm1 - 1.0f32;
-                    let row_off = y * padded_width as usize;
-                    for x in 0..padded_width as usize {
-                        mx_slice[row_off + x] = 2.0f32 * (x as f32) / wm1 - 1.0f32;
-                        my_slice[row_off + x] = my_val;
-                    }
-                }
-                mw_slice.fill(mul_w);
-                mh_slice.fill(mul_h);
+                self.driver.memset_d32_async(scale_x, mul_w.to_bits(), plane_elems, stream)?;
+                self.driver.memset_d32_async(scale_y, mul_h.to_bits(), plane_elems, stream)?;
+                let host = rife_grid(w, h, std::convert::identity);
                 self.driver.memcpy_htod_async(const_ptr, &host, stream)?;
+                self.driver.synchronize_stream(stream)?;
             }
         }
-        self.driver.synchronize_stream(stream)?;
         self.cached_packed11_hw = Some((padded_width, padded_height));
         Ok(())
     }
@@ -1046,6 +1056,12 @@ impl RifeRunner {
         stream: CuStreamHandle,
         sync_for_timing: bool,
     ) -> Result<InferenceStats> {
+        if self.session.uses_trt_graph() && stream != self.default_stream {
+            return Err(AiError::UnsupportedSchema {
+                model: "RIFE".into(),
+                message: "CUDA Graph requires the session stream".into(),
+            });
+        }
         validate_run_inputs(
             padded_width,
             padded_height,
@@ -1223,15 +1239,29 @@ impl RifeRunner {
             });
         }
 
+        // Capture only against an owned, stable output. The caller's presentation
+        // buffers can rotate, or be freed while paused, without invalidating replay.
+        let bound_output = if self.session.uses_trt_graph() {
+            if out_bytes > self.output_buf.capacity_bytes() {
+                self.session.clear_bindings();
+                self.output_buf.ensure_capacity(out_bytes)?;
+            }
+            self.output_buf.ptr()
+        } else {
+            output_ptr
+        };
         let outputs = [BoundTensorSpec::Cuda {
             name: &self.output_name,
-            ptr: output_ptr,
+            ptr: bound_output,
             byte_len: out_bytes,
             shape: &out_shape,
             elem_type: out_elem,
         }];
 
         self.session.run_bound(&inputs, &outputs)?;
+        if bound_output != output_ptr {
+            self.driver.memcpy_dtod_async(output_ptr, bound_output, out_bytes, stream)?;
+        }
 
         let mut gpu_ms = self.last_gpu_ms;
         if sync_for_timing {

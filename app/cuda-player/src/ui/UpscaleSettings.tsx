@@ -59,6 +59,8 @@ const SCALES: InkOption<TargetResolution>[] = [
   { value: 'x2', label: '2×', mono: true },
   { value: 'x4', label: '4×', mono: true },
   { value: 'x8', label: '8×', mono: true },
+  { value: 'x16', label: '16×', mono: true },
+  { value: 'x32', label: '32×', mono: true },
   { value: '720p', label: '720p', mono: true },
   { value: '1080p', label: '1080p', mono: true },
   { value: '2k', label: '2K', mono: true },
@@ -88,12 +90,22 @@ const INTERP_TARGET_FPS: InkOption<InterpolationTargetFps>[] = [
 const computeTargetDisplay = (
   targetResolution: TargetResolution,
   videoWidth: number,
-  videoHeight: number
+  videoHeight: number,
+  fiEnabled: boolean
 ): string => {
   if (targetResolution === 'native') return `${videoWidth}×${videoHeight}`
-  if (targetResolution === 'x2') return `${videoWidth * 2}×${videoHeight * 2}`
-  if (targetResolution === 'x4') return `${videoWidth * 4}×${videoHeight * 4}`
-  if (targetResolution === 'x8') return `${videoWidth * 8}×${videoHeight * 8}`
+  if (targetResolution.startsWith('x') && videoWidth && videoHeight) {
+    const requested = Number(targetResolution.slice(1))
+    const extended =
+      requested >= 16 && !fiEnabled && videoWidth <= 1920 && videoHeight <= 1080
+    const factor = Math.min(
+      requested,
+      (extended ? 7680 : 3840) / videoWidth,
+      (extended ? 4320 : 2160) / videoHeight
+    )
+    const even = (n: number) => Math.max(2, Math.round(n * factor) & ~1)
+    return `${even(videoWidth)}×${even(videoHeight)}`
+  }
   return targetResolution.toUpperCase()
 }
 
@@ -415,7 +427,8 @@ export const UpscaleSettings = () => {
                     : computeTargetDisplay(
                         upscale.targetResolution,
                         playback.videoWidth,
-                        playback.videoHeight
+                        playback.videoHeight,
+                        fi.enabled
                       )}
                 </Typography>
               </>
@@ -533,8 +546,19 @@ export const UpscaleSettings = () => {
           onChange={(v) =>
             updateUpscale({ enabled: true, targetResolution: v })
           }
-          columns={4}
+          columns={5}
         />
+        {(upscale.targetResolution === 'x16' ||
+          upscale.targetResolution === 'x32') && (
+          <Typography sx={{ mt: 1, fontSize: 11, color: alpha(PAPER, 0.75) }}>
+            {fi.enabled ||
+            playback.videoWidth > 1920 ||
+            playback.videoHeight > 1080
+              ? '开启补帧或片源超过 1080p 时，最高输出 4K。'
+              : '适合低分辨率片源，最高输出 8K。'}
+            达到上限后，继续提高倍率不会增加输出像素。
+          </Typography>
+        )}
       </InkSection>
 
       {/* Divider */}

@@ -18,6 +18,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
+pub mod pacing_bench;
+
 const PLAYBACK_STATE_EVENT: &str = "playback-state";
 const GPU_TELEMETRY_EVENT: &str = "gpu-telemetry";
 const VIDEO_PREFETCH_FRAMES: usize = 3;
@@ -73,6 +75,21 @@ struct SharedControls {
     compare_seq: AtomicU64,
     clock: MasterClock,
     shutdown_started: AtomicBool,
+}
+
+impl SharedControls {
+    fn new(muted: bool) -> Self {
+        let clock = MasterClock::new();
+        clock.set_muted(muted);
+        Self {
+            enhance: Mutex::new(EnhanceConfig::default()),
+            compare: Mutex::new(CompareConfig::default()),
+            pending_resize: Mutex::new(None),
+            compare_seq: AtomicU64::new(0),
+            clock,
+            shutdown_started: AtomicBool::new(false),
+        }
+    }
 }
 
 struct DecodedVideoItem {
@@ -790,19 +807,7 @@ impl PlaybackEngine {
             output_height: 0,
         }));
 
-        let clock = MasterClock::new();
-        if initial_muted {
-            clock.set_muted(true);
-        }
-
-        let shared = Arc::new(SharedControls {
-            enhance: Mutex::new(EnhanceConfig::default()),
-            compare: Mutex::new(CompareConfig::default()),
-            pending_resize: Mutex::new(None),
-            compare_seq: AtomicU64::new(0),
-            clock,
-            shutdown_started: AtomicBool::new(false),
-        });
+        let shared = Arc::new(SharedControls::new(initial_muted));
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
 
@@ -1209,11 +1214,7 @@ impl TelemetryTracker {
             } else {
                 self.frames_per_step = 0.0;
             }
-            let now = Instant::now();
-            for _ in 0..m.frames_presented {
-                self.presented_times.push_back(now);
-            }
-            self.prune_fps_window(now);
+            self.prune_fps_window(Instant::now());
         }
         if enhance.fi_enabled {
             self.rife_pairs_total += 1;
@@ -1260,11 +1261,11 @@ impl TelemetryTracker {
         if n < 2 {
             return n as f32;
         }
-        let span = now
+        let span = self.presented_times.back().unwrap()
             .saturating_duration_since(*self.presented_times.front().unwrap())
             .as_secs_f32()
             .max(0.05);
-        (n as f32) / span
+        (n - 1) as f32 / span
     }
 
     fn sync_snapshot(
@@ -1605,6 +1606,7 @@ fn playback_thread_main(
             let _ = pipeline.record_stream_event(start_ev);
         }
 
+        let before_step = tracker.presented_times.len();
         let step_res = pipeline.process_and_present_enhance_budgeted(
             &next_frame,
             enhance,
@@ -1614,7 +1616,7 @@ fn playback_thread_main(
             allow_rife,
             Some(frame_budget_us),
             |target_pts_us, is_subframe, wait_until_due| {
-                pace_frame_or_subframe(
+                let action = pace_frame_or_subframe(
                     &shared,
                     &cmd_rx,
                     &mut interrupt_cmd,
@@ -1622,12 +1624,19 @@ fn playback_thread_main(
                     target_pts_us,
                     is_subframe,
                     wait_until_due,
-                )
+                );
+                // Record each actual submission decision, not the estimates
+                // before inference or a burst of identical times after the pair.
+                if wait_until_due && action == PaceAction::Present {
+                    tracker.presented_times.push_back(Instant::now());
+                }
+                action
             },
         );
 
         match step_res {
             Ok(metrics) => {
+                tracker.presented_times.truncate(before_step + metrics.frames_presented as usize);
                 if metrics.interrupted {
                     if let Ok(pair) = fence_pair {
                         m.recycle_fence_pair(pair);
@@ -1659,6 +1668,7 @@ fn playback_thread_main(
                 }
             }
             Err(err) => {
+                tracker.presented_times.truncate(before_step);
                 if let Ok(pair) = fence_pair {
                     m.recycle_fence_pair(pair);
                 }
@@ -2442,48 +2452,38 @@ fn pace_frame_or_subframe(
     is_subframe: bool,
     wait_until_due: bool,
 ) -> PaceAction {
-    if !shared.clock.is_playing() {
-        return PaceAction::Interrupt;
-    }
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        match cmd {
-            EngineCmd::Wake => continue,
-            other => {
-                *interrupt_cmd = Some(other);
-                return PaceAction::Interrupt;
-            }
-        }
-    }
-
     let target_secs = (target_pts_us.max(0) as f64) / 1_000_000.0;
     loop {
         if !shared.clock.is_playing() {
             return PaceAction::Interrupt;
         }
-        let rate = f64::from(shared.clock.rate()).clamp(0.25, 4.0);
-        let pos_secs = shared.clock.pacing_position_secs();
-        let diff_secs = target_secs - pos_secs;
-        if is_subframe && diff_secs < -0.012 * rate {
-            return PaceAction::SkipSubframe;
-        }
-        if !wait_until_due || diff_secs <= 0.002 {
-            return PaceAction::Present;
-        }
-        let wait_ms = ((diff_secs / rate) * 1000.0).min(15.0).max(1.0);
-        match cmd_rx.recv_timeout(Duration::from_millis(wait_ms as u64)) {
-            Ok(cmd) => match cmd {
-                EngineCmd::Wake => continue,
-                other => {
-                    *interrupt_cmd = Some(other);
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(EngineCmd::Wake) => continue,
+                Ok(cmd) => {
+                    *interrupt_cmd = Some(cmd);
                     return PaceAction::Interrupt;
                 }
-            },
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                *exit_requested = true;
-                return PaceAction::Interrupt;
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *exit_requested = true;
+                    return PaceAction::Interrupt;
+                }
             }
         }
+        let rate = f64::from(shared.clock.rate()).clamp(0.25, 4.0);
+        let remaining = (target_secs - shared.clock.pacing_position_secs()) / rate;
+        if is_subframe && remaining < -0.012 {
+            return PaceAction::SkipSubframe;
+        }
+        if !wait_until_due || remaining <= 0.00025 {
+            return PaceAction::Present;
+        }
+        // On Windows mpsc timeouts can overshoot by a scheduler tick (15.6 ms),
+        // longer than a whole 96/120/144 Hz frame. Rust's Windows sleep uses a
+        // high-resolution waitable timer. Recheck commands and the audio clock
+        // every 4 ms, without spinning or changing the system timer resolution.
+        std::thread::sleep(Duration::from_secs_f64((remaining - 0.00020).min(0.004)));
     }
 }
 
@@ -2597,14 +2597,7 @@ mod tests {
 
     fn make_test_shared() -> (Arc<SharedControls>, mpsc::Sender<EngineCmd>, mpsc::Receiver<EngineCmd>) {
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let shared = Arc::new(SharedControls {
-            enhance: Mutex::new(EnhanceConfig::default()),
-            compare: Mutex::new(CompareConfig::default()),
-            pending_resize: Mutex::new(None),
-            compare_seq: AtomicU64::new(0),
-            clock: MasterClock::new(),
-            shutdown_started: AtomicBool::new(false),
-        });
+        let shared = Arc::new(SharedControls::new(true));
         (shared, cmd_tx, cmd_rx)
     }
 

@@ -99,6 +99,25 @@ fn nvidia_adapter_selection_and_d3d11_device_creation() {
 }
 
 #[test]
+fn supersampled_display_retains_thin_strokes() {
+    // 4:1 reduction like 8K -> 1080p. A single bilinear fetch at each pixel
+    // center would miss the white column completely.
+    let mut presenter = CudaD3D11Presenter::new_offscreen(160, 90, None).unwrap();
+    let cuda = presenter.cuda_api().clone();
+    let stream = cuda.stream_create().unwrap();
+    let pattern = [255u8, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+        .repeat(160 * 360);
+    let ptr = cuda.mem_alloc(pattern.len()).unwrap();
+    cuda.memcpy_htod(ptr, &pattern).unwrap();
+    presenter.present_cuda_rgba8(ptr, 640, 360, 640 * 4, stream, 0).unwrap();
+    let frame = presenter.capture_output_screenshot().unwrap();
+    assert_near_rgb(sample_rgba(&frame.rgba, 160, 80, 45), [64, 64, 64, 255], 2, "4x area filter");
+    cuda.stream_synchronize(stream).unwrap();
+    cuda.mem_free(ptr).unwrap();
+    cuda.stream_destroy(stream).unwrap();
+}
+
+#[test]
 fn zero_copy_cuda_d3d11_offscreen_render_readback_and_png_export() {
     let video_w = 640u32;
     let video_h = 360u32;

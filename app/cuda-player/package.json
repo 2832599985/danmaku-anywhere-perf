@@ -11,6 +11,9 @@
     "tauri": "tauri",
     "test": "vitest run",
     "test:smoke": "node ./e2e/ui-smoke.mjs",
+    "bench:pacing": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/bench-pacing.ps1",
+    "bench:flicker": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/bench-flicker.ps1",
+    "bench:edges": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/bench-flicker.ps1 -Edges",
     "type-check": "tsc --noEmit",
     "lint": "biome check --write",
     "lint:ci": "biome ci"

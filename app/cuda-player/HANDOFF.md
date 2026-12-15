@@ -51,6 +51,12 @@
 
 ## 3. 已验证指标与测试结果
 
+> 2026-12-15 新增帧节奏回归检查：改动 FI、播放时钟、等待策略或呈现后，发布前单独运行 `corepack pnpm -C app/cuda-player bench:pacing`。六组必须全部通过，勿与其他 GPU 任务并行。指标、阈值和初始基线见 [PERF_TRIALS.md](PERF_TRIALS.md#帧节奏回归门槛)。
+>
+> 改动补帧、超分、缩放或静态细节保护时，另行运行 `corepack pnpm -C app/cuda-player bench:flicker`，确认[画面内字幕闪烁回归](PERF_TRIALS.md#画面内字幕闪烁回归)九组通过。帧时间稳定不代表笔画亮度稳定。
+>
+> 4K/8× 超分同时开补帧的移动轮廓另用 `corepack pnpm -C app/cuda-player bench:edges` 验证。16×、32× 的 8K 输出条件及测试数据见 `PERF_TRIALS.md`。
+
 ### 3.1 测试与构建基线
 - **Rust 全工作区测试**（`cargo test --manifest-path "app/cuda-player/Cargo.toml" --workspace -- --test-threads=1`）：
   - 总计：`116 passed; 0 failed; 1 ignored`（`subtitle::speech::tests::real_detector_finds_speech` 需外部模型故按预期 ignored）

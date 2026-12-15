@@ -428,6 +428,46 @@ mod tests {
     }
 
     #[test]
+    fn rife_graph_rotating_outputs_and_resolution_changes_match_dynamic() {
+        let driver = CudaDriver::global().unwrap();
+        let stream = driver.create_stream().unwrap();
+        let s = stream.handle();
+        let mut cfg = SessionConfig::with_stream(s);
+        cfg.trt_cuda_graph_enable = true;
+        let mut graph = RifeRunner::load_with_config(cfg).unwrap();
+        let mut dynamic = RifeRunner::load_default(s).unwrap();
+        assert!(graph.session().uses_trt_graph());
+        let max = 3 * 1280 * 768 * 2;
+        let alloc = || CudaVramBuffer::new(driver.clone(), max).unwrap();
+        let frames = [alloc(), alloc(), alloc()];
+        let targets = [alloc(), alloc()];
+        let reference = alloc();
+        for (w,h) in [(1280,720), (640,360), (1280,720)] {
+            let (pw,ph) = graph.padded_dims(w,h).unwrap();
+            let len = (pw*ph*3) as usize;
+            for (i, f) in frames.iter().enumerate() {
+                upload_nchw_pattern(&driver, f.ptr(), pw, ph, TensorDtype::Fp16, 170.0*i as f32, s);
+            }
+            for i in 0..6 {
+                let t = [0.25,0.5,0.75][i%3];
+                let target = targets[i%2].ptr();
+                driver.memset_d16_async(target, 0x7e00, max/2, s).unwrap();
+                for (runner, dst) in [(&mut dynamic,reference.ptr()),(&mut graph,target)] {
+                    runner.run_with_ptrs(frames[i%3].ptr(), frames[(i+1)%3].ptr(), dst, pw, ph, t, s, false).unwrap();
+                }
+                let mut actual = vec![0u16;max/2];
+                let mut expected = vec![0u16;len];
+                driver.memcpy_dtoh_async(&mut actual,target,s).unwrap();
+                driver.memcpy_dtoh_async(&mut expected,reference.ptr(),s).unwrap();
+                stream.synchronize().unwrap();
+                assert!(actual[..len] == expected, "stale graph output at {w}x{h}, step {i}");
+                assert!(actual[len..].iter().all(|v| *v == 0x7e00));
+            }
+            if w == 640 { assert!(!graph.session().uses_trt_graph()); }
+        }
+    }
+
+    #[test]
     fn ort_sr_runner_zero_copy_640x360_and_1280x720() {
         let manifest = ModelsManifest::load_default().expect("load manifest");
         let sr_path = manifest.resolve_sr_path();
@@ -993,6 +1033,24 @@ mod tests {
             r_stats.gpu_ms
         );
         assert!(r_nz > 1000);
+
+        if rife_cuda.schema() == RifeSchemaKind::Packed11Ch {
+            let (a, b) = rife_cuda.staged_pair(pw, ph).unwrap();
+            assert!(rife_cuda.staged_pair(pw, ph + 1).is_none());
+            let mut render = |left, right| {
+                rife_cuda.run_with_ptrs(
+                    left, right, ext_out.ptr(), pw, ph, 0.75, stream.handle(), true,
+                ).unwrap();
+                let mut out = vec![0u8; bytes];
+                driver.memcpy_dtoh_async(&mut out, ext_out.ptr(), stream.handle()).unwrap();
+                driver.synchronize_stream(stream.handle()).unwrap();
+                out
+            };
+            let staged = render(a, b);
+            assert!(staged == render(ext_f0.ptr(), ext_f1.ptr()));
+            assert!(staged != render(ext_f1.ptr(), ext_f0.ptr()));
+            assert!(staged != render(a, b), "new pair must replace the old contents");
+        }
 
         // 3. Error recovery (bad pointer leaves IoBinding clean so next valid run succeeds) +
         //    from_existing_context preserves caller primary CUcontext without releasing it on drop.

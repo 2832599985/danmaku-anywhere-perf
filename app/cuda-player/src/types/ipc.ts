@@ -20,6 +20,8 @@ export type TargetScale =
   | 'x2'
   | 'x4'
   | 'x8'
+  | 'x16'
+  | 'x32'
   | '720p'
   | '1080p'
   | '2k'

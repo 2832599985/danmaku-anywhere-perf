@@ -448,6 +448,10 @@ impl AdaptiveOrtSession {
         self.cached_bindings.len()
     }
 
+    pub fn uses_trt_graph(&self) -> bool {
+        self.config.trt_cuda_graph_enable && self.active_ep != ActiveEp::Cuda
+    }
+
     /// Clears any cached and scratch input/output `OrtValue` references held by `OrtIoBinding`.
     /// Must be called before reallocating or freeing underlying CUDA VRAM buffers.
     pub fn clear_bindings(&mut self) {
@@ -474,6 +478,16 @@ impl AdaptiveOrtSession {
         inputs: &[BoundTensorSpec<'_>],
         outputs: &[BoundTensorSpec<'_>],
     ) -> Result<()> {
+        // TensorRT replay is tied to the original bindings, even after ORT
+        // clears its IO cache. Never replay into a new pointer or shape.
+        if self.uses_trt_graph() && self.has_run_successfully
+            && !self.cached_bindings.first().is_some_and(|b| b.matches(inputs, outputs))
+        {
+            crate::CudaDriver::global()?.synchronize_stream(self.config.stream)?;
+            let mut dynamic = self.config.clone();
+            dynamic.trt_cuda_graph_enable = false;
+            *self = Self::load(&self.model_path, dynamic)?;
+        }
         match self.run_bound_once(inputs, outputs) {
             Ok(()) => {
                 self.has_run_successfully = true;

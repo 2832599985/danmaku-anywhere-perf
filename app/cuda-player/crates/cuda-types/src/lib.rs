@@ -192,6 +192,8 @@ pub enum TargetScale {
     X2,
     X4,
     X8,
+    X16,
+    X32,
     #[serde(rename = "720p")]
     P720,
     #[serde(rename = "1080p")]
@@ -277,7 +279,8 @@ impl EnhanceConfig {
         self.sr_enabled && matches!(self.sr_quality, SrQuality::Quality | SrQuality::Ultra)
     }
 
-    /// Resolves even target output dimensions clamped safely within 4K UHD (`3840x2160`) for 8 GB VRAM.
+    /// High multipliers allow 8K supersampling for low-resolution sources.
+    /// FI needs extra render surfaces and a much shorter frame budget.
     pub fn resolve_output_dims(self, src_w: u32, src_h: u32) -> (u32, u32) {
         let sw = src_w.max(2);
         let sh = src_h.max(2);
@@ -289,6 +292,8 @@ impl EnhanceConfig {
             TargetScale::X2 => (sw.saturating_mul(2), sh.saturating_mul(2)),
             TargetScale::X4 => (sw.saturating_mul(4), sh.saturating_mul(4)),
             TargetScale::X8 => (sw.saturating_mul(8), sh.saturating_mul(8)),
+            TargetScale::X16 => (sw.saturating_mul(16), sh.saturating_mul(16)),
+            TargetScale::X32 => (sw.saturating_mul(32), sh.saturating_mul(32)),
             TargetScale::P720 => {
                 let h = 720u32;
                 let w = ((sw as f64) * (h as f64) / (sh as f64)).round() as u32;
@@ -311,10 +316,11 @@ impl EnhanceConfig {
             }
         };
 
-        const MAX_W: f64 = 3840.0;
-        const MAX_H: f64 = 2160.0;
-        let scale_down = (MAX_W / (raw_w.max(2) as f64))
-            .min(MAX_H / (raw_h.max(2) as f64))
+        let extended = matches!(self.target_scale, TargetScale::X16 | TargetScale::X32)
+            && !self.fi_enabled && sw <= 1920 && sh <= 1080;
+        let (max_w, max_h) = if extended { (7680.0, 4320.0) } else { (3840.0, 2160.0) };
+        let scale_down = (max_w / (raw_w.max(2) as f64))
+            .min(max_h / (raw_h.max(2) as f64))
             .min(1.0);
         let w = (((raw_w as f64) * scale_down).round() as u32).max(2) & !1;
         let h = (((raw_h as f64) * scale_down).round() as u32).max(2) & !1;
@@ -620,6 +626,15 @@ mod tests {
         assert_eq!(cfg.resolve_output_dims(1920, 1080), (3840, 2160));
         cfg.target_scale = TargetScale::X8;
         assert_eq!(cfg.resolve_output_dims(480, 270), (3840, 2160));
+        for (scale, factor) in [(TargetScale::X16, 16), (TargetScale::X32, 32)] {
+            cfg.target_scale = scale;
+            assert_eq!(cfg.resolve_output_dims(120, 66), (120 * factor, 66 * factor));
+            assert_eq!(cfg.resolve_output_dims(1920, 1080), (3840, 2160));
+            let solo = EnhanceConfig { fi_enabled: false, ..cfg };
+            assert_eq!(solo.resolve_output_dims(1920, 1080), (7680, 4320));
+            assert_eq!(solo.resolve_output_dims(1440, 1080), (5760, 4320));
+            assert_eq!(solo.resolve_output_dims(3840, 2160), (3840, 2160));
+        }
         cfg.target_scale = TargetScale::P720;
         assert_eq!(cfg.resolve_output_dims(640, 360), (1280, 720));
         cfg.target_scale = TargetScale::P1080;

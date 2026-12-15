@@ -204,6 +204,17 @@ const run = async () => {
     await settingsPage
       .getByRole('button', { name: '8×', exact: true })
       .waitFor()
+    for (const factor of [16, 32]) {
+      await settingsPage
+        .getByRole('button', { name: `${factor}×`, exact: true })
+        .click()
+      assert.equal(
+        await page.evaluate(
+          () => window.__player.store.getState().upscale.targetResolution
+        ),
+        `x${factor}`
+      )
+    }
     await settingsPage
       .getByRole('button', { name: '170', exact: true })
       .waitFor()

@@ -57,6 +57,8 @@ const SCALE_LABEL: Record<TargetResolution, string> = {
   x2: '2×',
   x4: '4×',
   x8: '8×',
+  x16: '16×',
+  x32: '32×',
   '720p': '720p',
   '1080p': '1080p',
   '2k': '2K',

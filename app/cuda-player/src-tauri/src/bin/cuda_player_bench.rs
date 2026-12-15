@@ -78,7 +78,11 @@ fn run_clip_mode(
 
     // Warmup 1 frame (loads ORT session & compiles/warms TensorRT cache for this resolution)
     // before the timed streaming pass.
-    pipeline.ensure_mode_ready(mode);
+    // Warm up the same resolution-dependent session as the desktop player.
+    pipeline.ensure_enhance_ready_for_frame(
+        cuda_types::EnhanceConfig::from_legacy_ai_mode(mode),
+        Some((info.width, info.height)),
+    );
     pipeline.reset_temporal();
     {
         let mut warm_demux = Demuxer::open(clip_path).map_err(|e| e.to_string())?;
@@ -282,6 +286,13 @@ fn run_clip_mode(
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--pacing") {
+        if let Err(err) = danmaku_cuda_player_lib::engine::pacing_bench::run() {
+            eprintln!("Pacing benchmark failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut max_frames: Option<u32> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {

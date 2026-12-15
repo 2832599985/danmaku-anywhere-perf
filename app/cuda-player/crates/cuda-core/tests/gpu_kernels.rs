@@ -1114,6 +1114,36 @@ fn test_nchw_resize_sharpen_and_blend_lerp() {
     let out = rgba.download_to_vec().expect("download rgba");
     // 0.4 * 255 = 102
     assert_rgba_near(&out, out_w, 90, 60, (102, 102, 102), 3);
+
+    // Real SR tensors are padded. Poison the border and exercise partial
+    // blocks, reversed color order and a pitched destination on all fast paths.
+    let (cw, ch) = (54u32, 42u32);
+    for y in 0..th {
+        for x in 0..tw {
+            if x >= cw || y >= ch {
+                for c in 0..3 {
+                    host_a[c * plane + (y * tw + x) as usize] = 1.0;
+                }
+            }
+        }
+    }
+    buf_a.upload_pod_async(&host_a, stream.handle()).unwrap();
+    for (w, h) in [(cw, ch), (36, 28), (27, 21)] {
+        let pitch = (w + 5) * 4;
+        kernels.nchw_resize_sharpen_to_rgba8(
+            buf_a.ptr(), TensorDtype::Fp32, tw, th, cw, ch, ChannelOrder::Bgr,
+            rgba.ptr(), pitch, w, h,
+            AnimeSharpenConfig { sharpen_strength: 0.35, line_darken: 0.12 },
+            stream.handle(),
+        ).unwrap();
+        stream.synchronize().unwrap();
+        let pixels = rgba.download_to_vec().unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                assert_rgba_near(&pixels, pitch / 4, x, y, (153, 102, 51), 1);
+            }
+        }
+    }
 }
 
 fn pq_oetf(nits: f64) -> f64 {
@@ -1676,7 +1706,9 @@ fn test_benchmark_1080p_to_2k_4k_kernels() {
     let dst_2k = ctx.alloc((out_2k_pitch * out_2k_h) as usize).expect("alloc 2k");
 
     let nchw_1080_f16 = ctx.alloc((src_w * align_up(src_h, 16) * 3 * 2) as usize).expect("nchw 1080");
-    let nchw_4k_f16 = ctx.alloc((out_4k_w * out_4k_h * 3 * 2) as usize).expect("nchw 4k");
+    let nchw_4k_f16 = ctx.alloc((out_4k_w * 2176 * 3 * 2) as usize).expect("nchw 4k");
+    kernels.decoded_to_nchw(&nv12.frame, nchw_4k_f16.ptr(), TensorDtype::Fp16,
+        out_4k_w, 2176, out_4k_w, out_4k_h, ChannelOrder::Rgb, stream.handle()).unwrap();
 
     let iters = 20u32;
     // Stabilize GPU boost P-state before timing individual kernels.
@@ -1715,8 +1747,18 @@ fn test_benchmark_1080p_to_2k_4k_kernels() {
         kernels.decoded_to_nchw(&nv12.frame, nchw_1080_f16.ptr(), TensorDtype::Fp16, 1920, 1088, 1920, 1080, ChannelOrder::Rgb, stream.handle()).unwrap();
     });
     run_bench("nchw_f16_to_rgba8 (4K)", &stream, &timer, iters, || {
-        kernels.nchw_to_rgba8(nchw_4k_f16.ptr(), TensorDtype::Fp16, out_4k_w, out_4k_h, dst_4k.ptr(), out_4k_pitch, out_4k_w, out_4k_h, ChannelOrder::Rgb, stream.handle()).unwrap();
+        kernels.nchw_to_rgba8(nchw_4k_f16.ptr(), TensorDtype::Fp16, out_4k_w, 2176, dst_4k.ptr(), out_4k_pitch, out_4k_w, out_4k_h, ChannelOrder::Rgb, stream.handle()).unwrap();
     });
+    for (width, height) in [(3840, 2160), (2560, 1440), (1920, 1080)] {
+        let name = format!("AI post 4K -> {width}x{height}");
+        run_bench(&name, &stream, &timer, iters, || {
+            kernels.nchw_resize_sharpen_to_rgba8(
+                nchw_4k_f16.ptr(), TensorDtype::Fp16, out_4k_w, 2176, out_4k_w,
+                out_4k_h, ChannelOrder::Rgb, dst_4k.ptr(), width * 4, width, height,
+                AnimeSharpenConfig { sharpen_strength: 0.15, line_darken: 0.08 }, stream.handle(),
+            ).unwrap();
+        });
+    }
     run_bench("compare_split_rgba8 (4K)", &stream, &timer, iters, || {
         kernels.compare_split_rgba8_by_ratio(orig_4k.ptr(), dst_4k.ptr(), out_4k_pitch, out_4k_w, out_4k_h, 0.5, stream.handle()).unwrap();
     });
@@ -1817,6 +1859,65 @@ fn test_anime4k_ssaa_downscale_boundary_rounding_no_oob() {
     let host = dst.download_to_vec().expect("download");
     assert_eq!(host[3], 255);
     workspace.release();
+}
+
+#[test]
+fn vl_tensor_core_full_network_parity() {
+    let ctx = CudaContext::retain_primary(0).unwrap();
+    if ctx.device().compute_capability().0 < 8 { return; }
+    let stream = ctx.create_stream().unwrap();
+    let reference = VideoCudaKernels::compile_with_vl_mma(&ctx, false).unwrap();
+    let tensor = VideoCudaKernels::compile_with_vl_mma(&ctx, true).unwrap();
+    let mut work = Anime4kWorkspace::new(&ctx).unwrap();
+    // Partial tiles on both axes exercise the warp-uniform MMA and masked stores.
+    let (w, h) = (638u32, 358u32);
+    let source = build_synthetic_anime_nv12(&ctx, &stream, w, h);
+    let output = ctx.alloc((w * h * 16) as usize).unwrap();
+    for scene in 0..3 {
+        if scene == 1 {
+            let mut state = 27u32;
+            let data: Vec<u8> = (0..source._buf.size_bytes()).map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            }).collect();
+            source._buf.upload_sync(&data).unwrap();
+        } else if scene == 2 {
+            let Some(file) = std::env::var_os("VL_NV12_SAMPLE") else { continue };
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(bytes.len(), (w * h * 3 / 2) as usize);
+            let mut pitched = vec![0u8; source._buf.size_bytes()];
+            for (dst, src) in pitched.chunks_mut(source.frame.pitch).zip(bytes.chunks(w as usize)) {
+                dst[..src.len()].copy_from_slice(src);
+            }
+            source._buf.upload_sync(&pitched).unwrap();
+        }
+        for mode in [SrMode::A,SrMode::B,SrMode::C,SrMode::Aa,SrMode::Bb,SrMode::Ca] {
+            for tier in [SrQuality::Quality, SrQuality::Ultra] {
+                let mut render = |kernels: &VideoCudaKernels| {
+                    kernels.anime4k_decoded_to_rgba8(
+                        &source.frame, output.ptr(), w * 8, w * 2, h * 2,
+                        Anime4kConfig::from_enhance(tier, mode), &mut work, stream.handle(),
+                    ).unwrap();
+                    stream.synchronize().unwrap();
+                    output.download_to_vec().unwrap()
+                };
+                let a = render(&reference);
+                let b = render(&tensor);
+                let mut peak = 0;
+                let mut total = 0u64;
+                let mut large = 0;
+                for (x,y) in a.iter().zip(b.iter()) {
+                    let d = x.abs_diff(*y);
+                    peak = peak.max(d);
+                    total += d as u64;
+                    large += (d > 2) as usize;
+                }
+                let mean = total as f64 / (w*h*12) as f64;
+                println!("PARITY scene={scene} {tier:?} {mode:?} mae={mean:.5} peak={peak} gt2={large}");
+                assert!(mean < 0.1 && peak <= 2);
+            }
+        }
+    }
 }
 
 #[test]
@@ -2033,6 +2134,74 @@ fn test_nchw_condition_deband_bilateral_and_edge_preservation() {
         .filter(|(x, y)| (*x - *y).abs() > 1e-4)
         .count();
     assert!(diff > 50, "condition modes should produce distinct tensors");
+}
+
+#[test]
+fn stable_details_do_not_freeze_changed_pixels_or_compare_side() {
+    let ctx = CudaContext::retain_primary(0).unwrap();
+    let kernels = VideoCudaKernels::compile(&ctx).unwrap();
+    let stream = ctx.create_stream().unwrap();
+    let (w, h) = (68u32, 38u32);
+    let pixels = (w*h) as usize;
+    let history = ctx.alloc(4*pixels).unwrap();
+    let mask = ctx.alloc(pixels).unwrap();
+    let anchor = ctx.alloc(4*pixels).unwrap();
+    let dst = ctx.alloc(4*pixels).unwrap();
+    let black = (0,0,0);
+    let white = (255,255,255);
+    for upload in [upload_nv12_quadrants, upload_p016_quadrants] {
+        let old = upload(&ctx,w,h,256,black,white,black,white);
+        // Same black/white edge on top, inverted below.
+        let new = upload(&ctx,w,h,256,black,white,white,black);
+        let s = stream.handle();
+        kernels.fi_detail_history(&old.frame,&history,&mask,false,s).unwrap();
+        kernels.fi_detail_history(&new.frame,&history,&mask,true,s).unwrap();
+        // Populate anchor with the actual static top-half black/white edge (left=20, right=240)
+        // and a static mid-gray region on the far left (160) so we test BOTH static detail
+        // restoration AND moving-outline occlusion protection.
+        let mut anchor_host = vec![0u8; pixels * 4];
+        let mut dst_host = vec![0u8; pixels * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                let av = if x < (w as usize / 2) { 20u8 } else { 240u8 };
+                anchor_host[idx..idx + 4].copy_from_slice(&[av, av, av, 255]);
+                // Simulated blurred static edge in dst (mid-gray 60 lies inside [20, 240] envelope)
+                dst_host[idx..idx + 4].copy_from_slice(&[60, 60, 60, 255]);
+            }
+        }
+        anchor.upload_sync(&anchor_host).unwrap();
+        dst.upload_sync(&dst_host).unwrap();
+        kernels.fi_restore_details(&mask,(w,h),&anchor,&dst,(w,h),w/2,s).unwrap();
+        stream.synchronize().unwrap();
+        let output = dst.download_to_vec().unwrap();
+        let at = |x: u32,y: u32| output[((y*w+x)*4) as usize];
+        assert_eq!(at(33,8),20,"stable outline should match keyframe");
+        assert_eq!(at(34,8),60,"compare side must remain untouched");
+        assert_eq!(at(33,30),60,"moving outline must not be frozen");
+        assert_eq!(at(9,8),60,"flat area must allow motion through it");
+
+        // Occlusion gate: when a static bright-gray edge (anchor=[150, 210]) is crossed at t=0.5
+        // by a moving thick black character outline (dst=20), anchor MUST NOT punch a hole in dst!
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                let av = if x < (w as usize / 2) { 150u8 } else { 210u8 };
+                anchor_host[idx..idx + 4].copy_from_slice(&[av, av, av, 255]);
+                dst_host[idx..idx + 4].copy_from_slice(&[20, 20, 20, 255]);
+            }
+        }
+        anchor.upload_sync(&anchor_host).unwrap();
+        dst.upload_sync(&dst_host).unwrap();
+        kernels.fi_restore_details(&mask,(w,h),&anchor,&dst,(w,h),w/2,s).unwrap();
+        stream.synchronize().unwrap();
+        let occ_out = dst.download_to_vec().unwrap();
+        assert_eq!(
+            occ_out[((8 * w + 33) * 4) as usize],
+            20,
+            "moving black contour crossing static edge must not be overwritten by anchor"
+        );
+    }
 }
 
 #[test]

@@ -63,8 +63,23 @@ Texture2D<float4> videoTex : register(t0);
 SamplerState videoSampler : register(s0);
 
 float4 PSMain(VSOut input) : SV_TARGET {
-    float3 rgb = videoTex.Sample(videoSampler, input.uv).rgb;
-    return float4(rgb, 1.0);
+    // The interop texture has no mip chain. Average the actual pixel footprint
+    // when supersampling (e.g. 8K -> 1080p), rather than dropping thin lines.
+    uint w, h;
+    videoTex.GetDimensions(w, h);
+    float2 footprint = abs(float2(ddx(input.uv.x), ddy(input.uv.y)));
+    float ratio = max(footprint.x * w, footprint.y * h);
+    if (ratio <= 1.25)
+        return float4(videoTex.SampleLevel(videoSampler, input.uv, 0).rgb, 1.0);
+    int side = min(4, max(2, (int)ceil(ratio * 0.5 - 0.005)));
+    float3 sum = 0.0;
+    [loop] for (int y = 0; y < side; ++y) {
+        [loop] for (int x = 0; x < side; ++x) {
+            float2 offset = ((float2(x, y) + 0.5) / side - 0.5) * footprint;
+            sum += videoTex.SampleLevel(videoSampler, input.uv + offset, 0).rgb;
+        }
+    }
+    return float4(sum / (side * side), 1.0);
 }
 "#;
 

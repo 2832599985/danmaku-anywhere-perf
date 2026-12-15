@@ -1,4 +1,4 @@
-use crate::driver::{CudaBuffer, CudaContext, CudaFunction, CudaModule, CudaTimer};
+use crate::driver::{CudaBuffer, CudaContext, CudaFunction, CudaModule, CudaStream, CudaTimer};
 use crate::error::{CudaError, Result};
 use crate::nvrtc::{compile_and_load_module, CompiledPtx};
 use crate::vl_weights::{
@@ -11,6 +11,8 @@ use cuda_types::{
     SrMode, SrQuality, TensorDtype,
 };
 use std::ffi::c_void;
+
+mod fi_details;
 
 pub const VIDEO_OPS_CU: &str = include_str!("../kernels/video_ops.cu");
 
@@ -361,7 +363,15 @@ pub struct VideoCudaKernels {
     fn_compare_overlay_decoded: CudaFunction,
     fn_anime_sharpen_2x: CudaFunction,
     fn_frame_diff_reduce: CudaFunction,
+    fn_tensor_mismatch: CudaFunction,
+    fn_fi_history: CudaFunction,
+    fn_fi_mask: CudaFunction,
+    fn_fi_restore: CudaFunction,
+    fn_fi_contour: CudaFunction,
+    fn_sr_changed_bounds: CudaFunction,
     fn_nchw_resize_sharpen: CudaFunction,
+    fn_nchw_native_sharpen: CudaFunction,
+    fn_nchw_downsample: CudaFunction,
     fn_nchw_blend_lerp: CudaFunction,
     fn_nchw_condition: CudaFunction,
     fn_a4k_yuv_clamp_f16: CudaFunction,
@@ -377,6 +387,7 @@ pub struct VideoCudaKernels {
     fn_a4k_cnn_upscale_x2_f16: CudaFunction,
     fn_a4k_cnn_vl_layer0_f16: CudaFunction,
     fn_a4k_cnn_vl_hidden_f16: CudaFunction,
+    fn_vl_reference: CudaFunction,
     fn_a4k_cnn_vl_restore_out_f16: CudaFunction,
     fn_a4k_cnn_vl_upscale_x2_rgba8: CudaFunction,
     fn_a4k_cnn_vl_upscale_x2_f16: CudaFunction,
@@ -386,6 +397,11 @@ pub struct VideoCudaKernels {
 impl VideoCudaKernels {
     /// Compiles (or loads cached PTX for) `kernels/video_ops.cu` targeting `ctx.device().compute_arch()`.
     pub fn compile(ctx: &CudaContext) -> Result<Self> {
+        Self::compile_with_vl_mma(ctx, true)
+    }
+
+    /// Select the scalar reference for parity tests, or Tensor Cores on Ampere and newer.
+    pub fn compile_with_vl_mma(ctx: &CudaContext, enable: bool) -> Result<Self> {
         let (module, ptx_info) = compile_and_load_module(ctx, "video_ops.cu", VIDEO_OPS_CU)?;
         let vl_weights_bytes = std::mem::size_of_val(&A4K_VL_WEIGHTS);
         let vl_weights_buf = CudaBuffer::alloc(ctx, vl_weights_bytes)?;
@@ -406,7 +422,15 @@ impl VideoCudaKernels {
             fn_compare_overlay_decoded: module.get_function("compare_overlay_decoded_to_rgba8")?,
             fn_anime_sharpen_2x: module.get_function("cuda_anime_sharpen_2x_rgba8")?,
             fn_frame_diff_reduce: module.get_function("gpu_frame_diff_reduce")?,
+            fn_tensor_mismatch: module.get_function("gpu_tensor_mismatch")?,
+            fn_fi_history: module.get_function("fi_native_history")?,
+            fn_fi_mask: module.get_function("fi_detail_mask")?,
+            fn_fi_restore: module.get_function("fi_restore_details")?,
+            fn_fi_contour: module.get_function("fi_contour_aa")?,
+            fn_sr_changed_bounds: module.get_function("sr_changed_bounds")?,
             fn_nchw_resize_sharpen: module.get_function("nchw_resize_sharpen_rgba8")?,
+            fn_nchw_native_sharpen: module.get_function("nchw_native_sharpen_rgba8")?,
+            fn_nchw_downsample: module.get_function("nchw_downsample_rgba8")?,
             fn_nchw_blend_lerp: module.get_function("nchw_blend_lerp")?,
             fn_nchw_condition: module.get_function("nchw_condition")?,
             fn_a4k_yuv_clamp_f16: module.get_function("a4k_yuv_clamp_highlights_f16")?,
@@ -421,7 +445,14 @@ impl VideoCudaKernels {
             fn_a4k_cnn_upscale_x2_rgba8: module.get_function("a4k_cnn_upscale_x2_to_rgba8")?,
             fn_a4k_cnn_upscale_x2_f16: module.get_function("a4k_cnn_upscale_x2_to_f16")?,
             fn_a4k_cnn_vl_layer0_f16: module.get_function("a4k_cnn_vl_layer0_f16")?,
-            fn_a4k_cnn_vl_hidden_f16: module.get_function("a4k_cnn_vl_hidden_f16")?,
+            fn_vl_reference: module.get_function("a4k_cnn_vl_hidden_f16")?,
+            fn_a4k_cnn_vl_hidden_f16: module.get_function(
+                if enable && ctx.device().compute_capability().0 >= 8 {
+                    "a4k_cnn_vl_hidden_mma"
+                } else {
+                    "a4k_cnn_vl_hidden_f16"
+                }
+            )?,
             fn_a4k_cnn_vl_restore_out_f16: module.get_function("a4k_cnn_vl_restore_out_f16")?,
             fn_a4k_cnn_vl_upscale_x2_rgba8: module.get_function("a4k_cnn_vl_upscale_x2_to_rgba8")?,
             fn_a4k_cnn_vl_upscale_x2_f16: module.get_function("a4k_cnn_vl_upscale_x2_to_f16")?,
@@ -1165,6 +1196,76 @@ impl VideoCudaKernels {
         }
     }
 
+    /// Bounds of changed FP16 NCHW tiles, [left, top, right, bottom), or None for identical frames.
+    pub fn sr_changed_bounds(
+        &self, a: &CudaBuffer, b: &CudaBuffer, mut width: u32, mut height: u32,
+        scratch: &CudaBuffer, stream: &CudaStream,
+    ) -> Result<Option<[u32; 4]>> {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels == 0 || pixels > u64::from(u32::MAX) / 3
+            || a.size_bytes().min(b.size_bytes()) < pixels as usize * 6 || scratch.size_bytes() < 16
+        {
+            return Err(CudaError::InvalidArgument("invalid SR bounds buffers".into()));
+        }
+        let mut left = a.raw_ptr();
+        let mut right = b.raw_ptr();
+        let mut output = scratch.raw_ptr();
+        let mut args = [
+            std::ptr::from_mut(&mut left).cast(), std::ptr::from_mut(&mut right).cast(),
+            std::ptr::from_mut(&mut width).cast(), std::ptr::from_mut(&mut height).cast(),
+            std::ptr::from_mut(&mut output).cast(),
+        ];
+        scratch.memset_u8_async(0, stream.handle())?;
+        unsafe {
+            self.fn_sr_changed_bounds.launch(
+                [width.div_ceil(16), height.div_ceil(16), 1], [16, 16, 1], 0, stream.handle(), &mut args,
+            )?;
+        }
+        let mut rect = [0u32; 4];
+        scratch.download_async(bytemuck::bytes_of_mut(&mut rect), stream.handle())?;
+        stream.synchronize()?;
+        let [x, y, r, b] = rect;
+        Ok((r != 0).then(|| [width - x, height - y, r.min(width), b.min(height)]))
+    }
+
+    /// An unaligned or incomplete input is never a cache hit.
+    pub fn tensors_identical(
+        &self,
+        a: &CudaBuffer,
+        b: &CudaBuffer,
+        bytes: usize,
+        scratch: &CudaBuffer,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        if bytes == 0 || bytes % 16 != 0 || bytes > a.size_bytes() || bytes > b.size_bytes()
+            || bytes / 16 > u32::MAX as usize || scratch.size_bytes() < 4
+            || (a.raw_ptr() | b.raw_ptr()) & 15 != 0
+        {
+            return Ok(false);
+        }
+        let mut left = a.raw_ptr();
+        let mut right = b.raw_ptr();
+        let mut vectors = (bytes / 16) as u32;
+        let mut flag = scratch.raw_ptr();
+        let mut params = [
+            &mut left as *mut u64 as *mut c_void,
+            &mut right as *mut u64 as *mut c_void,
+            &mut vectors as *mut u32 as *mut c_void,
+            &mut flag as *mut u64 as *mut c_void,
+        ];
+        scratch.memset_u8_async(0, stream.handle())?;
+        unsafe {
+            self.fn_tensor_mismatch.launch(
+                [vectors.div_ceil(256).min(512), 1, 1], [256, 1, 1], 0,
+                stream.handle(), &mut params,
+            )?;
+        }
+        let mut result = [0u8; 4];
+        scratch.download_async(&mut result, stream.handle())?;
+        stream.synchronize()?;
+        Ok(result == [0; 4])
+    }
+
     /// Synchronizes `stream`, downloads the 16-byte reduction output, and evaluates `FrameDiffStats`.
     pub fn read_frame_diff_stats(
         &self,
@@ -1275,8 +1376,19 @@ impl VideoCudaKernels {
             &mut darken as *mut f32 as *mut c_void,
         ];
 
+        let kernel = if content_w == out_w && content_h == out_h
+            && (sharpen > 1e-5 || darken > 1e-5)
+        {
+            &self.fn_nchw_native_sharpen
+        } else if 2 * u64::from(content_w) == 3 * u64::from(out_w)
+            && 2 * u64::from(content_h) == 3 * u64::from(out_h)
+        {
+            &self.fn_nchw_downsample
+        } else {
+            &self.fn_nchw_resize_sharpen
+        };
         unsafe {
-            self.fn_nchw_resize_sharpen.launch(
+            kernel.launch(
                 grid_vec_px(out_w, out_h, 1),
                 [VEC_BLOCK_X, VEC_BLOCK_Y, 1],
                 0,
@@ -2133,6 +2245,7 @@ impl VideoCudaKernels {
         mut height: u32,
         net_offset: usize,
         mut residual_scale: f32,
+        preserve_thresholds: bool,
         feats: &[CudaBuffer],
         vl_pool: &CudaBuffer,
         stream: CuStreamHandle,
@@ -2188,8 +2301,12 @@ impl VideoCudaKernels {
                 &mut layer_off as *mut i32 as *mut c_void,
             ];
             unsafe {
-                self.fn_a4k_cnn_vl_hidden_f16
-                    .launch([grid[0], grid[1].div_ceil(2), 1], [32, 4, 1], 0, stream, &mut ph)?;
+                let kernel = if preserve_thresholds {
+                    &self.fn_vl_reference
+                } else {
+                    &self.fn_a4k_cnn_vl_hidden_f16
+                };
+                kernel.launch([grid[0], grid[1].div_ceil(2), 1], [32, 4, 1], 0, stream, &mut ph)?;
             }
         }
 
@@ -2355,6 +2472,36 @@ impl VideoCudaKernels {
                 &mut params,
             )
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cascade_to_half_output(
+        &self,
+        mut src: u64,
+        (mut width, mut height): (u32, u32),
+        (target_w, target_h): (u32, u32),
+        workspace: &Anime4kWorkspace,
+        stream: CuStreamHandle,
+    ) -> Result<u64> {
+        // Reuse the existing two FP16 surfaces. Only resample a fractional
+        // remainder; don't stretch a 2x network result straight to 8x or 16x.
+        let a = workspace.work_a.raw_ptr();
+        let b = workspace.work_b.raw_ptr();
+        while width <= target_w / 2 && height <= target_h / 2 {
+            let next = if src == a { b } else { a };
+            self.launch_cnn_upscale_x2_f16(
+                src, next, width, height, 0.0, &workspace.feats, stream,
+            )?;
+            src = next;
+            width *= 2;
+            height *= 2;
+        }
+        if (width, height) != (target_w, target_h) {
+            let next = if src == a { b } else { a };
+            self.launch_a4k_half4_resample_f16(src, width, height, next, target_w, target_h, stream)?;
+            src = next;
+        }
+        Ok(src)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2554,20 +2701,9 @@ impl VideoCudaKernels {
                 if super_4x && (out_w % 2 == 0) && (out_h % 2 == 0) {
                     let mid2_w = out_w / 2;
                     let mid2_h = out_h / 2;
-                    let stage2_in = if mid2_w == src_w * 2 && mid2_h == src_h * 2 {
-                        work_b
-                    } else {
-                        self.launch_a4k_half4_resample_f16(
-                            work_b,
-                            src_w * 2,
-                            src_h * 2,
-                            work_a,
-                            mid2_w,
-                            mid2_h,
-                            stream,
-                        )?;
-                        work_a
-                    };
+                    let stage2_in = self.cascade_to_half_output(
+                        work_b, (src_w * 2, src_h * 2), (mid2_w, mid2_h), workspace, stream,
+                    )?;
                     return self.launch_cnn_upscale_x2_rgba8(
                         stage2_in,
                         dst_rgba,
@@ -2609,6 +2745,10 @@ impl VideoCudaKernels {
                     SrMode::Ca => (VL_OFFSET_CNNVL, 0.90f32, VL_OFFSET_DENOISE_X2_VL),
                 };
                 let restored = if cur == work_b { work_a } else { work_b };
+                // A tiny FP16 weight rounding can flip a hard decision in the
+                // following fast restore filter. Keep its input on the reference path.
+                let preserve_thresholds = upscaling && cfg.quality == SrQuality::Quality
+                    && matches!(cfg.mode, SrMode::Aa | SrMode::Bb | SrMode::Ca);
                 if !upscaling || !matches!(cfg.mode, SrMode::C | SrMode::Ca) {
                     self.launch_cnn_vl_restore(
                         cur,
@@ -2617,6 +2757,7 @@ impl VideoCudaKernels {
                         src_h,
                         restore_vl_off,
                         res_scale,
+                        preserve_thresholds,
                         &workspace.feats,
                         &workspace.vl_feat_pool,
                         stream,
@@ -2630,6 +2771,7 @@ impl VideoCudaKernels {
                         src_h,
                         VL_OFFSET_CNNSOFT_VL,
                         0.75,
+                        preserve_thresholds,
                         &workspace.feats,
                         &workspace.vl_feat_pool,
                         stream,
@@ -2713,21 +2855,11 @@ impl VideoCudaKernels {
                 if super_4x && (out_w % 2 == 0) && (out_h % 2 == 0) {
                     let mid2_w = out_w / 2;
                     let mid2_h = out_h / 2;
-                    if mid2_w != cur_w || mid2_h != cur_h {
-                        let resampled = if active_2x == work_a { work_b } else { work_a };
-                        self.launch_a4k_half4_resample_f16(
-                            active_2x,
-                            cur_w,
-                            cur_h,
-                            resampled,
-                            mid2_w,
-                            mid2_h,
-                            stream,
-                        )?;
-                        active_2x = resampled;
-                        cur_w = mid2_w;
-                        cur_h = mid2_h;
-                    }
+                    active_2x = self.cascade_to_half_output(
+                        active_2x, (cur_w, cur_h), (mid2_w, mid2_h), workspace, stream,
+                    )?;
+                    cur_w = mid2_w;
+                    cur_h = mid2_h;
                     if double_2x {
                         let net2 = match cfg.mode {
                             SrMode::Aa | SrMode::Ca => NET_CNNM,
