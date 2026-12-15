@@ -368,6 +368,8 @@ pub struct VideoCudaKernels {
     fn_fi_mask: CudaFunction,
     fn_fi_restore: CudaFunction,
     fn_fi_contour: CudaFunction,
+    fn_fi_ink_match: CudaFunction,
+    fn_fi_occlusion_clean: CudaFunction,
     fn_sr_changed_bounds: CudaFunction,
     fn_nchw_resize_sharpen: CudaFunction,
     fn_nchw_native_sharpen: CudaFunction,
@@ -427,6 +429,8 @@ impl VideoCudaKernels {
             fn_fi_mask: module.get_function("fi_detail_mask")?,
             fn_fi_restore: module.get_function("fi_restore_details")?,
             fn_fi_contour: module.get_function("fi_contour_aa")?,
+            fn_fi_ink_match: module.get_function("fi_ink_match")?,
+            fn_fi_occlusion_clean: module.get_function("fi_occlusion_clean")?,
             fn_sr_changed_bounds: module.get_function("sr_changed_bounds")?,
             fn_nchw_resize_sharpen: module.get_function("nchw_resize_sharpen_rgba8")?,
             fn_nchw_native_sharpen: module.get_function("nchw_native_sharpen_rgba8")?,
@@ -1198,7 +1202,15 @@ impl VideoCudaKernels {
 
     /// Bounds of changed FP16 NCHW tiles, [left, top, right, bottom), or None for identical frames.
     pub fn sr_changed_bounds(
-        &self, a: &CudaBuffer, b: &CudaBuffer, mut width: u32, mut height: u32,
+        &self, a: &CudaBuffer, b: &CudaBuffer, width: u32, height: u32,
+        scratch: &CudaBuffer, stream: &CudaStream,
+    ) -> Result<Option<[u32; 4]>> {
+        self.sr_changed_bounds_tol(a, b, width, height, 0, scratch, stream)
+    }
+
+    /// Bounds of changed FP16 NCHW tiles with optional 8-bit channel tolerance (0 = exact bitwise).
+    pub fn sr_changed_bounds_tol(
+        &self, a: &CudaBuffer, b: &CudaBuffer, width: u32, height: u32, tol_levels: u32,
         scratch: &CudaBuffer, stream: &CudaStream,
     ) -> Result<Option<[u32; 4]>> {
         let pixels = u64::from(width) * u64::from(height);
@@ -1207,12 +1219,28 @@ impl VideoCudaKernels {
         {
             return Err(CudaError::InvalidArgument("invalid SR bounds buffers".into()));
         }
-        let mut left = a.raw_ptr();
-        let mut right = b.raw_ptr();
+        self.sr_changed_bounds_ptrs(a.ptr(), b.ptr(), width, height, tol_levels, scratch, stream)
+    }
+
+    /// Pointer variant of [`sr_changed_bounds_tol`]. Caller guarantees both tensors hold at least
+    /// `3 * width * height * 2` bytes of planar FP16 data.
+    pub fn sr_changed_bounds_ptrs(
+        &self, a: CuDevicePtr, b: CuDevicePtr, mut width: u32, mut height: u32, mut tol_levels: u32,
+        scratch: &CudaBuffer, stream: &CudaStream,
+    ) -> Result<Option<[u32; 4]>> {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels == 0 || pixels > u64::from(u32::MAX) / 3
+            || a.is_null() || b.is_null() || scratch.size_bytes() < 16
+        {
+            return Err(CudaError::InvalidArgument("invalid SR bounds buffers".into()));
+        }
+        let mut left = a.0;
+        let mut right = b.0;
         let mut output = scratch.raw_ptr();
         let mut args = [
             std::ptr::from_mut(&mut left).cast(), std::ptr::from_mut(&mut right).cast(),
             std::ptr::from_mut(&mut width).cast(), std::ptr::from_mut(&mut height).cast(),
+            std::ptr::from_mut(&mut tol_levels).cast(),
             std::ptr::from_mut(&mut output).cast(),
         ];
         scratch.memset_u8_async(0, stream.handle())?;
@@ -1237,14 +1265,29 @@ impl VideoCudaKernels {
         scratch: &CudaBuffer,
         stream: &CudaStream,
     ) -> Result<bool> {
-        if bytes == 0 || bytes % 16 != 0 || bytes > a.size_bytes() || bytes > b.size_bytes()
+        if bytes > a.size_bytes() || bytes > b.size_bytes() {
+            return Ok(false);
+        }
+        self.tensors_identical_ptrs(a.ptr(), b.ptr(), bytes, scratch, stream)
+    }
+
+    /// Pointer variant of [`tensors_identical`]. Caller guarantees both pointers cover `bytes`.
+    pub fn tensors_identical_ptrs(
+        &self,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        bytes: usize,
+        scratch: &CudaBuffer,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        if bytes == 0 || bytes % 16 != 0 || a.is_null() || b.is_null()
             || bytes / 16 > u32::MAX as usize || scratch.size_bytes() < 4
-            || (a.raw_ptr() | b.raw_ptr()) & 15 != 0
+            || (a.0 | b.0) & 15 != 0
         {
             return Ok(false);
         }
-        let mut left = a.raw_ptr();
-        let mut right = b.raw_ptr();
+        let mut left = a.0;
+        let mut right = b.0;
         let mut vectors = (bytes / 16) as u32;
         let mut flag = scratch.raw_ptr();
         let mut params = [

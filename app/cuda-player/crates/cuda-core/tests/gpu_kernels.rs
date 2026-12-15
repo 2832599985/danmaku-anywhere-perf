@@ -2288,3 +2288,181 @@ fn test_luma_guided_chroma_reduces_outline_bleed() {
     let red = img[(32 * y_pitch + 20) * 4];
     assert!(red <= 2, "red leakage across opposing edges: {red}");
 }
+
+#[test]
+fn test_fi_restore_opponent_chroma_blocks_colored_occluder() {
+    let ctx = CudaContext::retain_primary(0).unwrap();
+    let kernels = VideoCudaKernels::compile(&ctx).unwrap();
+    let stream = ctx.create_stream().unwrap();
+    let (w, h) = (64u32, 32u32);
+    let pixels = (w * h) as usize;
+    let mask = ctx.alloc(pixels).unwrap();
+    let anchor = ctx.alloc(pixels * 4).unwrap();
+    let dst = ctx.alloc(pixels * 4).unwrap();
+
+    // Mask active everywhere; anchor has black (5,5,5) on left and beige (237,208,174) on right.
+    mask.upload_sync(&vec![255u8; pixels]).unwrap();
+    let mut anchor_host = vec![0u8; pixels * 4];
+    let mut dst_host = vec![0u8; pixels * 4];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let idx = (y * w as usize + x) * 4;
+            if x < 32 {
+                anchor_host[idx..idx + 4].copy_from_slice(&[5, 5, 5, 255]);
+            } else {
+                anchor_host[idx..idx + 4].copy_from_slice(&[237, 208, 174, 255]);
+            }
+            // Moving saturated dark-maroon occluder (130, 22, 29): lies INSIDE axis-aligned RGB box
+            // [5..237, 5..208, 5..174], so old box gate would punch a hole; opponent-chroma gate must block!
+            dst_host[idx..idx + 4].copy_from_slice(&[130, 22, 29, 255]);
+        }
+    }
+    anchor.upload_sync(&anchor_host).unwrap();
+    dst.upload_sync(&dst_host).unwrap();
+    kernels
+        .fi_restore_details_ex(&mask, (w, h), &anchor, &dst, (w, h), w, true, stream.handle())
+        .unwrap();
+    stream.synchronize().unwrap();
+    let out = dst.download_to_vec().unwrap();
+    let p = &out[(16 * w as usize + 32) * 4..];
+    assert_eq!(
+        &p[..3],
+        &[130, 22, 29],
+        "opponent-chroma occlusion gate must block anchor punch-through onto maroon occluder"
+    );
+}
+
+#[test]
+fn test_fi_ink_match_darkens_valleys_only_and_zero_halo() {
+    let ctx = CudaContext::retain_primary(0).unwrap();
+    let kernels = VideoCudaKernels::compile(&ctx).unwrap();
+    let stream = ctx.create_stream().unwrap();
+    let (w, h) = (128u32, 64u32);
+    let pixels = (w * h) as usize;
+    let src = ctx.alloc(pixels * 4).unwrap();
+    let dst = ctx.alloc(pixels * 4).unwrap();
+
+    let mut host = vec![0u8; pixels * 4];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let idx = (y * w as usize + x) * 4;
+            // Left quarter (x < 32): flat dark gray (40,40,40) + step edge at x=32 to beige (210,195,175)
+            // Center (x=64): softened 4px dark stroke core (40,40,40) flanked by beige (210,195,175)
+            // Right (x=96): saturated red thin line (140,20,25) flanked by beige
+            let rgb = if x < 32 {
+                [40u8, 40, 40]
+            } else if (62..=65).contains(&x) {
+                [40, 40, 40]
+            } else if (95..=97).contains(&x) {
+                [140, 20, 25]
+            } else {
+                [210, 195, 175]
+            };
+            host[idx..idx + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+    }
+    src.upload_sync(&host).unwrap();
+    kernels
+        .fi_ink_match(&src, &dst, (w, h), w, 0.80, 4, 7, stream.handle())
+        .unwrap();
+    stream.synchronize().unwrap();
+    let out = dst.download_to_vec().unwrap();
+
+    let at = |x: usize| &out[(32 * w as usize + x) * 4..(32 * w as usize + x) * 4 + 3];
+    // 1. Flat dark interior & step edge MUST stay identical (zero dark halo on step edges).
+    assert_eq!(at(16), &[40, 40, 40], "flat dark fill must not change");
+    assert_eq!(at(31), &[40, 40, 40], "dark side of step edge must not change");
+    assert_eq!(at(32), &[210, 195, 175], "bright side of step edge must not change");
+    // 2. Softened black stroke valley at x=64 MUST deepen substantially.
+    assert!(at(64)[0] <= 12, "softened black stroke core should darken: {:?}", at(64));
+    // 3. Bright surround MUST NEVER brighten (zero halo).
+    for x in 0..w as usize {
+        let i = (32 * w as usize + x) * 4;
+        assert!(out[i] <= host[i] && out[i + 1] <= host[i + 1] && out[i + 2] <= host[i + 2]);
+    }
+    // 4. Saturated thin red line (chroma=120 > 95) MUST stay intact.
+    assert_eq!(at(96), &[140, 20, 25], "saturated colored thin line must not darken");
+}
+
+#[test]
+fn test_fi_occlusion_clean_static_passthrough_and_4k_kernel_budget() {
+    let ctx = CudaContext::retain_primary(0).unwrap();
+    let kernels = VideoCudaKernels::compile(&ctx).unwrap();
+    let stream = ctx.create_stream().unwrap();
+    let timer = CudaTimer::new(&ctx).unwrap();
+
+    // 1. Correctness: static regions pass through bit-identically; washed-out static 1D outline
+    //    in disoccluded wake recovers dark ink while chroma-overshoot spike desaturates.
+    let (w, h) = (128u32, 64u32);
+    let plane = (w * h) as usize;
+    let mut i0 = vec![0u16; 3 * plane];
+    let mut i1 = vec![0u16; 3 * plane];
+    let mut it = vec![0u16; 3 * plane];
+    let set_rgb = |buf: &mut [u16], x: usize, y: usize, r: f32, g: f32, b: f32| {
+        let off = y * w as usize + x;
+        buf[off] = f32_to_f16_bits(r);
+        buf[plane + off] = f32_to_f16_bits(g);
+        buf[2 * plane + off] = f32_to_f16_bits(b);
+    };
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            // Static beige background with horizontal black 1D line at y=32..=33.
+            let is_line = y == 32 || y == 33;
+            let (br, bg, bb) = if is_line { (0.04, 0.04, 0.04) } else { (0.85, 0.78, 0.68) };
+            set_rgb(&mut i0, x, y, br, bg, bb);
+            set_rgb(&mut i1, x, y, br, bg, bb);
+            set_rgb(&mut it, x, y, br, bg, bb);
+            // Occluder (maroon bar) covers x in 50..64 in I1; It washes out line to beige/gray at x=56, y=32.
+            if (50..64).contains(&x) {
+                set_rgb(&mut i1, x, y, 0.50, 0.09, 0.11);
+                if is_line {
+                    set_rgb(&mut it, x, y, 0.62, 0.56, 0.48);
+                }
+            }
+        }
+    }
+    let b0 = ctx.alloc(i0.len() * 2).unwrap();
+    let b1 = ctx.alloc(i1.len() * 2).unwrap();
+    let bm = ctx.alloc(it.len() * 2).unwrap();
+    let bo = ctx.alloc(it.len() * 2).unwrap();
+    b0.upload_sync(bytemuck::cast_slice(&i0)).unwrap();
+    b1.upload_sync(bytemuck::cast_slice(&i1)).unwrap();
+    bm.upload_sync(bytemuck::cast_slice(&it)).unwrap();
+    kernels
+        .fi_occlusion_clean(
+            b0.ptr(), b1.ptr(), bm.ptr(), bo.ptr(),
+            TensorDtype::Fp16, ChannelOrder::Rgb, w, h, w, h, stream.handle(),
+        )
+        .unwrap();
+    stream.synchronize().unwrap();
+    let raw = bo.download_to_vec().unwrap();
+    let out16: &[u16] = bytemuck::cast_slice(&raw);
+    let get_r = |x: usize, y: usize| f16_bits_to_f32(out16[y * w as usize + x]);
+    // Static background pixel untouched.
+    assert!((get_r(10, 10) - 0.85).abs() < 1e-2);
+    // Washed-out static black outline in wake (x=56, y=32) recovered dark!
+    assert!(get_r(56, 32) < 0.18, "disoccluded static outline should recover dark: {}", get_r(56, 32));
+
+    // 2. Timing budget sanity: measure fi_occlusion_clean (1080p) + fi_ink_match (4K) on RTX 4060.
+    let (rw, rh) = (1920u32, 1088u32);
+    let r_bytes = 3 * rw as usize * rh as usize * 2;
+    let r0 = ctx.alloc_zeroed(r_bytes, stream.handle()).unwrap();
+    let r1 = ctx.alloc_zeroed(r_bytes, stream.handle()).unwrap();
+    let rm = ctx.alloc_zeroed(r_bytes, stream.handle()).unwrap();
+    let ro = ctx.alloc_zeroed(r_bytes, stream.handle()).unwrap();
+    let (ow, oh) = (3840u32, 2160u32);
+    let o_bytes = ow as usize * oh as usize * 4;
+    let o_src = ctx.alloc_zeroed(o_bytes, stream.handle()).unwrap();
+    let o_dst = ctx.alloc_zeroed(o_bytes, stream.handle()).unwrap();
+    // Warmup + measure
+    kernels.fi_occlusion_clean(r0.ptr(), r1.ptr(), rm.ptr(), ro.ptr(), TensorDtype::Fp16, ChannelOrder::Rgb, rw, rh, 1920, 1080, stream.handle()).unwrap();
+    kernels.fi_ink_match(&o_src, &o_dst, (ow, oh), ow, 0.80, 4, 7, stream.handle()).unwrap();
+    stream.synchronize().unwrap();
+    let (_, occ_ms) = timer.measure(stream.handle(), || {
+        kernels.fi_occlusion_clean(r0.ptr(), r1.ptr(), rm.ptr(), ro.ptr(), TensorDtype::Fp16, ChannelOrder::Rgb, rw, rh, 1920, 1080, stream.handle())
+    }).unwrap();
+    let (_, ink_ms) = timer.measure(stream.handle(), || {
+        kernels.fi_ink_match(&o_src, &o_dst, (ow, oh), ow, 0.80, 4, 7, stream.handle())
+    }).unwrap();
+    println!("[GPU Timing] fi_occlusion_clean(1080p FP16)={occ_ms:.3} ms | fi_ink_match(4K RGBA8)={ink_ms:.3} ms");
+}

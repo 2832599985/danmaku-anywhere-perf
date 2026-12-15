@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const MAX_CACHED_IO_BINDINGS: usize = 8;
+const MAX_CACHED_IO_BINDINGS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EpPolicy {
@@ -450,6 +450,10 @@ impl AdaptiveOrtSession {
 
     pub fn uses_trt_graph(&self) -> bool {
         self.config.trt_cuda_graph_enable && self.active_ep != ActiveEp::Cuda
+    }
+
+    pub fn stream(&self) -> CuStreamHandle {
+        self.config.stream
     }
 
     /// Clears any cached and scratch input/output `OrtValue` references held by `OrtIoBinding`.

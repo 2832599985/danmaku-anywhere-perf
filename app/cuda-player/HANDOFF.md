@@ -1,10 +1,10 @@
 # Danmaku CUDA Player (`app/cuda-player`) — AI 交接与当前状态存档
 
-> 存档日期：2026-12-14
+> 存档日期：2026-12-15
 >
 > 当前分支：`feat/cuda-player`（本地提交，**未执行 `git push`**）
 >
-> 基线提交：`3dee812a` 之上的画质与混合超分/补帧算法升级（连同本文件一起纳入本轮本地checkpoint提交）
+> 最新合并内容：在 `6df3ac4d` 基线之上合并了 Track 1（FI+AI SR 协同 ROI 局部超分）与 Track 2（常驻 `bench:temporal` 时域回归 + 大运动遮挡去溢色/对手色域门控 + 低分补帧黑芯匹配），全部经 RTX 4060 串行 A/B 与实片 4K 放大图验收通过。
 
 ---
 
@@ -56,6 +56,8 @@
 > 改动补帧、超分、缩放或静态细节保护时，另行运行 `corepack pnpm -C app/cuda-player bench:flicker`，确认[画面内字幕闪烁回归](PERF_TRIALS.md#画面内字幕闪烁回归)九组通过。帧时间稳定不代表笔画亮度稳定。
 >
 > 4K/8× 超分同时开补帧的移动轮廓另用 `corepack pnpm -C app/cuda-player bench:edges` 验证。16×、32× 的 8K 输出条件及测试数据见 `PERF_TRIALS.md`。
+>
+> 多帧时域连贯性（关键帧-插帧黑芯呼吸、静态背景闪烁、大运动高对比遮挡溢色与重影）另用 `corepack pnpm -C app/cuda-player bench:temporal` 验证；FI + AI SR 零误差 ROI 协同用 `cargo test --manifest-path "app/cuda-player/Cargo.toml" -p danmaku-cuda-player --test fi_sr_roi -- --test-threads=1` 验证。
 
 ### 3.1 测试与构建基线
 - **Rust 全工作区测试**（`cargo test --manifest-path "app/cuda-player/Cargo.toml" --workspace -- --test-threads=1`）：

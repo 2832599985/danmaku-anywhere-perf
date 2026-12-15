@@ -14,6 +14,7 @@
     "bench:pacing": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/bench-pacing.ps1",
     "bench:flicker": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/bench-flicker.ps1",
     "bench:edges": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/bench-flicker.ps1 -Edges",
+    "bench:temporal": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/bench-temporal.ps1",
     "type-check": "tsc --noEmit",
     "lint": "biome check --write",
     "lint:ci": "biome ci"

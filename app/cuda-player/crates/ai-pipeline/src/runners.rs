@@ -391,10 +391,32 @@ impl SrRunner {
         let will_realloc =
             in_bytes > self.input_buf.capacity_bytes() || out_bytes > self.output_buf.capacity_bytes();
         if will_realloc {
+            // Drain any in-flight inference on the session stream before freeing old VRAM pointers,
+            // and grow geometrically (1.5x, capped at 1080p full-frame) so varying ROI patch sizes
+            // avoid repeated cuMemAlloc/cuMemFree + IoBinding churn.
+            let stream = self.session.stream();
+            if stream.0 != 0 {
+                let _ = self.driver.synchronize_stream(stream);
+            }
             self.session.clear_bindings();
         }
-        let grew_in = self.input_buf.ensure_capacity(in_bytes)?;
-        let grew_out = self.output_buf.ensure_capacity(out_bytes)?;
+        let grow_target = |need: usize, cap: usize, cap_ceiling: usize| -> usize {
+            if need <= cap {
+                return need;
+            }
+            if cap <= 64 {
+                return need;
+            }
+            let grown = cap.saturating_add(cap / 2);
+            need.max(grown.min(cap_ceiling.max(need)))
+        };
+        let scale = self.scale as usize;
+        let max_in_cap = 3usize * 1920 * 1088 * dtype_bytes(self.input_dtype);
+        let max_out_cap = 3usize * (1920 * scale) * (1088 * scale) * dtype_bytes(self.output_dtype);
+        let target_in = grow_target(in_bytes, self.input_buf.capacity_bytes(), max_in_cap);
+        let target_out = grow_target(out_bytes, self.output_buf.capacity_bytes(), max_out_cap);
+        let grew_in = self.input_buf.ensure_capacity(target_in)?;
+        let grew_out = self.output_buf.ensure_capacity(target_out)?;
         if grew_in || grew_out {
             tracing::debug!(
                 width,

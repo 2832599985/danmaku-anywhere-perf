@@ -53,6 +53,48 @@ impl Patch {
         )
     }
 
+    pub(super) fn area_fraction(self) -> f64 {
+        let [w, h] = self.frame;
+        let [x, y, r, b] = self.crop;
+        (f64::from(r - x) * f64::from(b - y)) / (f64::from(w) * f64::from(h)).max(1.0)
+    }
+
+    /// Copies the interior input rectangle corresponding to the pixels updated in `render()`
+    /// from `src` into `dst` (planar FP16 NCHW). Keeps subframe reference tensors drift-free
+    /// even when non-zero ROI tolerance is enabled, while copying strictly less than full-frame.
+    pub(super) fn copy_interior_input(
+        self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        dst: CuDevicePtr,
+        src: CuDevicePtr,
+    ) -> Result<(), String> {
+        let [w, h] = self.frame;
+        let [x, y, r, b] = self.crop;
+        let (cw, ch) = (r - x, b - y);
+        let guard = |interior| if interior { 48 } else { 0 };
+        let left = guard(x != 0);
+        let top = guard(y != 0);
+        let width = cw - left - guard(r != w);
+        let height = ch - top - guard(b != h);
+        let at = |base: CuDevicePtr, plane: u32, px: u32, py: u32| {
+            CuDevicePtr(base.0 + 2 * u64::from((plane * h + py) * w + px))
+        };
+        for c in 0..3 {
+            ctx.copy_2d_dtod_async(
+                at(dst, c, x + left, y + top),
+                w as usize * 2,
+                at(src, c, x + left, y + top),
+                w as usize * 2,
+                width as usize * 2,
+                height as usize,
+                stream.handle(),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn render(
         self,
         sr: &mut SrRunner,

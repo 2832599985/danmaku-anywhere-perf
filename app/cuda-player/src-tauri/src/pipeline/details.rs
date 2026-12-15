@@ -45,9 +45,35 @@ impl History {
         &mut self,
         kernels: &VideoCudaKernels,
         rendered: &mut CudaBuffer,
+        ink_strength: f32,
+        occ_fix: bool,
         stream: CuStreamHandle,
     ) -> Result<(), String> {
         if self.apply_width > 0 {
+            // Optional halo-free dark-core compensation for downscaled FI (proc_h < native_h),
+            // running before contour AA so along-contour smoothing keeps edges silky.
+            if ink_strength > 1e-4 {
+                if let Some(scratch) = &mut self.contour {
+                    let scale = ((self.key.output.1 as f32 / self.key.source.1.max(1) as f32)
+                        .round() as i32)
+                        .clamp(1, 4);
+                    let r_near = 2 * scale;
+                    let r_far = 3 * scale + 1;
+                    kernels
+                        .fi_ink_match(
+                            rendered,
+                            scratch,
+                            self.key.output,
+                            self.apply_width,
+                            ink_strength,
+                            r_near,
+                            r_far,
+                            stream,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    std::mem::swap(rendered, scratch);
+                }
+            }
             // Smooth the moving interpolation before restoring stable glyphs.
             // A distinct output avoids cross-block read/write races.
             if let Some(scratch) = &mut self.contour {
@@ -57,13 +83,14 @@ impl History {
                 std::mem::swap(rendered, scratch);
             }
             kernels
-                .fi_restore_details(
+                .fi_restore_details_ex(
                     &self.mask,
                     self.key.source,
                     &self.anchor,
                     rendered,
                     self.key.output,
                     self.apply_width,
+                    occ_fix,
                     stream,
                 )
                 .map_err(|e| e.to_string())?;
@@ -139,11 +166,12 @@ impl GpuVideoPipeline {
         // become the reference on a retry or after a seek.
         h.anchor_width = 0;
         self.kernels
-            .fi_detail_history(
+            .fi_detail_history_ex(
                 frame,
                 &h.native,
                 &h.mask,
                 h.apply_width > 0,
+                fi_occlusion_fix_enabled(),
                 self.stream.handle(),
             )
             .map_err(|e| e.to_string())

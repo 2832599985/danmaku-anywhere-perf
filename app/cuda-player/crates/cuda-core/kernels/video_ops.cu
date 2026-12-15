@@ -101,6 +101,12 @@ __device__ __forceinline__ float dev_cosf(float x) {
     return out;
 }
 
+__device__ __forceinline__ float dev_rsqrtf(float x) {
+    float out;
+    asm("rsqrt.approx.f32 %0, %1;" : "=f"(out) : "f"(x));
+    return out;
+}
+
 __device__ __forceinline__ float dev_fractf(float x) {
     return x - (float)dev_floor_i(x);
 }
@@ -1479,7 +1485,7 @@ extern "C" __global__ void fi_native_history(
 // Continuous radii 1..4 prevent skipping across thin moving boundaries, and 3x3 cohesion
 // rejects isolated coincidental luma matches inside moving limbs/hair.
 extern "C" __global__ void fi_detail_mask(
-    const uchar4* history, unsigned char* mask, unsigned width, unsigned height
+    const uchar4* history, unsigned char* mask, unsigned width, unsigned height, int occ_fix
 ) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -1507,6 +1513,33 @@ extern "C" __global__ void fi_detail_mask(
     // Reject isolated 1px coincidences inside moving objects while preserving 2px subtitle stroke tips.
     if (stable_n < 2) { mask[i] = 0; return; }
 
+    if (occ_fix) {
+        // Reject tiny 2-6px coincidental line-crossing islands on moving gloves/hair while keeping
+        // static subtitle glyphs and static background architecture (which have >= 8 stable pixels in 5x5).
+        int stable_5 = stable_n;
+        int xm2 = dev_clamp_i(x - 2, 0, width - 1);
+        int xp2 = dev_clamp_i(x + 2, 0, width - 1);
+        int ym2 = dev_clamp_i(y - 2, 0, height - 1);
+        int yp2 = dev_clamp_i(y + 2, 0, height - 1);
+        stable_5 += (history[ym2 * width + xm2].w >= 128)
+                  + (history[ym2 * width + xm1].w >= 128)
+                  + (history[ym2 * width + x].w   >= 128)
+                  + (history[ym2 * width + xp1].w >= 128)
+                  + (history[ym2 * width + xp2].w >= 128)
+                  + (history[yp2 * width + xm2].w >= 128)
+                  + (history[yp2 * width + xm1].w >= 128)
+                  + (history[yp2 * width + x].w   >= 128)
+                  + (history[yp2 * width + xp1].w >= 128)
+                  + (history[yp2 * width + xp2].w >= 128)
+                  + (history[ym1 * width + xm2].w >= 128)
+                  + (history[y   * width + xm2].w >= 128)
+                  + (history[yp1 * width + xm2].w >= 128)
+                  + (history[ym1 * width + xp2].w >= 128)
+                  + (history[y   * width + xp2].w >= 128)
+                  + (history[yp1 * width + xp2].w >= 128);
+        if (stable_5 < 5) { mask[i] = 0; return; }
+    }
+
     float edge = 0.0f;
     float support[4] = {255.f, 255.f, 255.f, 255.f};
     #pragma unroll
@@ -1530,7 +1563,8 @@ extern "C" __global__ void fi_detail_mask(
 
 extern "C" __global__ void fi_restore_details(
     const unsigned char* mask, unsigned width, unsigned height,
-    const uchar4* reference, uchar4* frame, unsigned out_w, unsigned out_h, unsigned enhanced_w
+    const uchar4* reference, uchar4* frame, unsigned out_w, unsigned out_h, unsigned enhanced_w,
+    int occ_fix
 ) {
     unsigned x = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -1557,8 +1591,8 @@ extern "C" __global__ void fi_restore_details(
     uchar4 b = frame[i];
 
     // Occlusion gate: if the interpolated subframe pixel lies far outside the anchor's
-    // local +-2 native-pixel RGB envelope, a moving character/contour is crossing this
-    // pixel at t=0.5 (despite t0==t1 coincidence) and must NEVER be stamped over by anchor.
+    // local +-3 native-pixel RGB (and opponent-chroma) envelope, a moving object is crossing
+    // this pixel at t=0.5 (despite t0==t1 coincidence) and must NEVER be stamped over by anchor.
     int step = (int)((out_w + (width >> 1)) / width);
     if (step < 1) step = 1;
     if (step > 4) step = 4;
@@ -1567,6 +1601,11 @@ extern "C" __global__ void fi_restore_details(
     float rmin = (float)a.x, rmax = (float)a.x;
     float gmin = (float)a.y, gmax = (float)a.y;
     float bmin = (float)a.z, bmax = (float)a.z;
+    float rg_min = (float)a.x - (float)a.y, rg_max = rg_min;
+    float rb_min = (float)a.x - (float)a.z, rb_max = rb_min;
+    float gb_min = (float)a.y - (float)a.z, gb_max = gb_min;
+    float al0 = 0.25f * a.x + 0.625f * a.y + 0.125f * a.z;
+    float al_min = al0, al_max = al0;
     #pragma unroll
     for (int oy = -1; oy <= 1; ++oy) {
         int py = dev_clamp_i(iy_o + oy * step, 0, oh_m1);
@@ -1578,6 +1617,16 @@ extern "C" __global__ void fi_restore_details(
             rmin = dev_minf(rmin, (float)v.x); rmax = dev_maxf(rmax, (float)v.x);
             gmin = dev_minf(gmin, (float)v.y); gmax = dev_maxf(gmax, (float)v.y);
             bmin = dev_minf(bmin, (float)v.z); bmax = dev_maxf(bmax, (float)v.z);
+            if (occ_fix) {
+                float vrg = (float)v.x - (float)v.y;
+                float vrb = (float)v.x - (float)v.z;
+                float vgb = (float)v.y - (float)v.z;
+                float vl  = 0.25f * v.x + 0.625f * v.y + 0.125f * v.z;
+                rg_min = dev_minf(rg_min, vrg); rg_max = dev_maxf(rg_max, vrg);
+                rb_min = dev_minf(rb_min, vrb); rb_max = dev_maxf(rb_max, vrb);
+                gb_min = dev_minf(gb_min, vgb); gb_max = dev_maxf(gb_max, vgb);
+                al_min = dev_minf(al_min, vl);  al_max = dev_maxf(al_max, vl);
+            }
         }
     }
     int step3 = step * 3;
@@ -1592,11 +1641,34 @@ extern "C" __global__ void fi_restore_details(
         rmin = dev_minf(rmin, (float)ext[k].x); rmax = dev_maxf(rmax, (float)ext[k].x);
         gmin = dev_minf(gmin, (float)ext[k].y); gmax = dev_maxf(gmax, (float)ext[k].y);
         bmin = dev_minf(bmin, (float)ext[k].z); bmax = dev_maxf(bmax, (float)ext[k].z);
+        if (occ_fix) {
+            float vrg = (float)ext[k].x - (float)ext[k].y;
+            float vrb = (float)ext[k].x - (float)ext[k].z;
+            float vgb = (float)ext[k].y - (float)ext[k].z;
+            float vl  = 0.25f * ext[k].x + 0.625f * ext[k].y + 0.125f * ext[k].z;
+            rg_min = dev_minf(rg_min, vrg); rg_max = dev_maxf(rg_max, vrg);
+            rb_min = dev_minf(rb_min, vrb); rb_max = dev_maxf(rb_max, vrb);
+            gb_min = dev_minf(gb_min, vgb); gb_max = dev_maxf(gb_max, vgb);
+            al_min = dev_minf(al_min, vl);  al_max = dev_maxf(al_max, vl);
+        }
     }
     float out_r = dev_maxf(0.0f, rmin - (float)b.x) + dev_maxf(0.0f, (float)b.x - rmax);
     float out_g = dev_maxf(0.0f, gmin - (float)b.y) + dev_maxf(0.0f, (float)b.y - gmax);
     float out_b = dev_maxf(0.0f, bmin - (float)b.z) + dev_maxf(0.0f, (float)b.z - bmax);
     float outside = dev_maxf(out_r, dev_maxf(out_g, out_b));
+    if (occ_fix) {
+        // Opponent-chroma hull: any convex blend of anchor pixels stays inside [min, max] of
+        // (R-G, R-B, G-B), while differently-colored moving occluders (e.g. maroon bar crossing
+        // black-on-beige lines) fall far outside and are blocked from anchor punch-through.
+        float brg = (float)b.x - (float)b.y;
+        float brb = (float)b.x - (float)b.z;
+        float bgb = (float)b.y - (float)b.z;
+        float out_rg = dev_maxf(0.0f, rg_min - brg) + dev_maxf(0.0f, brg - rg_max);
+        float out_rb = dev_maxf(0.0f, rb_min - brb) + dev_maxf(0.0f, brb - rb_max);
+        float out_gb = dev_maxf(0.0f, gb_min - bgb) + dev_maxf(0.0f, bgb - gb_max);
+        float out_c = dev_maxf(out_rg, dev_maxf(out_rb, out_gb));
+        outside = dev_maxf(outside, out_c * 1.45f);
+    }
     float occ_keep = dev_clamp01((64.0f - outside) / 26.0f);
     float t = ((float)confidence / 255.0f) * occ_keep;
     if (t <= 1e-4f) return;
@@ -1680,22 +1752,101 @@ extern "C" __global__ void fi_contour_aa(
         (unsigned char)(wc * c.z + weight * (pos_b + neg_b) + 0.5f), 255);
 }
 
-// Exact 16x16 dirty tiles for the native planar FP16 SR input. Reversed
-// left/top coordinates allow the same zero-initialized scratch as FI.
+__device__ __forceinline__ float fi_sample_y(
+    const uchar4* src, int width, int wm1, int hm1, int sx, int sy
+) {
+    int cx = dev_clamp_i(sx, 0, wm1);
+    int cy = dev_clamp_i(sy, 0, hm1);
+    return fi_luma(src[(size_t)cy * width + cx]);
+}
+
+// Halo-free subframe ink-core depth compensation for downscaled FI (proc_h < native_h).
+// Strictly darkens (gain <= 1.0) only inside 1D dark valleys flanked on BOTH opposite sides
+// by brighter fills, eliminating 480p/720p black-core graying without widening strokes,
+// touching flat dark fills/step edges, or introducing bright halos.
+extern "C" __global__ void fi_ink_match(
+    const uchar4* src, uchar4* dst, int width, int height, int enhanced,
+    float strength, int r_near, int r_far
+) {
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 8 + threadIdx.y;
+    if (x >= width || y >= height) return;
+    size_t i = (size_t)y * width + x;
+    uchar4 c = src[i];
+    if (x >= enhanced || strength <= 1e-4f) { dst[i] = c; return; }
+    float lc = fi_luma(c);
+    // Fast exit for ~88%+ of pixels (outside softened dark stroke cores & inner shoulders).
+    if (lc >= 118.0f || lc <= 2.0f) { dst[i] = c; return; }
+
+    float cmax = dev_maxf((float)c.x, dev_maxf((float)c.y, (float)c.z));
+    float cmin = dev_minf((float)c.x, dev_minf((float)c.y, (float)c.z));
+    float chroma = cmax - cmin;
+    if (chroma >= 95.0f) { dst[i] = c; return; }
+
+    int wm1 = width - 1, hm1 = height - 1;
+    int rn = r_near < 1 ? 1 : r_near;
+    int rf = r_far < rn + 1 ? rn + 1 : r_far;
+    int dn = (rn * 7 + 5) / 10; if (dn < 1) dn = 1;
+    int df = (rf * 7 + 5) / 10; if (df < dn + 1) df = dn + 1;
+
+    // 4-axis symmetric valley detector: BOTH opposite sides must be brighter than center.
+    // Flat dark fills and cel step edges yield valley <= 0 and remain 100% untouched.
+    float vh = dev_minf(dev_maxf(fi_sample_y(src, width, wm1, hm1, x - rn, y), fi_sample_y(src, width, wm1, hm1, x - rf, y)),
+                        dev_maxf(fi_sample_y(src, width, wm1, hm1, x + rn, y), fi_sample_y(src, width, wm1, hm1, x + rf, y))) - lc;
+    float vv = dev_minf(dev_maxf(fi_sample_y(src, width, wm1, hm1, x, y - rn), fi_sample_y(src, width, wm1, hm1, x, y - rf)),
+                        dev_maxf(fi_sample_y(src, width, wm1, hm1, x, y + rn), fi_sample_y(src, width, wm1, hm1, x, y + rf))) - lc;
+    float vd1 = dev_minf(dev_maxf(fi_sample_y(src, width, wm1, hm1, x - dn, y - dn), fi_sample_y(src, width, wm1, hm1, x - df, y - df)),
+                         dev_maxf(fi_sample_y(src, width, wm1, hm1, x + dn, y + dn), fi_sample_y(src, width, wm1, hm1, x + df, y + df))) - lc;
+    float vd2 = dev_minf(dev_maxf(fi_sample_y(src, width, wm1, hm1, x - dn, y + dn), fi_sample_y(src, width, wm1, hm1, x - df, y + df)),
+                         dev_maxf(fi_sample_y(src, width, wm1, hm1, x + dn, y - dn), fi_sample_y(src, width, wm1, hm1, x + df, y - df))) - lc;
+    float valley = dev_maxf(dev_maxf(vh, vv), dev_maxf(vd1, vd2));
+    if (valley <= 30.0f) { dst[i] = c; return; }
+
+    // Smooth C1 gates: plateau inside washed-out dark core (lc <= 50), smooth fade to 0 at lc >= 118
+    // so both black-core depth and FWHM match native 1080p keyframes without bright halos.
+    float tc = dev_clamp01((118.0f - lc) / 68.0f);
+    float core_w = tc * tc * (3.0f - 2.0f * tc);
+    float tv = dev_clamp01((valley - 30.0f) / 68.0f);
+    float valley_w = tv * tv * (3.0f - 2.0f * tv);
+    float ink_w = dev_clamp01((95.0f - chroma) / 45.0f);
+
+    float darken = dev_clamp01(strength * core_w * valley_w * ink_w);
+    float gain = 1.0f - darken;
+    dst[i] = make_uchar4(
+        (unsigned char)(c.x * gain + 0.5f),
+        (unsigned char)(c.y * gain + 0.5f),
+        (unsigned char)(c.z * gain + 0.5f), 255);
+}
+
+// 16x16 dirty tiles for planar FP16 SR input. When tol_levels == 0, uses exact
+// bitwise comparison (zero-diff parity). Non-zero tol_levels ignores per-channel
+// differences whose quantized 8-bit delta is <= tol_levels (env-gated experiment).
+// Reversed left/top coordinates allow the same zero-initialized scratch as FI.
 extern "C" __global__ void sr_changed_bounds(
     const unsigned short* a, const unsigned short* b,
-    unsigned width, unsigned height, unsigned* bounds
+    unsigned width, unsigned height, unsigned tol_levels, unsigned* bounds
 ) {
     unsigned x = 16 * blockIdx.x + threadIdx.x;
     unsigned y = 16 * blockIdx.y + threadIdx.y;
     unsigned i = y * width + x, plane = width * height;
-    bool dirty = x < width && y < height &&
-        (a[i] != b[i] || a[i+plane] != b[i+plane] || a[i+2*plane] != b[i+2*plane]);
+    bool dirty = false;
+    if (x < width && y < height) {
+        unsigned short a0 = a[i], b0 = b[i];
+        unsigned short a1 = a[i + plane], b1 = b[i + plane];
+        unsigned short a2 = a[i + 2 * plane], b2 = b[i + 2 * plane];
+        if (tol_levels == 0u) {
+            dirty = (a0 != b0 || a1 != b1 || a2 != b2);
+        } else {
+            dirty = (a0 != b0 && quantize_diff_u8(f16_to_f32(a0), f16_to_f32(b0)) > tol_levels)
+                 || (a1 != b1 && quantize_diff_u8(f16_to_f32(a1), f16_to_f32(b1)) > tol_levels)
+                 || (a2 != b2 && quantize_diff_u8(f16_to_f32(a2), f16_to_f32(b2)) > tol_levels);
+        }
+    }
     if (__syncthreads_or(dirty) && !threadIdx.x && !threadIdx.y) {
         atomic_max_u32(bounds, width - x);
-        atomic_max_u32(bounds+1, height - y);
-        atomic_max_u32(bounds+2, x + 16);
-        atomic_max_u32(bounds+3, y + 16);
+        atomic_max_u32(bounds + 1, height - y);
+        atomic_max_u32(bounds + 2, x + 16);
+        atomic_max_u32(bounds + 3, y + 16);
     }
 }
 
@@ -2320,6 +2471,362 @@ extern "C" __global__ void nchw_blend_lerp(
             }
         }
     }
+}
+
+__device__ __forceinline__ void read_nchw_rgb_clamped(
+    const void* src_nchw, int is_f16, unsigned int plane_stride, unsigned int tensor_w,
+    int r_ch, int g_ch, int b_ch, int x, int y, int cw, int ch,
+    float& r, float& g, float& b
+) {
+    int cx = dev_clamp_i(x, 0, cw - 1);
+    int cy = dev_clamp_i(y, 0, ch - 1);
+    size_t off = (size_t)cy * tensor_w + (unsigned int)cx;
+    if (is_f16) {
+        const unsigned short* p = (const unsigned short*)src_nchw;
+        r = f16_to_f32(p[(size_t)r_ch * plane_stride + off]);
+        g = f16_to_f32(p[(size_t)g_ch * plane_stride + off]);
+        b = f16_to_f32(p[(size_t)b_ch * plane_stride + off]);
+    } else {
+        const float* p = (const float*)src_nchw;
+        r = p[(size_t)r_ch * plane_stride + off];
+        g = p[(size_t)g_ch * plane_stride + off];
+        b = p[(size_t)b_ch * plane_stride + off];
+    }
+}
+
+__device__ __forceinline__ float read_nchw_luma_clamped(
+    const void* src_nchw, int is_f16, unsigned int plane_stride, unsigned int tensor_w,
+    int r_ch, int g_ch, int b_ch, int x, int y, int cw, int ch
+) {
+    float r, g, b;
+    read_nchw_rgb_clamped(src_nchw, is_f16, plane_stride, tensor_w, r_ch, g_ch, b_ch, x, y, cw, ch, r, g, b);
+    return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+}
+
+__device__ __forceinline__ void write_nchw_rgb(
+    void* dst_nchw, int is_f16, unsigned int plane_stride, unsigned int tensor_w,
+    int r_ch, int g_ch, int b_ch, unsigned int x, unsigned int y,
+    float r, float g, float b
+) {
+    size_t off = (size_t)y * tensor_w + x;
+    if (is_f16) {
+        unsigned short* p = (unsigned short*)dst_nchw;
+        p[(size_t)r_ch * plane_stride + off] = f32_to_f16(dev_clamp01(r));
+        p[(size_t)g_ch * plane_stride + off] = f32_to_f16(dev_clamp01(g));
+        p[(size_t)b_ch * plane_stride + off] = f32_to_f16(dev_clamp01(b));
+    } else {
+        float* p = (float*)dst_nchw;
+        p[(size_t)r_ch * plane_stride + off] = dev_clamp01(r);
+        p[(size_t)g_ch * plane_stride + off] = dev_clamp01(g);
+        p[(size_t)b_ch * plane_stride + off] = dev_clamp01(b);
+    }
+}
+
+// Disocclusion bleed, overshoot, and static-outline wake cleaner on RIFE NCHW subframes.
+// Operates ONLY where I0 and I1 disagree strongly AND It mismatches both endpoints,
+// leaving static regions, smooth pans, and crisp 1px moving edges untouched.
+extern "C" __global__ void fi_occlusion_clean(
+    const void* prev_nchw,
+    const void* curr_nchw,
+    const void* mid_in_nchw,
+    void* mid_out_nchw,
+    int is_f16,
+    int is_bgr,
+    unsigned int pad_w,
+    unsigned int pad_h,
+    unsigned int content_w,
+    unsigned int content_h
+) {
+    unsigned int x = blockIdx.x * 32u + threadIdx.x;
+    unsigned int y = blockIdx.y * 8u + threadIdx.y;
+    if (x >= pad_w || y >= pad_h) return;
+
+    unsigned int plane_stride = pad_w * pad_h;
+    int r_ch = is_bgr ? 2 : 0;
+    int g_ch = 1;
+    int b_ch = is_bgr ? 0 : 2;
+    size_t off = (size_t)y * pad_w + x;
+
+    float rt, gt, bt;
+    if (is_f16) {
+        const unsigned short* p = (const unsigned short*)mid_in_nchw;
+        rt = f16_to_f32(p[(size_t)r_ch * plane_stride + off]);
+        gt = f16_to_f32(p[(size_t)g_ch * plane_stride + off]);
+        bt = f16_to_f32(p[(size_t)b_ch * plane_stride + off]);
+    } else {
+        const float* p = (const float*)mid_in_nchw;
+        rt = p[(size_t)r_ch * plane_stride + off];
+        gt = p[(size_t)g_ch * plane_stride + off];
+        bt = p[(size_t)b_ch * plane_stride + off];
+    }
+
+    if (x >= content_w || y >= content_h) {
+        write_nchw_rgb(mid_out_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, x, y, rt, gt, bt);
+        return;
+    }
+
+    int ix = (int)x, iy = (int)y;
+    int cw = (int)content_w, ch = (int)content_h;
+    float r0, g0, b0, r1, g1, b1;
+    read_nchw_rgb_clamped(prev_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix, iy, cw, ch, r0, g0, b0);
+    read_nchw_rgb_clamped(curr_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix, iy, cw, ch, r1, g1, b1);
+
+    float d01 = dev_maxf(dev_fabs(r1 - r0), dev_maxf(dev_fabs(g1 - g0), dev_fabs(b1 - b0)));
+    float dt0 = dev_maxf(dev_fabs(rt - r0), dev_maxf(dev_fabs(gt - g0), dev_fabs(bt - b0)));
+    float dt1 = dev_maxf(dev_fabs(rt - r1), dev_maxf(dev_fabs(gt - g1), dev_fabs(bt - b1)));
+
+    // Fast exit: static pixels, non-overlapping fast object midpoints (I0==I1), or already clean endpoint match.
+    if (d01 < 0.12f || dev_minf(dt0, dt1) < 0.045f) {
+        write_nchw_rgb(mid_out_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, x, y, rt, gt, bt);
+        return;
+    }
+
+    // Local 4-neighbor gradient & segment-projection of It for crisp 1px edge protection.
+    float vr = r1 - r0, vg = g1 - g0, vb = b1 - b0;
+    float inv_v2 = 1.0f / dev_maxf(vr * vr + vg * vg + vb * vb, 1e-6f);
+    float alpha = dev_clamp01(((rt - r0) * vr + (gt - g0) * vg + (bt - b0) * vb) * inv_v2);
+    float pr = r0 + alpha * vr, pg = g0 + alpha * vg, pb = b0 + alpha * vb;
+    float perp = dev_maxf(dev_fabs(rt - pr), dev_maxf(dev_fabs(gt - pg), dev_fabs(bt - pb)));
+
+    const int dx4[4] = { -1, 1, 0, 0 };
+    const int dy4[4] = { 0, 0, -1, 1 };
+    float g_t = 0.0f;
+    float min_nb_a = alpha, max_nb_a = alpha;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float nr, ng, nb;
+        read_nchw_rgb_clamped(mid_in_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + dx4[k], iy + dy4[k], cw, ch, nr, ng, nb);
+        float dg = dev_maxf(dev_fabs(nr - rt), dev_maxf(dev_fabs(ng - gt), dev_fabs(nb - bt)));
+        g_t = dev_maxf(g_t, dg);
+        float na = dev_clamp01(((nr - r0) * vr + (ng - g0) * vg + (nb - b0) * vb) * inv_v2);
+        min_nb_a = dev_minf(min_nb_a, na);
+        max_nb_a = dev_maxf(max_nb_a, na);
+    }
+    bool is_crisp_1px_edge = (g_t > 0.34f * d01) && (min_nb_a < 0.22f && max_nb_a > 0.78f);
+
+    // Op 1: Pure luma-preserving chroma-overshoot desaturation (strictly continuous, zero stamping).
+    // Never replaces pixels with neighbor colors or clamps luma (which could stamp chips onto moving skin
+    // during fast pans); ONLY attenuates impossible excess chroma saturation (exceeding tight 3x3 (I0, I1)
+    // chroma bounds with no 3D color match within +-4px) smoothly toward It's own luma.
+    if (!is_crisp_1px_edge && g_t < 0.34f * d01) {
+        const int ox9[9] = { 0, -1, 1, 0, 0, -1, 1, -1, 1 };
+        const int oy9[9] = { 0, 0, 0, -1, 1, -1, -1, 1, 1 };
+        float min_d3 = 1e9f;
+        float max_c_local = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            float sr, sg, sb;
+            read_nchw_rgb_clamped(prev_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + ox9[k], iy + oy9[k], cw, ch, sr, sg, sb);
+            float d3 = dev_maxf(dev_fabs(rt - sr), dev_maxf(dev_fabs(gt - sg), dev_fabs(bt - sb)));
+            min_d3 = dev_minf(min_d3, d3);
+            float sc = dev_maxf(sr, dev_maxf(sg, sb)) - dev_minf(sr, dev_minf(sg, sb));
+            max_c_local = dev_maxf(max_c_local, sc);
+
+            read_nchw_rgb_clamped(curr_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + ox9[k], iy + oy9[k], cw, ch, sr, sg, sb);
+            d3 = dev_maxf(dev_fabs(rt - sr), dev_maxf(dev_fabs(gt - sg), dev_fabs(bt - sb)));
+            min_d3 = dev_minf(min_d3, d3);
+            sc = dev_maxf(sr, dev_maxf(sg, sb)) - dev_minf(sr, dev_minf(sg, sb));
+            max_c_local = dev_maxf(max_c_local, sc);
+        }
+        const int oxw[8] = { -2, 2, 0, 0, -4, 4, 0, 0 };
+        const int oyw[8] = { 0, 0, -2, 2, 0, 0, -4, 4 };
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float sr, sg, sb;
+            read_nchw_rgb_clamped(prev_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + oxw[k], iy + oyw[k], cw, ch, sr, sg, sb);
+            min_d3 = dev_minf(min_d3, dev_maxf(dev_fabs(rt - sr), dev_maxf(dev_fabs(gt - sg), dev_fabs(bt - sb))));
+            read_nchw_rgb_clamped(curr_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + oxw[k], iy + oyw[k], cw, ch, sr, sg, sb);
+            min_d3 = dev_minf(min_d3, dev_maxf(dev_fabs(rt - sr), dev_maxf(dev_fabs(gt - sg), dev_fabs(bt - sb))));
+        }
+        float tc = dev_maxf(rt, dev_maxf(gt, bt)) - dev_minf(rt, dev_minf(gt, bt));
+        float target_c = dev_maxf(0.0f, max_c_local + 0.015f);
+        if (min_d3 > 0.08f && tc > target_c && tc > 1e-4f) {
+            float w_desat = dev_clamp01((min_d3 - 0.08f) / 0.08f);
+            float scale_c = 1.0f - w_desat * (1.0f - target_c / tc);
+            float yt_c = 0.2126f * rt + 0.7152f * gt + 0.0722f * bt;
+            rt = dev_clamp01(yt_c + (rt - yt_c) * scale_c);
+            gt = dev_clamp01(yt_c + (gt - yt_c) * scale_c);
+            bt = dev_clamp01(yt_c + (bt - yt_c) * scale_c);
+            alpha = dev_clamp01(((rt - r0) * vr + (gt - g0) * vg + (bt - b0) * vb) * inv_v2);
+            pr = r0 + alpha * vr; pg = g0 + alpha * vg; pb = b0 + alpha * vb;
+            perp = dev_maxf(dev_fabs(rt - pr), dev_maxf(dev_fabs(gt - pg), dev_fabs(bt - pb)));
+        }
+    }
+
+    // Op 2: Posterization-free weak chroma-fringe cleaner.
+    // Never snaps across alpha=0.5 (which would posterize moving cel shadows); ONLY gently attenuates
+    // weak one-sided colored bleed fringes (alpha < 0.22 or > 0.78) when I0 and I1 have huge chroma
+    // contrast (c_diff > 0.24, e.g. saturated maroon vs warm beige) in flat/blurry wakes.
+    float c_diff = dev_maxf(
+        dev_fabs((r1 - g1) - (r0 - g0)),
+        dev_maxf(dev_fabs((r1 - b1) - (r0 - b0)), dev_fabs((g1 - b1) - (g0 - b0)))
+    );
+    bool straddles_edge = (min_nb_a < 0.16f && max_nb_a > 0.84f);
+    if (!is_crisp_1px_edge && !straddles_edge && c_diff > 0.24f && perp < 0.16f * d01 && g_t < 0.18f * d01) {
+        float c_w = dev_clamp01((c_diff - 0.24f) / 0.16f)
+                  * dev_clamp01((0.18f * d01 - g_t) / (0.10f * d01));
+        if (alpha > 0.03f && alpha < 0.22f) {
+            float fringe = dev_clamp01((0.22f - alpha) / 0.14f) * c_w * 0.85f;
+            float da = -alpha * fringe;
+            rt = dev_clamp01(rt + da * vr);
+            gt = dev_clamp01(gt + da * vg);
+            bt = dev_clamp01(bt + da * vb);
+        } else if (alpha > 0.78f && alpha < 0.97f) {
+            float fringe = dev_clamp01((alpha - 0.78f) / 0.14f) * c_w * 0.85f;
+            float da = (1.0f - alpha) * fringe;
+            rt = dev_clamp01(rt + da * vr);
+            gt = dev_clamp01(gt + da * vg);
+            bt = dev_clamp01(bt + da * vb);
+        }
+    }
+
+    // Op 3: Curve-following static disoccluded 1D dark-outline recovery.
+    // Restores static black anime contours washed out by RIFE's leaked foreground flow in the
+    // disoccluded wake, strictly requiring:
+    //   (a) (ix, iy) in src_dark is a true 1D dark stroke valley (brighter on BOTH opposite sides,
+    //       rejecting solid dark hair masses / step silhouettes);
+    //   (b) tracing along the dark contour reaches confirmed static (I0 == I1) ink with static
+    //       perpendicular r=1..3 flanks AND bright contrast (rejecting moving lines & flat hair);
+    //   (c) It is a washed-out non-saturated smear (never a dark or colored foreground interior).
+    float y0 = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * b0;
+    float y1 = 0.2126f * r1 + 0.7152f * g1 + 0.0722f * b1;
+    float yt = 0.2126f * rt + 0.7152f * gt + 0.0722f * bt;
+    float ch0 = dev_maxf(r0, dev_maxf(g0, b0)) - dev_minf(r0, dev_minf(g0, b0));
+    float ch1 = dev_maxf(r1, dev_maxf(g1, b1)) - dev_minf(r1, dev_minf(g1, b1));
+    float cht = dev_maxf(rt, dev_maxf(gt, bt)) - dev_minf(rt, dev_minf(gt, bt));
+    dt0 = dev_maxf(dev_fabs(rt - r0), dev_maxf(dev_fabs(gt - g0), dev_fabs(bt - b0)));
+    dt1 = dev_maxf(dev_fabs(rt - r1), dev_maxf(dev_fabs(gt - g1), dev_fabs(bt - b1)));
+
+    int dark_src = -1;
+    if (y0 < 0.22f && ch0 < 0.14f && d01 > 0.22f && yt > dev_maxf(0.24f, y0 + 0.16f) && cht < 0.28f && dt1 > 0.24f) {
+        dark_src = 0;
+    } else if (y1 < 0.22f && ch1 < 0.14f && d01 > 0.22f && yt > dev_maxf(0.24f, y1 + 0.16f) && cht < 0.28f && dt0 > 0.24f) {
+        dark_src = 1;
+    }
+    if (dark_src >= 0) {
+        const void* src_dark = (dark_src == 0) ? prev_nchw : curr_nchw;
+        float y_dark = (dark_src == 0) ? y0 : y1;
+        float occ_r = (dark_src == 0) ? r1 : r0;
+        float occ_g = (dark_src == 0) ? g1 : g0;
+        float occ_b = (dark_src == 0) ? b1 : b0;
+        float occ_rg = occ_r - occ_g, occ_rb = occ_r - occ_b;
+        float t_rg = rt - gt, t_rb = rt - bt;
+        float occ_chroma = dev_maxf(dev_fabs(occ_rg), dev_fabs(occ_rb));
+        bool chroma_matches_occ = (occ_chroma > 0.18f) && (dev_fabs(t_rg - occ_rg) < 0.12f && dev_fabs(t_rb - occ_rb) < 0.12f);
+
+        if (!chroma_matches_occ) {
+            const int ax_dx[4] = { 1, 0, 1, 1 };
+            const int ax_dy[4] = { 0, 1, 1, -1 };
+            int best_ax = 0;
+            float best_ay = 1e9f;
+            #pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                float ly = read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + ax_dx[a], iy + ax_dy[a], cw, ch)
+                         + read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix - ax_dx[a], iy - ax_dy[a], cw, ch)
+                         + read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + 2 * ax_dx[a], iy + 2 * ax_dy[a], cw, ch)
+                         + read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix - 2 * ax_dx[a], iy - 2 * ax_dy[a], cw, ch);
+                if (ly < best_ay) { best_ay = ly; best_ax = a; }
+            }
+
+            // Verify (ix, iy) is a true 1D dark valley in src_dark (brighter on BOTH perpendicular sides),
+            // never the boundary of a solid dark hair mass or dark shadow silhouette.
+            int p_dx = -ax_dy[best_ax], p_dy = ax_dx[best_ax];
+            float side_pos = dev_maxf(
+                read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + 2 * p_dx, iy + 2 * p_dy, cw, ch),
+                read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix + 3 * p_dx, iy + 3 * p_dy, cw, ch)
+            );
+            float side_neg = dev_maxf(
+                read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix - 2 * p_dx, iy - 2 * p_dy, cw, ch),
+                read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, ix - 3 * p_dx, iy - 3 * p_dy, cw, ch)
+            );
+            bool is_1d_valley = (dev_minf(side_pos, side_neg) > y_dark + 0.22f);
+
+            bool static_anchor = false;
+            float step_scale = (cw <= 960) ? 3.0f : ((cw <= 1400) ? 4.0f : 5.0f);
+            for (int dir = -1; dir <= 1 && is_1d_valley && !static_anchor; dir += 2) {
+                float fx = (float)ix;
+                float fy = (float)iy;
+                float dx = (float)(dir * ax_dx[best_ax]);
+                float dy = (float)(dir * ax_dy[best_ax]);
+                float inv_l = dev_rsqrtf(dev_maxf(dx * dx + dy * dy, 1e-6f));
+                dx *= inv_l; dy *= inv_l;
+                int consec_static = 0;
+                for (int st = 0; st < 7; ++st) {
+                    float nx = fx + dx * step_scale;
+                    float ny = fy + dy * step_scale;
+                    float px = -dy, py = dx;
+                    float cand_y = 1e9f;
+                    float best_cx = nx, best_cy = ny;
+                    for (int off_p = -2; off_p <= 2; off_p += 2) {
+                        float cx_p = nx + px * (float)off_p;
+                        float cy_p = ny + py * (float)off_p;
+                        float y_c = read_nchw_luma_clamped(src_dark, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, (int)(cx_p + 0.5f), (int)(cy_p + 0.5f), cw, ch);
+                        if (y_c < cand_y) { cand_y = y_c; best_cx = cx_p; best_cy = cy_p; }
+                    }
+                    if (cand_y > 0.34f) break;
+                    float step_dx = best_cx - fx, step_dy = best_cy - fy;
+                    float sl2 = step_dx * step_dx + step_dy * step_dy;
+                    if (sl2 > 0.25f) {
+                        float inv_sl = dev_rsqrtf(sl2);
+                        dx = step_dx * inv_sl; dy = step_dy * inv_sl;
+                    }
+                    fx = best_cx; fy = best_cy;
+                    int qx = (int)(fx + 0.5f), qy = (int)(fy + 0.5f);
+                    float ar0, ag0, ab0, ar1, ag1, ab1;
+                    read_nchw_rgb_clamped(prev_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, qx, qy, cw, ch, ar0, ag0, ab0);
+                    read_nchw_rgb_clamped(curr_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, qx, qy, cw, ch, ar1, ag1, ab1);
+                    float adiff = dev_maxf(dev_fabs(ar1 - ar0), dev_maxf(dev_fabs(ag1 - ag0), dev_fabs(ab1 - ab0)));
+                    float ay0 = 0.2126f * ar0 + 0.7152f * ag0 + 0.0722f * ab0;
+                    float ay1 = 0.2126f * ar1 + 0.7152f * ag1 + 0.0722f * ab1;
+                    if (adiff < 0.06f && ay0 < 0.28f && ay1 < 0.28f) {
+                        bool flanks_static = true;
+                        float max_f1 = 0.0f, max_f2 = 0.0f;
+                        for (int fr = 1; fr <= 3 && flanks_static; ++fr) {
+                            float ffr = (float)fr;
+                            int fpx1 = (int)(fx - dy * ffr + 0.5f), fpy1 = (int)(fy + dx * ffr + 0.5f);
+                            int fpx2 = (int)(fx + dy * ffr + 0.5f), fpy2 = (int)(fy - dx * ffr + 0.5f);
+                            float fr0, fg0, fb0, fr1, fg1, fb1;
+                            read_nchw_rgb_clamped(prev_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, fpx1, fpy1, cw, ch, fr0, fg0, fb0);
+                            read_nchw_rgb_clamped(curr_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, fpx1, fpy1, cw, ch, fr1, fg1, fb1);
+                            float fdiff1 = dev_maxf(dev_fabs(fr1 - fr0), dev_maxf(dev_fabs(fg1 - fg0), dev_fabs(fb1 - fb0)));
+                            max_f1 = dev_maxf(max_f1, 0.2126f * fr0 + 0.7152f * fg0 + 0.0722f * fb0);
+                            read_nchw_rgb_clamped(prev_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, fpx2, fpy2, cw, ch, fr0, fg0, fb0);
+                            read_nchw_rgb_clamped(curr_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, fpx2, fpy2, cw, ch, fr1, fg1, fb1);
+                            float fdiff2 = dev_maxf(dev_fabs(fr1 - fr0), dev_maxf(dev_fabs(fg1 - fg0), dev_fabs(fb1 - fb0)));
+                            max_f2 = dev_maxf(max_f2, 0.2126f * fr0 + 0.7152f * fg0 + 0.0722f * fb0);
+                            if (fdiff1 >= 0.065f || fdiff2 >= 0.065f) {
+                                flanks_static = false;
+                            }
+                        }
+                        // Require static continuation to be a real 1D outline (bright on both sides, not flat dark hair).
+                        if (flanks_static && dev_minf(max_f1, max_f2) > ay0 + 0.22f) {
+                            consec_static += 1;
+                            if (consec_static >= 2) {
+                                static_anchor = true;
+                                break;
+                            }
+                        } else {
+                            consec_static = 0;
+                        }
+                    } else {
+                        consec_static = 0;
+                    }
+                }
+            }
+
+            if (static_anchor) {
+                float dr = (dark_src == 0) ? r0 : r1;
+                float dg = (dark_src == 0) ? g0 : g1;
+                float db = (dark_src == 0) ? b0 : b1;
+                float w_rec = dev_clamp01((yt - y_dark - 0.12f) / 0.20f) * 0.90f;
+                rt += (dr - rt) * w_rec;
+                gt += (dg - gt) * w_rec;
+                bt += (db - bt) * w_rec;
+            }
+        }
+    }
+
+    write_nchw_rgb(mid_out_nchw, is_f16, plane_stride, pad_w, r_ch, g_ch, b_ch, x, y, rt, gt, bt);
 }
 
 // ============================================================================

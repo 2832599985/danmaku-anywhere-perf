@@ -105,6 +105,35 @@ RTX 4060 离屏测试：交替渲染两张真实视频源帧，预热 4 帧、�
 
 `SR_CHECK_CLIP` 指定 H.264/HEVC 文件，运行 `cargo run -p danmaku-cuda-player --example verify_span_clip` 比较连续渲染与每帧强制重算。局部变化视频 48 帧、真实视频重新编码的 720p 片段 46 帧分别逐帧 SHA-256 一致。真实片段单帧耗时中位数 13.22 → 13.52 ms，未观察到加速。
 
+## FI + AI SR 协同 ROI 局部超分（Track 1 实测）
+
+分离关键帧（`sr_out_buf`）与插帧（懒分配 `sr_sub_out_buf` + `sr_sub_prev_in_buf`）AI SR 缓存后，开启补帧时关键帧与纯色背景插帧均可命中 16×16 精确位级 `sr_changed_bounds` + `roi::Patch`（默认 `CUDA_PLAYER_SR_ROI_TOLERANCE=0`，可用 `CUDA_PLAYER_DISABLE_FI_SR_ROI=1` 关闭做同二进制 A/B 对照），同时消除了 `try_reuse_held_sr` 未命中时的重复 `decoded_to_nchw`，`SrRunner::prepare` 采用 1.5× 几何扩容与 16 槽 IoBinding 缓存。
+
+同二进制串行 RTX 4060 A/B（`bench_fi_sr_roi --ab`，1920×1080 → 3840×2160，120 源帧 / 239 输出帧）：
+
+| 场景 | 模式 | ROI OFF | ROI ON (`tol=0`) | 变化 |
+| --- | --- | ---: | ---: | ---: |
+| `bench_1080p24.mp4` | `RifePlusSpan2x` (`720p FI + 1080p SR`) | 41.59 FPS（SR 39.28 ms） | **48.25 FPS**（SR 32.23 ms，KF 命中 61%） | **+16.0%** |
+| `bench_1080p24.mp4` | `Hybrid`（41.67 ms 预算） | 48.02 FPS（SR 27.94 ms） | **53.44 FPS**（SR 23.79 ms，更多帧保留全 AI SR） | **+11.3%** |
+| 静态纯色背景 + 320×192 局部运动 | `RifePlusSpan2x` | 40.77 FPS（SR 40.11 ms） | **152.78 FPS**（SR 5.16 ms，KF 99% + Sub 99%） | **3.75×** |
+| 静态纯色背景 + 320×192 局部运动 | `Hybrid` | 49.41 FPS（SR 27.35 ms） | **129.74 FPS**（SR 4.62 ms） | **2.63×** |
+| 静态高频纹理背景 + 320×192 局部运动 | `RifePlusSpan2x` | 39.27 FPS（SR 41.51 ms） | **76.60 FPS**（SR 16.88 ms，KF 99%） | **1.95×** |
+| 静态高频纹理背景 + 320×192 局部运动 | `Hybrid` | 49.09 FPS（SR 27.44 ms） | **84.22 FPS**（SR 11.70 ms，KF 99%） | **1.72×** |
+
+- **零误差验证**：`fi_sr_roi` 8 项测试全部通过，720p/1080p FI + SPANF3、纯色背景插帧 ROI 与 Hybrid 模式相对强制全帧 `max_channel_diff = 0`。实片《ACCA13区监察课》（48 帧，`tol=0`）中位步时 41.14 → 30.68 ms（-25.4%，`max_channel_diff = 0`，`PSNR = inf`）；高运动《超巡！超条前辈》（48 帧，0% 命中）52.86 → 51.26 ms，无回退开销。
+- **噪声容差取舍**：实测 `tol=1/2` 在上述两部真实 H.264 番剧上未提升 ROI 命中率（48%→48%、0%→0%），因此保持默认 `tol=0` 严格位级无损。
+
+## 时域画质回归与大运动遮挡/黑边呼吸缓解（Track 2 实测）
+
+```powershell
+corepack pnpm -C app/cuda-player bench:temporal
+```
+
+`bench:temporal`（`scripts/bench-temporal.ps1` + `tests/fi_temporal.rs`）在 4K 输出下覆盖 `P480/P720/P1080 × Balanced/Quality` 三类多帧时域指标并写入 `target/temporal-bench/result.json`（可选 `TEMP_CHECK_CLIP` + `TEMP_DUMP_DIR` 输出实片 4K 放大条）：
+
+1. **大运动遮挡去溢色与对手色域门控**（`CUDA_PLAYER_FI_OCCLUSION_FIX=1`，`fi_occlusion_clean` 1080p 0.251 ms + `fi_restore_details` 对手色域 `(R-G, R-B, G-B)` 包络 + `fi_detail_mask` 5×5 稳定校验）：消除旧 RGB 包络盒吞掉深红/彩色遮挡物导致的锚点打洞（中点遮挡物覆盖 `90.0% → 99.9%`，`mid_mae 11.8 → 0.8`），脱遮挡黑边完整度 `P1080 74.0% → 90.3%`、`P720 58.4% → 79.1%`，溢色能量降 20%–36%，实片《超巡！超条前辈》耳部溢红降 27%–29% 且无手套色块。
+2. **低分补帧黑芯深度匹配**（`CUDA_PLAYER_FI_INK_MATCH=1`，`fi_ink_match` 4K 0.249 ms，仅 `proc_h < native_h` 启用、复用 `contour` 缓冲零额外显存）：4 轴对称暗谷严格压暗（`gain <= 1.0`，不可能引入白边），`contour_breathing` 关键帧-插帧黑芯亮度差 `core_minY_delta` 在 `P480 Balanced/Quality` 从 `+28.50/+37.44` 降至 `+4.60/+4.87`（-84%/-87%），`P720` 从 `+16.22/+10.13` 降至 `+8.24/+4.34`（-49%/-57%），`halo_maxY` 保持 `225.7` 不变，且 `bench:edges` 的 `P480/P720` 全部指标同步改善。
+
 ## 复测条件
 
 - 使用 `CUDA_PLAYER_MUTE=1`、`NVDEC_TEST_MUTE=1`，Rust 测试使用 `--test-threads=1`。避免其他进程同时运行 GPU 压测。
