@@ -896,6 +896,14 @@ impl GpuVideoPipeline {
         })
     }
 
+    /// Test/benchmark hook for deterministic overload-policy validation.
+    /// Production playback never calls this; values are replaced by timing EMAs.
+    pub fn timing_ring_for_test_set(&mut self, rife_ms: f32, sr_ms: f32, post_ms: f32) {
+        self.timing_ring.ema_rife_call_ms = rife_ms;
+        self.timing_ring.ema_sr_call_ms = sr_ms;
+        self.timing_ring.ema_post_call_ms = post_ms;
+    }
+
     pub fn gpu_name(&self) -> &str {
         &self.gpu_name
     }

@@ -445,6 +445,11 @@ fn hybrid_budgeted_roi_matches_full_zero_diff() {
             p.reset_sr_roi_stats();
             let mut pts = 0i64;
             for warm_idx in 0..6usize {
+                // Keep this parity test deterministic. It verifies ROI output
+                // equivalence, not the host GPU's instantaneous overload policy.
+                // The real-time policy is covered by bench:pacing and the
+                // production telemetry path.
+                p.timing_ring_for_test_set(6.2, 22.5, 2.0);
                 let src = if warm_idx % 2 == 0 { &f_init0 } else { &f_init1 };
                 y_buf.upload_sync(src).unwrap();
                 let df = DecodedGpuFrame {
